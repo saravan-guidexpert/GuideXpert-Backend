@@ -1,0 +1,442 @@
+'use strict';
+
+const mongoose = require('mongoose');
+const UgcCreator = require('../../models/UgcCreator');
+const UgcCreatorAccount = require('../../models/UgcCreatorAccount');
+const { isMongoDuplicateKeyError } = require('../../utils/mongoDuplicateKey');
+const { UgcError } = require('./errors');
+const { parseProfileUrl } = require('./profileUrl');
+
+const CREATOR_FIELDS = ['displayName', 'organizationName', 'notes'];
+const ACCOUNT_FIELDS = ['profileUrl'];
+const LIST_QUERY = new Set(['q', 'status', 'platform', 'page', 'limit']);
+const ACCOUNT_LIST_QUERY = new Set(['page', 'limit']);
+const QUERY_MS = 5000;
+const ACCOUNT_EMBED_LIMIT = 20;
+
+function assertObject(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new UgcError('invalid_request', 400, 'Request body must be an object.');
+  }
+}
+
+function assertAllowlist(body, allowed) {
+  assertObject(body);
+  const unknown = Object.keys(body).filter((key) => !allowed.includes(key));
+  if (unknown.length > 0) {
+    throw new UgcError('unknown_field', 400, 'The request contains a field that cannot be written.');
+  }
+}
+
+function readText(value, { required, max, label, allowBlank }) {
+  if (value === undefined) {
+    if (required) throw new UgcError('invalid_request', 400, `${label} is required.`);
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new UgcError('invalid_request', 400, `${label} must be text.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed && required) throw new UgcError('invalid_request', 400, `${label} is required.`);
+  if (!trimmed && !allowBlank && value !== undefined) return '';
+  if (trimmed.length > max) throw new UgcError('invalid_request', 400, `${label} is too long.`);
+  if (/[\r\n]/.test(trimmed)) throw new UgcError('invalid_request', 400, `${label} must be a single line.`);
+  return trimmed;
+}
+
+function readNotes(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') throw new UgcError('invalid_request', 400, 'Notes must be text.');
+  const trimmed = value.trim();
+  if (trimmed.length > 2000) throw new UgcError('invalid_request', 400, 'Notes are too long.');
+  return trimmed;
+}
+
+function parseObjectId(value, label) {
+  if (typeof value !== 'string' || !mongoose.Types.ObjectId.isValid(value)) {
+    throw new UgcError('invalid_id', 400, `${label} is not valid.`);
+  }
+  const id = new mongoose.Types.ObjectId(value);
+  if (String(id) !== value) throw new UgcError('invalid_id', 400, `${label} is not valid.`);
+  return id;
+}
+
+function readPage(value) {
+  if (value === undefined) return 1;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+    throw new UgcError('invalid_request', 400, 'Page is not valid.');
+  }
+  return Number(value);
+}
+
+function readLimit(value) {
+  if (value === undefined) return 20;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+    throw new UgcError('invalid_request', 400, 'Page size is not valid.');
+  }
+  const limit = Number(value);
+  if (limit > 100) throw new UgcError('invalid_request', 400, 'Page size cannot exceed 100.');
+  return limit;
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function presentAccount(account, creatorStatus) {
+  return {
+    id: String(account._id),
+    creatorId: String(account.creatorId),
+    platform: account.platform,
+    platformAccountId: account.platformAccountId || null,
+    handle: account.handle || null,
+    canonicalProfileUrl: account.canonicalProfileUrl,
+    status: account.status,
+    identityStatus: account.identityStatus,
+    syncStatus: account.syncStatus,
+    lastSyncedAt: account.lastSyncedAt || null,
+    availableForSync: false,
+    effectivelyActive: creatorStatus === 'active' && account.status === 'active',
+    archivedAt: account.archivedAt || null,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+  };
+}
+
+function presentCreator(creator, accounts, accountCount) {
+  const visible = accounts.slice(0, ACCOUNT_EMBED_LIMIT).map((account) => presentAccount(account, creator.status));
+  return {
+    id: String(creator._id),
+    displayName: creator.displayName,
+    organizationName: creator.organizationName || '',
+    notes: creator.notes || '',
+    status: creator.status,
+    archivedAt: creator.archivedAt || null,
+    archivedBy: creator.archivedBy ? String(creator.archivedBy) : null,
+    createdBy: String(creator.createdBy),
+    updatedBy: String(creator.updatedBy),
+    createdAt: creator.createdAt,
+    updatedAt: creator.updatedAt,
+    accountCount: accountCount == null ? visible.length : accountCount,
+    accounts: visible,
+  };
+}
+
+async function accountsFor(creatorIds) {
+  if (creatorIds.length === 0) return new Map();
+  const rows = await UgcCreatorAccount.find({ creatorId: { $in: creatorIds } })
+    .sort({ platform: 1, _id: 1 })
+    .maxTimeMS(QUERY_MS)
+    .lean();
+  const grouped = new Map();
+  for (const row of rows) {
+    const key = String(row.creatorId);
+    const list = grouped.get(key) || [];
+    list.push(row);
+    grouped.set(key, list);
+  }
+  return grouped;
+}
+
+async function requireCreator(creatorId) {
+  const creator = await UgcCreator.findById(creatorId).maxTimeMS(QUERY_MS).lean();
+  if (!creator) throw new UgcError('not_found', 404, 'Creator not found.');
+  return creator;
+}
+
+async function requireOwnedAccount(creatorId, accountId) {
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, creatorId }).maxTimeMS(QUERY_MS).lean();
+  if (!account) throw new UgcError('account_not_found', 404, 'Account not found for this creator.');
+  return account;
+}
+
+function duplicateAccountError() {
+  return new UgcError('duplicate_account', 409, 'This platform account is already linked to a creator.');
+}
+
+function creatorFields(body, { creating }) {
+  assertAllowlist(body, CREATOR_FIELDS);
+  const displayName = readText(body.displayName, {
+    required: creating || Object.prototype.hasOwnProperty.call(body, 'displayName'),
+    max: 120,
+    label: 'Display name',
+  });
+  const organizationName = readText(body.organizationName, {
+    required: false,
+    max: 160,
+    label: 'Organization',
+    allowBlank: true,
+  });
+  const notes = readNotes(body.notes);
+  const update = {};
+  if (displayName !== undefined) update.displayName = displayName;
+  if (organizationName !== undefined) update.organizationName = organizationName;
+  if (notes !== undefined) update.notes = notes;
+  if (creating && !update.displayName) {
+    throw new UgcError('invalid_request', 400, 'Display name is required.');
+  }
+  return update;
+}
+
+async function createCreator(adminId, body) {
+  const fields = creatorFields(body || {}, { creating: true });
+  const creator = await UgcCreator.create({
+    ...fields,
+    organizationName: fields.organizationName || '',
+    notes: fields.notes || '',
+    status: 'active',
+    createdBy: adminId,
+    updatedBy: adminId,
+  });
+  return presentCreator(creator.toObject(), [], 0);
+}
+
+function listQuery(query) {
+  assertObject(query);
+  const unknown = Object.keys(query).filter((key) => !LIST_QUERY.has(key));
+  if (unknown.length > 0) throw new UgcError('invalid_request', 400, 'That filter is not supported.');
+  const page = readPage(query.page);
+  const limit = readLimit(query.limit);
+  if ((page - 1) * limit > 10000) throw new UgcError('invalid_request', 400, 'Page is too far into the results.');
+  let status = 'active';
+  if (query.status !== undefined) {
+    if (!['active', 'archived', 'all'].includes(query.status)) {
+      throw new UgcError('invalid_request', 400, 'Status filter is not supported.');
+    }
+    status = query.status;
+  }
+  let platform;
+  if (query.platform !== undefined) {
+    if (!['instagram', 'youtube'].includes(query.platform)) {
+      throw new UgcError('invalid_request', 400, 'Platform filter is not supported.');
+    }
+    platform = query.platform;
+  }
+  let q;
+  if (query.q !== undefined) {
+    if (typeof query.q !== 'string') throw new UgcError('invalid_request', 400, 'Search must be text.');
+    q = query.q.trim();
+    if (q.length > 80) throw new UgcError('invalid_request', 400, 'Search is too long.');
+  }
+  return { page, limit, status, platform, q };
+}
+
+async function listCreators(query) {
+  const parsed = listQuery(query || {});
+  const filter = {};
+  if (parsed.status !== 'all') filter.status = parsed.status;
+  if (parsed.q) {
+    const pattern = escapeRegex(parsed.q);
+    filter.$or = [
+      { displayName: { $regex: pattern, $options: 'i' } },
+      { organizationName: { $regex: pattern, $options: 'i' } },
+    ];
+  }
+  if (parsed.platform) {
+    const ids = await UgcCreatorAccount.distinct('creatorId', { platform: parsed.platform }).maxTimeMS(QUERY_MS);
+    filter._id = { $in: ids };
+  }
+  const skip = (parsed.page - 1) * parsed.limit;
+  const [total, creators] = await Promise.all([
+    UgcCreator.countDocuments(filter).maxTimeMS(QUERY_MS),
+    UgcCreator.find(filter)
+      .sort({ displayName: 1, _id: 1 })
+      .skip(skip)
+      .limit(parsed.limit)
+      .maxTimeMS(QUERY_MS)
+      .lean(),
+  ]);
+  const grouped = await accountsFor(creators.map((creator) => creator._id));
+  return {
+    creators: creators.map((creator) => {
+      const accounts = grouped.get(String(creator._id)) || [];
+      return presentCreator(creator, accounts, accounts.length);
+    }),
+    page: parsed.page,
+    limit: parsed.limit,
+    total,
+  };
+}
+
+async function getCreator(creatorId) {
+  const id = parseObjectId(creatorId, 'Creator id');
+  const creator = await requireCreator(id);
+  const grouped = await accountsFor([creator._id]);
+  const accounts = grouped.get(String(creator._id)) || [];
+  return presentCreator(creator, accounts, accounts.length);
+}
+
+async function updateCreator(adminId, creatorId, body) {
+  const id = parseObjectId(creatorId, 'Creator id');
+  const fields = creatorFields(body || {}, { creating: false });
+  if (Object.keys(fields).length === 0) {
+    throw new UgcError('invalid_request', 400, 'No editable fields were provided.');
+  }
+  const creator = await UgcCreator.findOneAndUpdate(
+    { _id: id },
+    { $set: { ...fields, updatedBy: adminId } },
+    { new: true, runValidators: true }
+  ).maxTimeMS(QUERY_MS).lean();
+  if (!creator) throw new UgcError('not_found', 404, 'Creator not found.');
+  const grouped = await accountsFor([creator._id]);
+  const accounts = grouped.get(String(creator._id)) || [];
+  return presentCreator(creator, accounts, accounts.length);
+}
+
+async function setCreatorStatus(adminId, creatorId, status) {
+  const id = parseObjectId(creatorId, 'Creator id');
+  const existing = await requireCreator(id);
+  if (existing.status === status) {
+    const grouped = await accountsFor([existing._id]);
+    const accounts = grouped.get(String(existing._id)) || [];
+    return { creator: presentCreator(existing, accounts, accounts.length), unchanged: true };
+  }
+  const update = status === 'archived'
+    ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
+    : { status, archivedAt: null, archivedBy: null, updatedBy: adminId };
+  const creator = await UgcCreator.findOneAndUpdate(
+    { _id: id, status: existing.status },
+    { $set: update },
+    { new: true }
+  ).maxTimeMS(QUERY_MS).lean();
+  const current = creator || existing;
+  const grouped = await accountsFor([current._id]);
+  const accounts = grouped.get(String(current._id)) || [];
+  return { creator: presentCreator(current, accounts, accounts.length), unchanged: !creator };
+}
+
+async function listAccounts(creatorId, query) {
+  assertObject(query || {});
+  const unknown = Object.keys(query || {}).filter((key) => !ACCOUNT_LIST_QUERY.has(key));
+  if (unknown.length > 0) throw new UgcError('invalid_request', 400, 'That filter is not supported.');
+  const id = parseObjectId(creatorId, 'Creator id');
+  const creator = await requireCreator(id);
+  const page = readPage(query.page);
+  const limit = readLimit(query.limit);
+  if ((page - 1) * limit > 10000) throw new UgcError('invalid_request', 400, 'Page is too far into the results.');
+  const filter = { creatorId: id };
+  const skip = (page - 1) * limit;
+  const [total, accounts] = await Promise.all([
+    UgcCreatorAccount.countDocuments(filter).maxTimeMS(QUERY_MS),
+    UgcCreatorAccount.find(filter)
+      .sort({ platform: 1, _id: 1 })
+      .skip(skip)
+      .limit(limit)
+      .maxTimeMS(QUERY_MS)
+      .lean(),
+  ]);
+  return {
+    accounts: accounts.map((account) => presentAccount(account, creator.status)),
+    page,
+    limit,
+    total,
+  };
+}
+
+async function createAccount(adminId, creatorId, body) {
+  assertAllowlist(body || {}, ACCOUNT_FIELDS);
+  if (typeof body.profileUrl !== 'string') {
+    throw new UgcError('invalid_request', 400, 'Profile URL must be text.');
+  }
+  const id = parseObjectId(creatorId, 'Creator id');
+  const creator = await requireCreator(id);
+  if (creator.status !== 'active') {
+    throw new UgcError('creator_archived', 409, 'Archived creators cannot accept platform accounts.');
+  }
+  const identity = parseProfileUrl(body.profileUrl);
+  try {
+    const account = await UgcCreatorAccount.create({
+      creatorId: id,
+      platform: identity.platform,
+      platformAccountId: null,
+      handle: identity.handle,
+      canonicalProfileUrl: identity.canonicalProfileUrl,
+      normalizedAccountKey: identity.normalizedAccountKey,
+      status: 'active',
+      identityStatus: 'pending_verification',
+      syncStatus: 'never_synced',
+      lastSyncedAt: null,
+      createdBy: adminId,
+      updatedBy: adminId,
+    });
+    return presentAccount(account.toObject(), creator.status);
+  } catch (err) {
+    if (isMongoDuplicateKeyError(err)) throw duplicateAccountError();
+    throw err;
+  }
+}
+
+async function updateAccount(adminId, creatorId, accountId, body) {
+  assertAllowlist(body || {}, ACCOUNT_FIELDS);
+  if (typeof body.profileUrl !== 'string') {
+    throw new UgcError('invalid_request', 400, 'Profile URL must be text.');
+  }
+  const creatorObjectId = parseObjectId(creatorId, 'Creator id');
+  const accountObjectId = parseObjectId(accountId, 'Account id');
+  const creator = await requireCreator(creatorObjectId);
+  const existing = await requireOwnedAccount(creatorObjectId, accountObjectId);
+  if (existing.status !== 'active') {
+    throw new UgcError('account_archived', 409, 'Restore the account before editing it.');
+  }
+  if (existing.identityStatus !== 'pending_verification') {
+    throw new UgcError('identity_locked', 409, 'A verified platform identity cannot be edited here.');
+  }
+  const identity = parseProfileUrl(body.profileUrl);
+  try {
+    const account = await UgcCreatorAccount.findOneAndUpdate(
+      { _id: accountObjectId, creatorId: creatorObjectId, status: 'active', identityStatus: 'pending_verification' },
+      {
+        $set: {
+          platform: identity.platform,
+          handle: identity.handle,
+          canonicalProfileUrl: identity.canonicalProfileUrl,
+          normalizedAccountKey: identity.normalizedAccountKey,
+          platformAccountId: null,
+          updatedBy: adminId,
+        },
+      },
+      { new: true, runValidators: true }
+    ).maxTimeMS(QUERY_MS).lean();
+    if (!account) throw new UgcError('account_not_found', 404, 'Account not found for this creator.');
+    return presentAccount(account, creator.status);
+  } catch (err) {
+    if (isMongoDuplicateKeyError(err)) throw duplicateAccountError();
+    throw err;
+  }
+}
+
+async function setAccountStatus(adminId, creatorId, accountId, status) {
+  const creatorObjectId = parseObjectId(creatorId, 'Creator id');
+  const accountObjectId = parseObjectId(accountId, 'Account id');
+  const creator = await requireCreator(creatorObjectId);
+  const existing = await requireOwnedAccount(creatorObjectId, accountObjectId);
+  if (existing.status === status) {
+    return { account: presentAccount(existing, creator.status), unchanged: true };
+  }
+  const update = status === 'archived'
+    ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
+    : { status, archivedAt: null, archivedBy: null, updatedBy: adminId };
+  const account = await UgcCreatorAccount.findOneAndUpdate(
+    { _id: accountObjectId, creatorId: creatorObjectId, status: existing.status },
+    { $set: update },
+    { new: true }
+  ).maxTimeMS(QUERY_MS).lean();
+  return {
+    account: presentAccount(account || existing, creator.status),
+    unchanged: !account,
+  };
+}
+
+module.exports = {
+  createCreator,
+  listCreators,
+  getCreator,
+  updateCreator,
+  archiveCreator: (adminId, creatorId) => setCreatorStatus(adminId, creatorId, 'archived'),
+  restoreCreator: (adminId, creatorId) => setCreatorStatus(adminId, creatorId, 'active'),
+  listAccounts,
+  createAccount,
+  updateAccount,
+  archiveAccount: (adminId, creatorId, accountId) => setAccountStatus(adminId, creatorId, accountId, 'archived'),
+  restoreAccount: (adminId, creatorId, accountId) => setAccountStatus(adminId, creatorId, accountId, 'active'),
+};

@@ -65,6 +65,7 @@ const gupshupWebhookRoutes = require('./routes/gupshupWebhookRoutes');
 const supportEmailWebhookRoutes = require('./routes/supportEmailWebhookRoutes');
 const whatsappChatAdminRoutes = require('./routes/whatsappChatAdminRoutes');
 const aiCallsAdminRoutes = require('./routes/aiCallsAdminRoutes');
+const ugcAdminRoutes = require('./routes/ugcAdminRoutes');
 const whatsappChatBdaRoutes = require('./routes/whatsappChatBdaRoutes');
 const { configStatus: counsellorConfigStatus } = require('./controllers/counsellorAuthController');
 const { getPosterDownloads, getPosterDownloadStats } = require('./controllers/posterDownloadController');
@@ -221,7 +222,10 @@ app.use('/api/blogs', blogRoutes);
 // Compatibility alias for misconfigured clients sending /api/api/blogs
 app.use('/api/api/blogs', blogRoutes);
 app.use('/api/posters', posterTemplatePublicRoutes);
-// WhatsApp Messaging Ops console — explicit mount before generic /api/admin (same middleware stack elsewhere).
+// UGC Analytics. Guards live in the router so a disabled creator route can
+// reject the request before requireAdmin reads MongoDB. Mounted before the
+// generic /api/admin router.
+app.use('/api/admin/ugc', ugcAdminRoutes);
 app.use('/api/admin/whatsapp-ops', requireAdmin, whatsappOpsAdminRoutes);
 // Support-email manual Graph recovery. requireAdmin authenticates; the route requires a super admin.
 app.use('/api/admin/support-email', requireAdmin, supportEmailAdminRoutes);

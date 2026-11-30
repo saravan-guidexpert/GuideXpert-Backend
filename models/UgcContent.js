@@ -1,0 +1,50 @@
+'use strict';
+
+const mongoose = require('mongoose');
+const { AVAILABILITY, PLATFORMS, SCHEMA_VERSION } = require('../services/ugc/persistence/schema');
+
+const metricSchema = new mongoose.Schema({
+  value: { type: mongoose.Schema.Types.Mixed, default: null },
+  availability: { type: String, enum: AVAILABILITY, required: true },
+}, { _id: false });
+
+const ugcContentSchema = new mongoose.Schema({
+  schemaVersion: { type: Number, required: true, default: SCHEMA_VERSION, min: 1 },
+  platform: { type: String, enum: PLATFORMS, required: true },
+  platformContentId: { type: String, required: true, maxlength: 128 },
+  ownerPlatformAccountId: { type: String, default: null, maxlength: 128 },
+  contentType: { type: String, default: null, maxlength: 20 },
+  contentTypeAvailability: { type: String, enum: AVAILABILITY, required: true },
+  shortsClassification: { type: metricSchema, required: true },
+  title: { type: metricSchema, required: true },
+  caption: { type: metricSchema, required: true },
+  description: { type: metricSchema, required: true },
+  permalink: { type: metricSchema, required: true },
+  publishedAt: { type: Date, default: null },
+  publishedAtAvailability: { type: String, enum: AVAILABILITY, required: true },
+  durationSeconds: { type: metricSchema, required: true },
+  firstDiscoveredAt: { type: Date, required: true },
+  lastObservedAt: { type: Date, required: true },
+  provider: { type: String, required: true, maxlength: 160 },
+  firstSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
+  lastSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
+  fieldAvailability: { type: mongoose.Schema.Types.Mixed, required: true },
+}, {
+  collection: 'ugc_content',
+  timestamps: true,
+});
+
+ugcContentSchema.index(
+  { platform: 1, platformContentId: 1 },
+  { unique: true, name: 'ugc_content_platform_id' }
+);
+ugcContentSchema.index(
+  { platform: 1, ownerPlatformAccountId: 1, publishedAt: -1 },
+  { name: 'ugc_content_owner' }
+);
+ugcContentSchema.index(
+  { platform: 1, contentType: 1, publishedAt: -1 },
+  { name: 'ugc_content_published' }
+);
+
+module.exports = mongoose.model('UgcContent', ugcContentSchema);

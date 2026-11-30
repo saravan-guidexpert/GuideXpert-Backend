@@ -1,0 +1,75 @@
+'use strict';
+
+const UgcCreator = require('../../../models/UgcCreator');
+const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
+const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
+const { providerError } = require('../providers/shared/errors');
+
+const DEFAULTS = Object.freeze({
+  enabled: false,
+  profileIntervalMs: 86400000,
+  contentIntervalMs: 86400000,
+  cooldownMs: 3600000,
+  maxContentItems: 5,
+});
+
+function assertOffline(options) {
+  if (options && options.live === true) {
+    throw providerError('provider_execution_disabled', 'Live synchronization is not authorized.', { retryable: false });
+  }
+}
+
+async function ensureDisabledPolicy(accountId) {
+  const account = await UgcCreatorAccount.findById(accountId).lean();
+  if (!account) return { ok: false, code: 'account_unavailable', message: 'The tracked account does not exist.' };
+  const existing = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
+  if (existing) return { ok: true, created: false, policy: existing };
+  const policy = await UgcSyncPolicy.create({
+    accountId: account._id,
+    creatorId: account.creatorId,
+    platform: account.platform,
+    ...DEFAULTS,
+  });
+  return { ok: true, created: true, policy: policy.toObject() };
+}
+
+async function authorizePolicy(accountId, patch = {}) {
+  const ensured = await ensureDisabledPolicy(accountId);
+  if (!ensured.ok) return ensured;
+  const enabled = patch.enabled === true;
+  const now = patch.now ? patch.now() : new Date();
+  const updated = await UgcSyncPolicy.findOneAndUpdate(
+    { accountId },
+    {
+      $set: {
+        enabled,
+        profileIntervalMs: patch.profileIntervalMs == null ? ensured.policy.profileIntervalMs : patch.profileIntervalMs,
+        contentIntervalMs: patch.contentIntervalMs == null ? ensured.policy.contentIntervalMs : patch.contentIntervalMs,
+        cooldownMs: patch.cooldownMs == null ? ensured.policy.cooldownMs : patch.cooldownMs,
+        maxContentItems: patch.maxContentItems == null ? ensured.policy.maxContentItems : patch.maxContentItems,
+        nextEligibleAt: enabled ? (patch.nextEligibleAt || now) : null,
+      },
+    },
+    { new: true }
+  ).lean();
+  return { ok: true, policy: updated };
+}
+
+async function loadEligibleAccount(accountId) {
+  const account = await UgcCreatorAccount.findById(accountId).lean();
+  if (!account || account.status !== 'active') return { ok: false, code: 'account_unavailable', message: 'The tracked account is not active.' };
+  if (account.identityStatus !== 'verified' || !account.platformAccountId) {
+    return { ok: false, code: 'identity_unverified', message: 'Synchronization requires a verified platform account id.' };
+  }
+  const creator = await UgcCreator.findById(account.creatorId).lean();
+  if (!creator || creator.status !== 'active') return { ok: false, code: 'creator_archived', message: 'The creator is not active.' };
+  return { ok: true, account, creator };
+}
+
+module.exports = {
+  DEFAULTS,
+  assertOffline,
+  ensureDisabledPolicy,
+  authorizePolicy,
+  loadEligibleAccount,
+};
