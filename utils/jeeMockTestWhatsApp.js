@@ -12,9 +12,9 @@ const GUPSHUP_TEMPLATE_JEE_MOCK_TEST_INFLUENCER = 'GUPSHUP_TEMPLATE_JEE_MOCK_TES
 const GUPSHUP_TEMPLATE_JEE_MOCK_TEST_DIRECT = 'GUPSHUP_TEMPLATE_JEE_MOCK_TEST_DIRECT';
 
 const JEE_MOCK_TEST_INFLUENCER_TEMPLATE_ID = '2df52f62-f55a-4509-8042-2301501fd42a';
-const JEE_MOCK_TEST_DIRECT_TEMPLATE_ID = '75c795a8-56fe-467d-a353-f9dc9cc529f5';
+const JEE_MOCK_TEST_DIRECT_TEMPLATE_ID = '6bc8beff-5961-4970-b459-0cc5824cb335';
 const JEE_MOCK_TEST_HEADER_IMAGE_URL =
-  'https://res.cloudinary.com/dfqdb1xws/image/upload/v1792824684/WhatsApp_Image_2026-10-24_at_12.16.29_PM_d0s6re.jpg';
+  'https://res.cloudinary.com/dfqdb1xws/image/upload/v1796131647/WhatsApp_Image_2026-12-01_at_6.52.12_PM_hwmke5.jpg';
 const JEE_MOCK_TEST_MESSAGE_KIND = 'jee_mock_test_submit';
 const JEE_MOCK_TEST_OPS_PRODUCT = 'jee_mock_test';
 
