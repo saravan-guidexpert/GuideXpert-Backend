@@ -49,7 +49,7 @@ describe('jee mock test UTM templates', () => {
     });
     const direct = resolveJeeMockTestTemplate({});
     assert.equal(referp?.templateId, JEE_MOCK_TEST_DIRECT_TEMPLATE_ID);
-    assert.equal(pro?.templateId, '75c795a8-56fe-467d-a353-f9dc9cc529f5');
+    assert.equal(pro?.templateId, '6bc8beff-5961-4970-b459-0cc5824cb335');
     assert.equal(direct?.templateId, JEE_MOCK_TEST_DIRECT_TEMPLATE_ID);
     assert.equal(resolveJeeMockTestTemplate(null), null);
   });
@@ -89,7 +89,7 @@ describe('jee mock test UTM templates', () => {
   test('header image is the Cloudinary poster in code', () => {
     assert.equal(
       resolveJeeMockTestHeaderImageUrl(),
-      'https://res.cloudinary.com/dfqdb1xws/image/upload/v1792824684/WhatsApp_Image_2026-10-24_at_12.16.29_PM_d0s6re.jpg'
+      'https://res.cloudinary.com/dfqdb1xws/image/upload/v1796131647/WhatsApp_Image_2026-12-01_at_6.52.12_PM_hwmke5.jpg'
     );
     assert.equal(JEE_MOCK_TEST_HEADER_IMAGE_URL, resolveJeeMockTestHeaderImageUrl());
   });
