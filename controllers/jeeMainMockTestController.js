@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const JeeMainMockTestLead = require('../models/JeeMainMockTestLead');
-const { CURRENT_STUDYING_OPTIONS } = JeeMainMockTestLead;
+const { CURRENT_STUDYING_OPTIONS, INTER_MARKS_STUDYING_OPTIONS } = JeeMainMockTestLead;
 const { ADMIN_LIST_MAX_LIMIT } = require('../constants/listPagination');
 const otpRepository = require('../utils/otpRepository');
 const otpStore = require('../utils/otpStore');
@@ -10,6 +10,7 @@ const IitCounsellingUtmSavedLink = require('../models/IitCounsellingUtmSavedLink
 const { dispatchJeeMockTestWhatsApp } = require('../services/jeeMockTestWhatsAppDispatch');
 
 const INDIAN_MOBILE_REGEX = /^[6-9]\d{9}$/;
+const EMAIL_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9._%+-]{0,62}[a-zA-Z0-9])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 const VERIFIED_TTL_MS = 15 * 60 * 1000;
 
 function to10Digits(value) {
@@ -43,13 +44,44 @@ function requiredMobile(value, label) {
   return { digits };
 }
 
+function requiresInterMarks(currentStudying) {
+  return INTER_MARKS_STUDYING_OPTIONS.includes(currentStudying);
+}
+
+function requiredEmail(value) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!text) return { error: 'Email is required.' };
+  if (text.length > 254 || text.includes('..') || !EMAIL_PATTERN.test(text)) {
+    return { error: 'Enter a valid email address.' };
+  }
+  const tld = text.split('@')[1].split('.').pop();
+  if (!/^[a-z]{2,}$/.test(tld)) return { error: 'Enter a valid email address.' };
+  return { text };
+}
+
+function parseInterMarks(value, currentStudying) {
+  if (!requiresInterMarks(currentStudying)) return { marks: null };
+  const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : (typeof value === 'string' ? value.trim() : '');
+  if (!text) return { error: 'Inter marks are required.' };
+  if (!/^\d{1,4}(\.\d{1,2})?$/.test(text)) {
+    return { error: 'Enter inter marks as a number from 1 to 1000.' };
+  }
+  const marks = Number(text);
+  if (!Number.isFinite(marks) || marks <= 0 || marks > 1000) {
+    return { error: 'Enter inter marks as a number from 1 to 1000.' };
+  }
+  return { marks };
+}
+
 function mapLead(doc, influencer = {}) {
   return {
     id: String(doc._id),
     studentName: doc.studentName,
     mobileNumber: doc.mobileNumber,
     whatsappNumber: doc.whatsappNumber,
+    email: doc.email || '',
     currentStudying: doc.currentStudying,
+    interMarks: doc.interMarks == null ? null : doc.interMarks,
     collegeName: doc.collegeName,
     location: doc.location,
     remarks: doc.remarks || '',
@@ -185,6 +217,7 @@ function buildSearchQuery(q) {
     { studentName: { $regex: safe, $options: 'i' } },
     { collegeName: { $regex: safe, $options: 'i' } },
     { location: { $regex: safe, $options: 'i' } },
+    { email: { $regex: safe, $options: 'i' } },
     { currentStudying: { $regex: safe, $options: 'i' } },
     { remarks: { $regex: safe, $options: 'i' } },
     { utm_content: { $regex: safe, $options: 'i' } },
@@ -321,6 +354,12 @@ exports.saveJeeMainMockTestSection2 = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Select a current studying option.' });
     }
 
+    const email = requiredEmail(body.email);
+    if (email.error) return res.status(400).json({ success: false, message: email.error });
+
+    const interMarks = parseInterMarks(body.interMarks, currentStudying);
+    if (interMarks.error) return res.status(400).json({ success: false, message: interMarks.error });
+
     const collegeName = requiredText(body.collegeName, 'College name', 2, 150);
     if (collegeName.error) return res.status(400).json({ success: false, message: collegeName.error });
     const location = requiredText(body.location, 'Location', 2, 120);
@@ -349,21 +388,26 @@ exports.saveJeeMainMockTestSection2 = async (req, res) => {
       });
     }
 
+    const section2Update = {
+      $set: {
+        whatsappNumber: whatsapp.digits,
+        email: email.text,
+        currentStudying,
+        collegeName: collegeName.text,
+        location: location.text,
+        remarks: remarksRaw,
+        ...optionalUtm(body),
+        currentStep: 2,
+        formCompleted: true,
+        submittedAt: new Date(),
+      },
+    };
+    if (interMarks.marks == null) section2Update.$unset = { interMarks: '' };
+    else section2Update.$set.interMarks = interMarks.marks;
+
     const doc = await JeeMainMockTestLead.findOneAndUpdate(
       { _id: idParsed.leadId, formCompleted: { $ne: true } },
-      {
-        $set: {
-          whatsappNumber: whatsapp.digits,
-          currentStudying,
-          collegeName: collegeName.text,
-          location: location.text,
-          remarks: remarksRaw,
-          ...optionalUtm(body),
-          currentStep: 2,
-          formCompleted: true,
-          submittedAt: new Date(),
-        },
-      },
+      section2Update,
       { new: true, runValidators: true }
     );
 
@@ -485,11 +529,16 @@ exports.getJeeMainMockTestSummary = async (req, res) => {
     const calendarMatch = applyLeadFilters({}, req.query, { includeDates: false });
     calendarMatch.createdAt = { $gte: start, $lt: end };
 
-    const [total, completed, incomplete, today, studyingRows, calendarRows] = await Promise.all([
+    const [total, completed, incomplete, today, uniqueRows, studyingRows, calendarRows] = await Promise.all([
       JeeMainMockTestLead.countDocuments(match),
       JeeMainMockTestLead.countDocuments({ ...match, formCompleted: true }),
       JeeMainMockTestLead.countDocuments({ ...match, formCompleted: { $ne: true } }),
       JeeMainMockTestLead.countDocuments(todayMatch),
+      JeeMainMockTestLead.aggregate([
+        { $match: match },
+        { $group: { _id: '$mobileNumber' } },
+        { $count: 'count' },
+      ]),
       JeeMainMockTestLead.aggregate([
         { $match: distributionMatch },
         { $group: { _id: { $ifNull: ['$currentStudying', ''] }, count: { $sum: 1 } } },
@@ -518,7 +567,7 @@ exports.getJeeMainMockTestSummary = async (req, res) => {
     return res.status(200).json({
       success: true,
       data: {
-        kpis: { total, completed, incomplete, today },
+        kpis: { total, unique: uniqueRows[0]?.count || 0, completed, incomplete, today },
         byStudying,
         calendar: {
           month: monthKey,
