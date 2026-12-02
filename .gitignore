@@ -21,3 +21,4 @@ smoke-results/
 
 # Local UGC validation database. Bound to localhost and kept out of git.
 .ugc-validation/
+.ugc-local-credential

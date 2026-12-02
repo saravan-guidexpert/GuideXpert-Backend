@@ -3,9 +3,12 @@
 const mongoose = require('mongoose');
 const UgcCreator = require('../../models/UgcCreator');
 const UgcCreatorAccount = require('../../models/UgcCreatorAccount');
+const UgcAccountMetricSnapshot = require('../../models/UgcAccountMetricSnapshot');
 const { isMongoDuplicateKeyError } = require('../../utils/mongoDuplicateKey');
 const { UgcError } = require('./errors');
 const { parseProfileUrl } = require('./profileUrl');
+const { resolveCapabilities } = require('./policy/capabilities');
+const { isExpired } = require('./policy/retention');
 
 const CREATOR_FIELDS = ['displayName', 'organizationName', 'notes'];
 const ACCOUNT_FIELDS = ['profileUrl'];
@@ -83,8 +86,19 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function presentAccount(account, creatorStatus) {
-  return {
+async function retrievalMap(accounts) {
+  const ids = accounts.map((account) => account._id).filter(Boolean);
+  if (!ids.length) return new Map();
+  const rows = await UgcAccountMetricSnapshot.aggregate([
+    { $match: { accountId: { $in: ids }, platform: 'youtube' } },
+    { $sort: { observedAt: -1 } },
+    { $group: { _id: '$accountId', observedAt: { $first: '$observedAt' } } },
+  ]).option({ maxTimeMS: QUERY_MS });
+  return new Map(rows.map((row) => [String(row._id), row.observedAt]));
+}
+
+function presentAccount(account, creatorStatus, retrievalByAccount) {
+  const view = {
     id: String(account._id),
     creatorId: String(account.creatorId),
     platform: account.platform,
@@ -100,11 +114,22 @@ function presentAccount(account, creatorStatus) {
     archivedAt: account.archivedAt || null,
     createdAt: account.createdAt,
     updatedAt: account.updatedAt,
+    providerIdentity: 'current',
+  };
+  if (account.platform !== 'youtube' || account.identityStatus !== 'verified') return view;
+  const retrievedAt = retrievalByAccount && retrievalByAccount.get(String(account._id));
+  if (!isExpired(retrievedAt, new Date(), 'metadata', resolveCapabilities({}))) return view;
+  return {
+    ...view,
+    platformAccountId: null,
+    handle: null,
+    canonicalProfileUrl: null,
+    providerIdentity: retrievedAt ? 'expired' : 'withheld_undated',
   };
 }
 
-function presentCreator(creator, accounts, accountCount) {
-  const visible = accounts.slice(0, ACCOUNT_EMBED_LIMIT).map((account) => presentAccount(account, creator.status));
+function presentCreator(creator, accounts, accountCount, retrievalByAccount) {
+  const visible = accounts.slice(0, ACCOUNT_EMBED_LIMIT).map((account) => presentAccount(account, creator.status, retrievalByAccount));
   return {
     id: String(creator._id),
     displayName: creator.displayName,
@@ -247,10 +272,11 @@ async function listCreators(query) {
       .lean(),
   ]);
   const grouped = await accountsFor(creators.map((creator) => creator._id));
+  const retrieval = await retrievalMap([...grouped.values()].flat());
   return {
     creators: creators.map((creator) => {
       const accounts = grouped.get(String(creator._id)) || [];
-      return presentCreator(creator, accounts, accounts.length);
+      return presentCreator(creator, accounts, accounts.length, retrieval);
     }),
     page: parsed.page,
     limit: parsed.limit,
@@ -263,7 +289,7 @@ async function getCreator(creatorId) {
   const creator = await requireCreator(id);
   const grouped = await accountsFor([creator._id]);
   const accounts = grouped.get(String(creator._id)) || [];
-  return presentCreator(creator, accounts, accounts.length);
+  return presentCreator(creator, accounts, accounts.length, await retrievalMap(accounts));
 }
 
 async function updateCreator(adminId, creatorId, body) {
@@ -280,7 +306,7 @@ async function updateCreator(adminId, creatorId, body) {
   if (!creator) throw new UgcError('not_found', 404, 'Creator not found.');
   const grouped = await accountsFor([creator._id]);
   const accounts = grouped.get(String(creator._id)) || [];
-  return presentCreator(creator, accounts, accounts.length);
+  return presentCreator(creator, accounts, accounts.length, await retrievalMap(accounts));
 }
 
 async function setCreatorStatus(adminId, creatorId, status) {
@@ -289,7 +315,7 @@ async function setCreatorStatus(adminId, creatorId, status) {
   if (existing.status === status) {
     const grouped = await accountsFor([existing._id]);
     const accounts = grouped.get(String(existing._id)) || [];
-    return { creator: presentCreator(existing, accounts, accounts.length), unchanged: true };
+    return { creator: presentCreator(existing, accounts, accounts.length, await retrievalMap(accounts)), unchanged: true };
   }
   const update = status === 'archived'
     ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
@@ -302,7 +328,7 @@ async function setCreatorStatus(adminId, creatorId, status) {
   const current = creator || existing;
   const grouped = await accountsFor([current._id]);
   const accounts = grouped.get(String(current._id)) || [];
-  return { creator: presentCreator(current, accounts, accounts.length), unchanged: !creator };
+  return { creator: presentCreator(current, accounts, accounts.length, await retrievalMap(accounts)), unchanged: !creator };
 }
 
 async function listAccounts(creatorId, query) {
@@ -325,8 +351,9 @@ async function listAccounts(creatorId, query) {
       .maxTimeMS(QUERY_MS)
       .lean(),
   ]);
+  const retrieval = await retrievalMap(accounts);
   return {
-    accounts: accounts.map((account) => presentAccount(account, creator.status)),
+    accounts: accounts.map((account) => presentAccount(account, creator.status, retrieval)),
     page,
     limit,
     total,
@@ -411,7 +438,8 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
   const creator = await requireCreator(creatorObjectId);
   const existing = await requireOwnedAccount(creatorObjectId, accountObjectId);
   if (existing.status === status) {
-    return { account: presentAccount(existing, creator.status), unchanged: true };
+    const retrieval = await retrievalMap([existing]);
+    return { account: presentAccount(existing, creator.status, retrieval), unchanged: true };
   }
   const update = status === 'archived'
     ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
@@ -421,8 +449,9 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
     { $set: update },
     { new: true }
   ).maxTimeMS(QUERY_MS).lean();
+  const current = account || existing;
   return {
-    account: presentAccount(account || existing, creator.status),
+    account: presentAccount(current, creator.status, await retrievalMap([current])),
     unchanged: !account,
   };
 }

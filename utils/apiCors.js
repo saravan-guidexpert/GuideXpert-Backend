@@ -43,7 +43,7 @@ function isCrmPath(req) {
 const BASE_OPTIONS = Object.freeze({
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CRM-CSRF'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CRM-CSRF', 'x-ugc-preview'],
   optionsSuccessStatus: 204,
 });
 

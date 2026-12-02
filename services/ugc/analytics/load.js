@@ -5,6 +5,7 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const { formatName } = require('./present');
+const { isExpired } = require('../policy/retention');
 
 const HISTORY_PER_CONTENT = 50;
 const RELATIONSHIPS = {
@@ -91,8 +92,19 @@ async function loadItems(accounts, query) {
     matchedCountByAccount[accountKey] = (matchedCountByAccount[accountKey] || 0) + 1;
     matchedCount += 1;
     if (query.format && formatName(content) !== query.format) continue;
+    const account = accounts.find((row) => String(row._id) === String(association.accountId));
     const snapshot = latest.get(String(content._id)) || null;
-    const snapshots = history.get(String(content._id)) || [];
+    let snapshots = history.get(String(content._id)) || [];
+    if (query.operational && account && account.platform === 'youtube') {
+      const expiredStatistic = snapshot && isExpired(snapshot.observedAt, query.now, 'statistic', query.capabilities);
+      const expiredMetadata = isExpired(content.lastObservedAt, query.now, 'metadata', query.capabilities);
+      if (expiredStatistic || expiredMetadata) {
+        excludedWithoutObservation += 1;
+        excludedWithoutObservationByAccount[accountKey] = (excludedWithoutObservationByAccount[accountKey] || 0) + 1;
+        continue;
+      }
+      snapshots = snapshots.filter((row) => !isExpired(row.observedAt, query.now, 'statistic', query.capabilities));
+    }
     if (!snapshot) {
       excludedWithoutObservation += 1;
       excludedWithoutObservationByAccount[accountKey] = (excludedWithoutObservationByAccount[accountKey] || 0) + 1;
@@ -106,7 +118,12 @@ async function loadItems(accounts, query) {
 async function loadBundle(accounts, creator, query) {
   const accountIds = accounts.map((account) => account._id);
   const [accountSnapshots, loaded] = await Promise.all([
-    UgcAccountMetricSnapshot.find({ accountId: { $in: accountIds }, observedAt: { $lte: query.observedAt } }).sort({ observedAt: 1 }).limit(200).lean(),
+    UgcAccountMetricSnapshot.find({ accountId: { $in: accountIds }, observedAt: { $lte: query.observedAt } }).sort({ observedAt: 1 }).limit(200).lean()
+      .then((rows) => rows.filter((row) => {
+        const account = accounts.find((item) => String(item._id) === String(row.accountId));
+        if (!query.operational || !account || account.platform !== 'youtube') return true;
+        return !isExpired(row.observedAt, query.now, 'statistic', query.capabilities);
+      })),
     loadItems(accounts, query),
   ]);
   return {

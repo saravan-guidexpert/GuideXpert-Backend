@@ -11,6 +11,9 @@ const { CONTRACT_VERSION, MAX_PAGE_SIZE, MAX_SAMPLE, DEFAULT_TIMEZONE, engagemen
 const { validTimeZone } = require('./time');
 const { HISTORY_PER_CONTENT, loadBundle } = require('./load');
 const { buildReport, contentCard, contentListing, engagementReport } = require('./present');
+const { resolveCapabilities, publicPolicy } = require('../policy/capabilities');
+const { isExpired } = require('../policy/retention');
+const { restrictLibraryItem, restrictYouTubeIdentity, restrictYouTubeReport } = require('../policy/enforce');
 
 function failure(code, message) {
   return { ok: false, code, message };
@@ -56,10 +59,12 @@ function normalizeQuery(input) {
   const now = source.now ? source.now() : new Date();
   const sampleLimit = Math.min(MAX_SAMPLE, Number.isInteger(source.sampleLimit) && source.sampleLimit > 0 ? source.sampleLimit : MAX_SAMPLE);
   if (errors.length) return failure('invalid_query', `The analytics query is not valid: ${errors.join(', ')}.`);
-  return {
-    ok: true,
-    query: { page, pageSize, sort, ownership, timezone, platform: source.platform || null, format: source.format || null, publishedFrom, publishedTo, observedAt, now, sampleLimit },
-  };
+  const query = { page, pageSize, sort, ownership, timezone, platform: source.platform || null, format: source.format || null, publishedFrom, publishedTo, observedAt, now, sampleLimit };
+  if (source.operational === true) {
+    query.operational = true;
+    query.capabilities = resolveCapabilities({ approval: source.approval });
+  }
+  return { ok: true, query };
 }
 
 function dedupe(items) {
@@ -91,8 +96,10 @@ async function readAccountAnalytics(input) {
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
   if (normalized.query.platform && normalized.query.platform !== account.platform) return failure('platform_mismatch', 'The account is on a different platform.');
   const bundle = await loadBundle([account], creator, normalized.query);
-  const report = buildReport(bundle, bundle.items, normalized.query);
-  return { ok: true, contractVersion: CONTRACT_VERSION, ...report };
+  const built = buildReport(bundle, bundle.items, normalized.query);
+  const visible = normalized.query.operational ? restrictYouTubeIdentity(built) : built;
+  const report = normalized.query.operational ? restrictYouTubeReport(visible, normalized.query.capabilities) : visible;
+  return { ok: true, contractVersion: CONTRACT_VERSION, ...report, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
 }
 
 async function readCreatorAnalytics(input) {
@@ -108,7 +115,7 @@ async function readCreatorAnalytics(input) {
     const items = bundle.items.filter((item) => String(item.association.accountId) === String(account._id));
     const accountSnapshots = bundle.accountSnapshots.filter((snapshot) => String(snapshot.accountId) === String(account._id));
     const accountKey = String(account._id);
-    return buildReport({
+    const built = buildReport({
       creator,
       account,
       accountSnapshots,
@@ -116,6 +123,8 @@ async function readCreatorAnalytics(input) {
       matchedCount: bundle.matchedCountByAccount[accountKey] || 0,
       excludedWithoutObservation: bundle.excludedWithoutObservationByAccount[accountKey] || 0,
     }, items, normalized.query);
+    if (!normalized.query.operational) return built;
+    return restrictYouTubeReport(restrictYouTubeIdentity(built), normalized.query.capabilities);
   });
   return {
     ok: true,
@@ -195,19 +204,28 @@ async function readContentAnalytics(input) {
   if (activeAssociations.length === 0) return failure('content_unavailable', 'The content is not available.');
   const preferred = activeAssociations.find((row) => row.relationship === 'owned') || activeAssociations[0];
   const account = activeAccounts.find((row) => String(row._id) === String(preferred.accountId));
-  const snapshots = await UgcContentMetricSnapshot.find({
+  const storedSnapshots = await UgcContentMetricSnapshot.find({
     contentId: content._id,
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
   }).sort({ observedAt: 1, _id: 1 }).limit(HISTORY_PER_CONTENT).select('observedAt likeCount commentCount viewCount playCount').lean();
+  const snapshots = normalized.query.operational && account.platform === 'youtube'
+    ? storedSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities)
+      && !isExpired(content.lastObservedAt, normalized.query.now, 'metadata', normalized.query.capabilities))
+    : storedSnapshots;
   if (snapshots.length === 0) return failure('content_unavailable', 'The content is not available.');
   const latest = snapshots[snapshots.length - 1];
   const item = { content, association: preferred, snapshot: latest, snapshots };
-  const accountSnapshots = await UgcAccountMetricSnapshot.find({
+  const storedAccountSnapshots = await UgcAccountMetricSnapshot.find({
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
   }).sort({ observedAt: 1 }).limit(200).select('observedAt followerCount subscriberCount').lean();
+  const accountSnapshots = normalized.query.operational && account.platform === 'youtube'
+    ? storedAccountSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities))
+    : storedAccountSnapshots;
   const accountSnapshot = accountSnapshots.length ? accountSnapshots[accountSnapshots.length - 1] : null;
+  const youtubeOperational = normalized.query.operational && account.platform === 'youtube';
+  const withheldHistory = { status: 'withheld', reason: 'derived_analytics_approval_pending', points: [] };
   return {
     ok: true,
     contractVersion: CONTRACT_VERSION,
@@ -215,7 +233,7 @@ async function readContentAnalytics(input) {
     account: {
       id: String(account._id),
       platform: account.platform,
-      profileUrl: account.canonicalProfileUrl,
+      profileUrl: youtubeOperational ? null : account.canonicalProfileUrl,
       identityStatus: account.identityStatus,
     },
     ownership: activeAssociations.map((row) => ({
@@ -223,20 +241,26 @@ async function readContentAnalytics(input) {
       relationship: row.relationship,
       relationshipEvidence: row.relationshipEvidence || null,
     })),
-    history: {
-      likes: metricSeries(snapshots, 'likeCount'),
-      comments: metricSeries(snapshots, 'commentCount'),
-      views: metricSeries(snapshots, 'viewCount'),
-      plays: metricSeries(snapshots, 'playCount'),
-    },
+    history: youtubeOperational
+      ? { likes: withheldHistory, comments: withheldHistory, views: withheldHistory, plays: withheldHistory }
+      : {
+        likes: metricSeries(snapshots, 'likeCount'),
+        comments: metricSeries(snapshots, 'commentCount'),
+        views: metricSeries(snapshots, 'viewCount'),
+        plays: metricSeries(snapshots, 'playCount'),
+      },
     engagement: {
       followerBased: account.platform === 'instagram'
         ? engagement([item], accountSnapshot && accountSnapshot.followerCount, 'follower_based')
         : { status: 'unsupported', kind: 'follower_based', aggregateRatio: null, meanOfIndividualRates: null, contributingCount: 0 },
-      viewBased: viewEngagement([item]),
-      subscriberBased: account.platform === 'youtube'
-        ? engagement([item], accountSnapshot && accountSnapshot.subscriberCount, 'subscriber_based')
-        : { status: 'unsupported', kind: 'subscriber_based', aggregateRatio: null, meanOfIndividualRates: null, contributingCount: 0 },
+      viewBased: youtubeOperational
+        ? { status: 'withheld', reason: 'derived_analytics_approval_pending', aggregateRatio: null, meanOfIndividualRates: null, contributingCount: 0 }
+        : viewEngagement([item]),
+      subscriberBased: account.platform !== 'youtube'
+        ? { status: 'unsupported', kind: 'subscriber_based', aggregateRatio: null, meanOfIndividualRates: null, contributingCount: 0 }
+        : (youtubeOperational
+          ? { status: 'withheld', reason: 'derived_analytics_approval_pending', aggregateRatio: null, meanOfIndividualRates: null, contributingCount: 0 }
+          : engagement([item], accountSnapshot && accountSnapshot.subscriberCount, 'subscriber_based')),
       denominatorAccountId: String(account._id),
       formulas: {
         followerBased: '(likes + comments) / followers × 100',
@@ -334,11 +358,13 @@ async function readContentLibrary(input) {
       ...card,
       creator: { id: String(account.creatorId), displayName: owner ? owner.displayName : null },
       account: { id: String(account._id), platform: account.platform, handle },
-      engagement: {
-        followerBased: rates.followerBased,
-        viewBased: rates.viewBased,
-        subscriberBased: rates.subscriberBased,
-      },
+      engagement: normalized.query.operational && account.platform === 'youtube'
+        ? restrictLibraryItem({ account, engagement: rates }).engagement
+        : {
+          followerBased: rates.followerBased,
+          viewBased: rates.viewBased,
+          subscriberBased: rates.subscriberBased,
+        },
     };
   });
   return {

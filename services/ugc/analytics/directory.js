@@ -8,6 +8,8 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const creators = require('../creatorService');
 const { usable } = require('./metrics');
 const { readCreatorAnalytics } = require('./index');
+const { publicPolicy, resolveCapabilities } = require('../policy/capabilities');
+const { isExpired } = require('../policy/retention');
 
 const ACCOUNT_CAP = 500;
 
@@ -36,7 +38,7 @@ function directoryAccount(report) {
     collaboratorAssociated: overview.collected.collaboratorAssociated,
     providerReportedContentCount: overview.providerReported.contentCount,
     averageEngagement: {
-      status: engagement ? engagement.status : 'insufficient_data',
+      status: engagement && engagement.status === 'withheld' ? 'withheld' : (engagement ? engagement.status : 'insufficient_data'),
       kind: platform === 'instagram' ? 'follower_based' : 'view_based',
       label: platform === 'instagram' ? 'Mean of item follower-based rates' : 'Mean of item view-based rates',
       value: mean ? mean.value : null,
@@ -64,7 +66,7 @@ async function accessibleAccounts() {
   };
 }
 
-async function readAnalyticsOverview() {
+async function readAnalyticsOverview(input) {
   const [activeCreators, scope] = await Promise.all([
     UgcCreator.countDocuments({ status: 'active' }),
     accessibleAccounts(),
@@ -88,10 +90,15 @@ async function readAnalyticsOverview() {
       { $group: { _id: '$accountId', contentCount: { $first: '$contentCount' }, observedAt: { $first: '$observedAt' } } },
     ]) : [],
   ]);
+  const now = input && input.now ? input.now() : new Date();
+  const capabilities = input && input.operational === true ? resolveCapabilities({ approval: input.approval }) : null;
+  const platformById = new Map(accounts.map((account) => [String(account._id), account.platform]));
   let providerReported = 0;
   let providerAccounts = 0;
   let latestProviderAt = null;
   for (const row of providerRows) {
+    const platform = platformById.get(String(row._id));
+    if (capabilities && platform === 'youtube' && isExpired(row.observedAt, now, 'statistic', capabilities)) continue;
     const number = usable(row.contentCount);
     if (!number) continue;
     providerReported += number.value;
@@ -129,6 +136,7 @@ async function readAnalyticsOverview() {
       },
       latestProviderObservedAt: iso(latestProviderAt),
     },
+    youtubePolicy: input && input.operational === true ? publicPolicy() : undefined,
   };
 }
 
@@ -148,6 +156,8 @@ async function readAnalyticsDirectory(input) {
       timezone: input && input.timezone,
       observedAt: input && input.observedAt,
       platform: input && input.platform,
+      operational: input && input.operational === true,
+      approval: input && input.approval,
     });
     if (!report.ok) continue;
     rows.push({

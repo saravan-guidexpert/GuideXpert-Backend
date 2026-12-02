@@ -211,7 +211,9 @@ async function runSynchronization(input) {
     if (await spendingBlocked(providerName(eligible.account.platform))) {
       return failure('spending_restricted', 'Spending is restricted for this provider.');
     }
-    if (await openUnknownCharge(accountId)) return failure('unknown_charge', 'An unknown provider charge is still unresolved.');
+    if (await openUnknownCharge(accountId) && !input.syncAuthorizationKey) {
+      return failure('unknown_charge', 'An unknown provider charge is still unresolved.');
+    }
     const scope = input.scope || 'full';
     if (operationsFor(eligible.account.platform, scope).includes('youtube_uploads') && !policy.uploadsPlaylistId) {
       return failure('playlist_unavailable', 'A stored uploads playlist is required before a content-only YouTube refresh.');
@@ -233,7 +235,8 @@ async function runSynchronization(input) {
   });
   if (!claim.ok) return claim;
   if (!claim.resumed) await UgcSyncPolicy.updateOne({ _id: policy._id }, { $set: { lastAttemptedAt: now } });
-  const allowSubmit = eligible.ok && policy.enabled === true && !(await spendingBlocked(providerName(account.platform))) && !(await openUnknownCharge(account._id));
+  const unresolved = await openUnknownCharge(account._id);
+  const allowSubmit = eligible.ok && policy.enabled === true && !(await spendingBlocked(providerName(account.platform))) && (!unresolved || Boolean(input.syncAuthorizationKey));
   try {
     return await executeClaim(claim.synchronization, {
       ...input,
@@ -269,6 +272,14 @@ async function executeClaim(sync, input) {
         outcomes.push({ operation, ok: false, code: 'submission_blocked' });
         break;
       }
+      if (operation === 'instagram_content' && input.syncAuthorizationKey && typeof input.rereadPreflight === 'function') {
+        const fresh = await input.rereadPreflight();
+        if (!fresh || fresh.ok !== true || !fresh.snapshot) {
+          outcomes.push({ operation, ok: false, code: 'preflight_failed' });
+          break;
+        }
+        input.preflight = fresh.snapshot;
+      }
       const capped = operation === 'instagram_profile' ? 0.1 : operation === 'instagram_content' ? 0.4 : 0;
       const created = await input.engine.createExecution({
         creatorId: input.account.creatorId,
@@ -281,6 +292,8 @@ async function executeClaim(sync, input) {
         uploadsPlaylistId: operation === 'youtube_uploads' ? input.policy.uploadsPlaylistId : undefined,
         trackedAccountId: input.account.platformAccountId,
         actorId: input.actorId,
+        syncAuthorizationKey: input.syncAuthorizationKey,
+        preflight: input.preflight,
       });
       if (!created.ok) {
         outcomes.push({ operation, ok: false, code: created.code });
@@ -313,7 +326,7 @@ async function executeClaim(sync, input) {
     }
     if (!execution || execution.status !== 'succeeded') {
       outcomes.push({ operation, ok: false, code: execution ? execution.status : 'missing_execution' });
-      if (execution && execution.chargeState === 'unknown') break;
+      if ((execution && execution.chargeState === 'unknown') || input.syncAuthorizationKey) break;
       continue;
     }
     await UgcSynchronization.updateOne({ _id: sync._id, claimToken: sync.claimToken }, { $set: { status: 'awaiting_ingestion' } });

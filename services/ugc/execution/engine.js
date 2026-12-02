@@ -157,31 +157,68 @@ function createExecutionEngine(options = {}) {
       createdBy: input.actorId,
       updatedBy: input.actorId,
     };
+    let syncConsumed = null;
     if (openCharge && !retryConsumed) {
-      const consumed = await consumeRetryAuthorization({
-        authorizationKey: input.retryAuthorizationKey,
-        accountId: account._id,
-        operation,
-        idempotencyKey: input.idempotencyKey,
-        supersededExecutionId: openCharge._id,
-      });
-      if (!consumed.ok) {
-        return {
-          ok: false,
-          code: 'duplicate_operation',
-          message: 'An earlier execution for this account operation still has an unknown provider charge.',
-          execution: openCharge,
-        };
+      if (input.syncAuthorizationKey && input.retryAuthorizationKey) {
+        return failure('invalid_configuration', 'A new synchronization cannot also retry the historical submission.');
       }
-      retryConsumed = operation;
+      if (input.syncAuthorizationKey) {
+        const { consumeSyncAuthorization } = require('./syncAuthorization');
+        const consumed = await consumeSyncAuthorization({
+          authorizationKey: input.syncAuthorizationKey,
+          accountId: account._id,
+          platformAccountId: account.platformAccountId,
+          profileUrl: account.canonicalProfileUrl,
+          operation,
+          idempotencyKey: input.idempotencyKey,
+          maxApprovedUsd,
+          resultsLimit: request.resultsLimit,
+          preflight: input.preflight,
+          dayKey: budget.dayKeyFrom(clock()),
+        });
+        if (!consumed.ok) {
+          return {
+            ok: false,
+            code: consumed.code === 'authorization_exhausted' ? 'duplicate_operation' : consumed.code,
+            message: consumed.message,
+            execution: openCharge,
+          };
+        }
+        syncConsumed = operation;
+      } else {
+        const consumed = await consumeRetryAuthorization({
+          authorizationKey: input.retryAuthorizationKey,
+          accountId: account._id,
+          operation,
+          idempotencyKey: input.idempotencyKey,
+          supersededExecutionId: openCharge._id,
+        });
+        if (!consumed.ok) {
+          return {
+            ok: false,
+            code: 'duplicate_operation',
+            message: 'An earlier execution for this account operation still has an unknown provider charge.',
+            execution: openCharge,
+          };
+        }
+        retryConsumed = operation;
+      }
     }
     try {
       const created = await UgcProviderExecution.create(payload);
       if (retryConsumed) await recordConsumedExecution(retryConsumed, created._id);
+      if (syncConsumed) {
+        const { recordSyncConsumption } = require('./syncAuthorization');
+        await recordSyncConsumption(input.syncAuthorizationKey, syncConsumed, created._id);
+      }
       return { ok: true, created: true, execution: created.toObject() };
     } catch (err) {
       if (!isMongoDuplicateKeyError(err)) {
         if (retryConsumed) await restoreRetryAuthorization(retryConsumed);
+        if (syncConsumed) {
+          const { restoreSyncAuthorization } = require('./syncAuthorization');
+          await restoreSyncAuthorization(input.syncAuthorizationKey, syncConsumed);
+        }
         throw err;
       }
       const existing = await UgcProviderExecution.findOne({ idempotencyKey: input.idempotencyKey }).lean();

@@ -13,6 +13,10 @@ const DEFAULTS = Object.freeze({
   maxContentItems: 5,
 });
 
+function uploadsPlaylistId(value) {
+  return typeof value === 'string' && /^UU[A-Za-z0-9_-]{22}$/.test(value) ? value : null;
+}
+
 function assertOffline(options) {
   if (options && options.live === true) {
     throw providerError('provider_execution_disabled', 'Live synchronization is not authorized.', { retryable: false });
@@ -38,18 +42,19 @@ async function authorizePolicy(accountId, patch = {}) {
   if (!ensured.ok) return ensured;
   const enabled = patch.enabled === true;
   const now = patch.now ? patch.now() : new Date();
+  const set = {
+    enabled,
+    profileIntervalMs: patch.profileIntervalMs == null ? ensured.policy.profileIntervalMs : patch.profileIntervalMs,
+    contentIntervalMs: patch.contentIntervalMs == null ? ensured.policy.contentIntervalMs : patch.contentIntervalMs,
+    cooldownMs: patch.cooldownMs == null ? ensured.policy.cooldownMs : patch.cooldownMs,
+    maxContentItems: patch.maxContentItems == null ? ensured.policy.maxContentItems : patch.maxContentItems,
+    nextEligibleAt: enabled ? (patch.nextEligibleAt || now) : null,
+  };
+  const playlist = uploadsPlaylistId(patch.uploadsPlaylistId);
+  if (playlist) set.uploadsPlaylistId = playlist;
   const updated = await UgcSyncPolicy.findOneAndUpdate(
     { accountId },
-    {
-      $set: {
-        enabled,
-        profileIntervalMs: patch.profileIntervalMs == null ? ensured.policy.profileIntervalMs : patch.profileIntervalMs,
-        contentIntervalMs: patch.contentIntervalMs == null ? ensured.policy.contentIntervalMs : patch.contentIntervalMs,
-        cooldownMs: patch.cooldownMs == null ? ensured.policy.cooldownMs : patch.cooldownMs,
-        maxContentItems: patch.maxContentItems == null ? ensured.policy.maxContentItems : patch.maxContentItems,
-        nextEligibleAt: enabled ? (patch.nextEligibleAt || now) : null,
-      },
-    },
+    { $set: set },
     { new: true }
   ).lean();
   return { ok: true, policy: updated };
@@ -68,6 +73,7 @@ async function loadEligibleAccount(accountId) {
 
 module.exports = {
   DEFAULTS,
+  uploadsPlaylistId,
   assertOffline,
   ensureDisabledPolicy,
   authorizePolicy,

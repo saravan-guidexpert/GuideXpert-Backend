@@ -81,6 +81,7 @@ describe('UGC creator management', { timeout: 180000, concurrency: 1 }, () => {
   before(async () => {
     mongo = await MongoMemoryServer.create();
     await mongoose.connect(mongo.getUri(), { dbName: 'ugc_creator_test' });
+    await Promise.all([UgcCreator.init(), UgcCreatorAccount.init()]);
     const app = express();
     app.use(express.json());
     app.use('/api/admin/ugc', ugcAdminRoutes);
