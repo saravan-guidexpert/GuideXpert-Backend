@@ -18,3 +18,11 @@ smoke-results/
 # Local one-off smoke scripts
 *.tmp.js
 .env*
+
+# Local UGC validation database. Bound to localhost and kept out of git.
+.ugc-validation/
+.ugc-local-credential
+
+# UGC screenshots show provider-collected data. Kept out of main.
+docs/ugc/screenshots/**/*.png
+docs/ugc/screenshots/*.png

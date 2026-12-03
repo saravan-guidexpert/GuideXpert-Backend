@@ -1,0 +1,470 @@
+'use strict';
+
+const { describe, test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const mongoose = require('mongoose');
+const { MongoMemoryServer } = require('mongodb-memory-server');
+require('../config/mongooseSafety');
+const UgcContent = require('../models/UgcContent');
+const UgcAccountMetricSnapshot = require('../models/UgcAccountMetricSnapshot');
+const UgcSyncPolicy = require('../models/UgcSyncPolicy');
+const creators = require('../services/ugc/creatorService');
+const { authorizePolicy } = require('../services/ugc/sync/policy');
+const { verifyWithFixture, collectWithFixture } = require('../services/ugc/operations/onboarding');
+const { createYouTubeAdapter, createLiveYouTubeAdapter } = require('../services/ugc/providers/youtube/adapter');
+const { createExecutionEngine } = require('../services/ugc/execution/engine');
+const { createBudgetPolicy } = require('../services/ugc/execution/policy');
+const {
+  APPROVAL_TOKEN,
+  APPROVED_KEY_SUFFIX,
+  CHANNEL_ID,
+  UPLOADS_PLAYLIST_ID,
+  createOneShotTransport,
+  runYouTubeOperationalSync,
+} = require('../scripts/ugcYouTubeOperationalSync');
+
+const PROFILE_URL = 'https://www.youtube.com/@adityamusic';
+
+function youtubeAdapter(state) {
+  return createYouTubeAdapter({
+    request: async (options) => {
+      state.calls.push(options);
+      if (String(options.path).includes('/search')) throw new Error('search.list is not used');
+      if (String(options.path).endsWith('/channels')) {
+        return {
+          status: 200,
+          body: {
+            items: [{
+              id: CHANNEL_ID,
+              snippet: { title: 'Aditya Music', customUrl: '@adityamusic', description: 'Channel' },
+              statistics: { subscriberCount: '37100000', viewCount: '41486344812', videoCount: '34005', hiddenSubscriberCount: false },
+              contentDetails: { relatedPlaylists: { uploads: UPLOADS_PLAYLIST_ID } },
+            }],
+          },
+        };
+      }
+      if (String(options.path).endsWith('/playlistItems')) {
+        return { status: 200, body: { items: [{ contentDetails: { videoId: 'video-known' } }] } };
+      }
+      return {
+        status: 200,
+        body: {
+          items: [{
+            id: 'video-known',
+            snippet: { title: 'Known video', channelId: CHANNEL_ID, publishedAt: '2026-11-30T11:00:40.000Z', description: 'Description' },
+            contentDetails: { duration: 'PT37S' },
+            statistics: { viewCount: '568', likeCount: '9', commentCount: '0' },
+            status: { privacyStatus: 'public', uploadStatus: 'processed' },
+          }],
+        },
+      };
+    },
+  });
+}
+
+describe('YouTube operational synchronization preparation', { timeout: 180000, concurrency: 1 }, () => {
+  let mongo;
+  let adminId;
+  const now = () => new Date('2026-12-02T12:00:00.000Z');
+
+  before(async () => {
+    mongo = await MongoMemoryServer.create();
+    await mongoose.connect(mongo.getUri(), { dbName: 'ugc_youtube_operational' });
+    adminId = new mongoose.Types.ObjectId();
+  });
+
+  after(async () => {
+    await mongoose.disconnect();
+    if (mongo) await mongo.stop();
+  });
+
+  test('propagates the uploads playlist from the channel result into a later content refresh', async () => {
+    const creator = await creators.createCreator(adminId, { displayName: 'YouTube fixture' });
+    const account = await creators.createAccount(adminId, creator.id, { profileUrl: PROFILE_URL });
+    const verified = await verifyWithFixture({
+      accountId: account.id,
+      resolved: { source: 'fixture', platform: 'youtube', platformAccountId: CHANNEL_ID },
+    });
+    assert.equal(verified.state, 'verified');
+    const state = { calls: [] };
+    const engine = createExecutionEngine({
+      dailyLimitUsd: 1,
+      dailyQuotaUnits: 10,
+      now,
+      leaseMs: 30000,
+      pollIntervalMs: 60000,
+      invocationBudgetMs: 25000,
+      youtube: youtubeAdapter(state),
+    });
+    const budget = createBudgetPolicy({ dailyLimitUsd: 1, dailyQuotaUnits: 10 });
+    const blocked = await collectWithFixture({
+      accountId: account.id,
+      actorId: adminId,
+      engine,
+      budget,
+      now,
+      scope: 'content',
+    });
+    assert.equal(blocked.code, 'playlist_unavailable');
+    assert.equal(state.calls.length, 0);
+
+    const collected = await collectWithFixture({
+      accountId: account.id,
+      actorId: adminId,
+      engine,
+      budget,
+      now,
+      scope: 'full',
+    });
+    const policy = await UgcSyncPolicy.findOne({ accountId: account.id }).lean();
+    const video = await UgcContent.findOne({ platformContentId: 'video-known' }).lean();
+    const snapshot = await UgcAccountMetricSnapshot.findOne({ accountId: account.id }).lean();
+    const playlistCall = state.calls.find((call) => String(call.path).endsWith('/playlistItems'));
+    assert.equal(collected.status, 'completed');
+    assert.equal(policy.uploadsPlaylistId, UPLOADS_PLAYLIST_ID);
+    assert.equal(playlistCall.query.playlistId, UPLOADS_PLAYLIST_ID);
+    assert.equal(playlistCall.query.maxResults, 5);
+    assert.equal(state.calls.some((call) => String(call.path).includes('/search')), false);
+    assert.equal(video.shortsClassification.availability, 'unsupported');
+    assert.equal(video.durationSeconds.value, 37);
+    assert.equal(snapshot.subscriberCount.value, 37100000);
+    assert.equal(state.calls.filter((call) => String(call.path).endsWith('/channels')).length, 1);
+
+    const refreshed = await collectWithFixture({
+      accountId: account.id,
+      actorId: adminId,
+      engine,
+      budget,
+      now,
+      scope: 'content',
+      workerId: 'content-refresh',
+    });
+    assert.equal(refreshed.status, 'completed');
+    assert.equal(state.calls.filter((call) => String(call.path).endsWith('/channels')).length, 1);
+    assert.equal(state.calls.filter((call) => String(call.path).endsWith('/playlistItems')).at(-1).query.playlistId, UPLOADS_PLAYLIST_ID);
+  });
+
+  test('stores only a provider-shaped uploads playlist on the synchronization policy', async () => {
+    const creator = await creators.createCreator(adminId, { displayName: 'Playlist policy' });
+    const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@playlistpolicy' });
+    const rejected = await authorizePolicy(account.id, { enabled: false, uploadsPlaylistId: 'not-a-playlist' });
+    assert.equal(rejected.policy.uploadsPlaylistId, null);
+    const stored = await authorizePolicy(account.id, { enabled: false, uploadsPlaylistId: UPLOADS_PLAYLIST_ID });
+    assert.equal(stored.policy.uploadsPlaylistId, UPLOADS_PLAYLIST_ID);
+    const kept = await authorizePolicy(account.id, { enabled: false, maxContentItems: 5 });
+    assert.equal(kept.policy.uploadsPlaylistId, UPLOADS_PLAYLIST_ID);
+  });
+});
+
+function lockPath() {
+  return path.join(os.tmpdir(), `youtube-6b1-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+}
+
+function approvedEnv(overrides = {}) {
+  return {
+    YOUTUBE_API_KEY: `synthetic-secret-marker-${APPROVED_KEY_SUFFIX}`,
+    UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED: 'true',
+    UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED: 'false',
+    UGC_EXTENDED_HISTORY_ENABLED: 'false',
+    UGC_LIVE_SYNC_ENABLED: 'false',
+    ...overrides,
+  };
+}
+
+function channelBody(overrides = {}) {
+  return {
+    items: [{
+      id: CHANNEL_ID,
+      snippet: { customUrl: '@adityamusic', title: 'Aditya Music' },
+      contentDetails: { relatedPlaylists: { uploads: UPLOADS_PLAYLIST_ID } },
+      ...overrides,
+    }],
+  };
+}
+
+function responseFor(url) {
+  const pathname = new URL(url).pathname;
+  if (pathname.endsWith('/channels')) return channelBody();
+  if (pathname.endsWith('/playlistItems')) {
+    return { items: ['video-1', 'video-2'].map((id) => ({ contentDetails: { videoId: id } })) };
+  }
+  return {
+    items: ['video-1', 'video-2'].map((id) => ({
+      id,
+      snippet: { title: id, channelId: CHANNEL_ID },
+      contentDetails: { duration: 'PT37S' },
+      statistics: { viewCount: '1' },
+      status: { privacyStatus: 'public' },
+    })),
+  };
+}
+
+describe('YouTube one-shot live transport readiness', () => {
+  test('dry-run reports the owner evidence and does not create a lock or call YouTube', async () => {
+    const file = lockPath();
+    let calls = 0;
+    const report = await runYouTubeOperationalSync({
+      env: approvedEnv({ UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED: undefined }),
+      lockPath: file,
+      transport() {
+        calls += 1;
+        return { status: 200, body: {} };
+      },
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.executed, false);
+    assert.equal(report.mode, 'dry-run');
+    assert.equal(report.project.projectId, 'guidexpert-ugc');
+    assert.equal(report.project.dailySharedQuota, 10000);
+    assert.equal(report.project.displayedUsageUnits, 0);
+    assert.equal(report.project.billing, 'disabled');
+    assert.equal(report.project.quotaAttestation, 'absent');
+    assert.equal(report.liveExecution, 'not_started');
+    assert.equal(report.plan.maxRequests, 3);
+    assert.equal(calls, 0);
+    assert.equal(fs.existsSync(file), false);
+  });
+
+  test('refuses a missing approval, quota attestation, key suffix, or enabled live flag before any request', async () => {
+    const file = lockPath();
+    let calls = 0;
+    const transport = () => {
+      calls += 1;
+      return { status: 200, body: channelBody() };
+    };
+    const unapproved = await runYouTubeOperationalSync({ env: approvedEnv(), execute: true, approval: 'no', transport, lockPath: file });
+    const unverified = await runYouTubeOperationalSync({
+      env: approvedEnv({ UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED: undefined }),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      transport,
+      lockPath: file,
+    });
+    const wrongKey = await runYouTubeOperationalSync({
+      env: approvedEnv({ YOUTUBE_API_KEY: 'synthetic-secret-marker-xxxx' }),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      transport,
+      lockPath: file,
+    });
+    const liveFlag = await runYouTubeOperationalSync({
+      env: approvedEnv({ UGC_LIVE_SYNC_ENABLED: 'true' }),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      transport,
+      lockPath: file,
+    });
+    assert.equal(unapproved.code, 'approval_required');
+    assert.equal(unverified.code, 'project_quota_unverified');
+    assert.equal(wrongKey.code, 'api_key_suffix_not_approved');
+    assert.equal(liveFlag.code, 'live_sync_flag_not_disabled');
+    assert.equal(calls, 0);
+    assert.equal(fs.existsSync(file), false);
+  });
+
+  test('sends exactly three authenticated reads and preserves the lock', async () => {
+    const file = lockPath();
+    const seen = [];
+    const report = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      fetchImpl: async (url, options) => {
+        const href = String(url);
+        seen.push({ href, method: options.method, header: options.headers['X-Goog-Api-Key'] });
+        assert.equal(href.includes('key='), false);
+        assert.equal(href.includes('pageToken'), false);
+        return { status: 200, async text() { return JSON.stringify(responseFor(href)); } };
+      },
+    });
+    const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(report.ok, true);
+    assert.equal(report.videoCount, 2);
+    assert.deepEqual(report.calls, ['/youtube/v3/channels', '/youtube/v3/playlistItems', '/youtube/v3/videos']);
+    assert.equal(seen.length, 3);
+    assert.equal(seen.every((call) => call.method === 'GET' && call.header.endsWith(APPROVED_KEY_SUFFIX)), true);
+    assert.equal(report.quota.confirmedUnits, 3);
+    assert.equal(report.quota.potentiallyConsumedUnits, 3);
+    assert.equal(report.observation.identity.verified, true);
+    assert.equal(report.observation.content.videoIdsMatchPlaylistSelection, true);
+    assert.equal(report.observation.content.videos[0].shortsClassification, 'unsupported');
+    assert.equal(report.observation.content.videos[0].durationSeconds.value, 37);
+    assert.equal(report.observation.subscriberCount, undefined);
+    assert.equal(report.observation.channel.subscriberCount.exactAudienceMeasurement, false);
+    assert.equal(report.writesDatabase, false);
+    assert.equal(report.ingestion, 'not_performed');
+    assert.equal(lock.status, 'completed');
+    assert.equal(lock.confirmedResponses.length, 3);
+    assert.equal(JSON.stringify(lock).includes('synthetic-secret-marker'), false);
+    const again = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      fetchImpl: async () => { throw new Error('duplicate execution called the network'); },
+    });
+    assert.equal(again.code, 'duplicate_execution');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).status, 'completed');
+  });
+
+  test('a second execution while the lock is claimed does not send another request', async () => {
+    const file = lockPath();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let started;
+    const opened = new Promise((resolve) => { started = resolve; });
+    const first = runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      transport: async () => {
+        started();
+        await gate;
+        return { status: 200, body: { items: [{ id: 'UC0000000000000000000000' }] } };
+      },
+    });
+    await opened;
+    const second = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      transport: async () => { throw new Error('concurrent execution called the network'); },
+    });
+    release();
+    const firstResult = await first;
+    assert.equal(second.code, 'concurrent_execution');
+    assert.equal(firstResult.code, 'channel_mismatch');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).status, 'failed');
+  });
+
+  test('stops on a channel mismatch, playlist mismatch, empty page, or more than five videos', async () => {
+    async function run(body, code) {
+      const file = lockPath();
+      const paths = [];
+      const report = await runYouTubeOperationalSync({
+        env: approvedEnv(),
+        execute: true,
+        approval: APPROVAL_TOKEN,
+        lockPath: file,
+        transport: async (request) => {
+          paths.push(request.path);
+          if (request.path.endsWith('/channels')) return { status: 200, body };
+          return { status: 200, body: { items: [] } };
+        },
+      });
+      assert.equal(report.code, code);
+      return paths;
+    }
+    assert.deepEqual(await run({ items: [{ id: 'UCwrongchannelid0000000000', snippet: { customUrl: '@adityamusic' }, contentDetails: { relatedPlaylists: { uploads: UPLOADS_PLAYLIST_ID } } }] }, 'channel_mismatch'), ['/youtube/v3/channels']);
+    assert.deepEqual(await run(channelBody({ contentDetails: { relatedPlaylists: { uploads: 'UUdifferentplaylistid00001' } } }), 'playlist_identity_mismatch'), ['/youtube/v3/channels']);
+    const empty = lockPath();
+    const emptyPaths = [];
+    const emptyReport = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: empty,
+      transport: async (request) => {
+        emptyPaths.push(request.path);
+        if (request.path.endsWith('/channels')) return { status: 200, body: channelBody() };
+        return { status: 200, body: { items: [] } };
+      },
+    });
+    assert.equal(emptyReport.code, 'uploads_page_empty');
+    assert.deepEqual(emptyPaths, ['/youtube/v3/channels', '/youtube/v3/playlistItems']);
+    const crowded = lockPath();
+    const crowdedPaths = [];
+    const crowdedReport = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: crowded,
+      transport: async (request) => {
+        crowdedPaths.push(request.path);
+        if (request.path.endsWith('/channels')) return { status: 200, body: channelBody() };
+        return { status: 200, body: { items: ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => ({ contentDetails: { videoId: id } })) } };
+      },
+    });
+    assert.equal(crowdedReport.code, 'too_many_videos');
+    assert.deepEqual(crowdedPaths, ['/youtube/v3/channels', '/youtube/v3/playlistItems']);
+    assert.equal(crowdedReport.quota.confirmedUnits, 2);
+    assert.equal(crowdedReport.quota.potentiallyConsumedUnits, 2);
+  });
+
+  test('records forbidden and rate-limit responses once and treats a timeout as ambiguous', async () => {
+    for (const status of [403, 429]) {
+      const file = lockPath();
+      let calls = 0;
+      const report = await runYouTubeOperationalSync({
+        env: approvedEnv(),
+        execute: true,
+        approval: APPROVAL_TOKEN,
+        lockPath: file,
+        fetchImpl: async () => {
+          calls += 1;
+          return { status, async text() { return JSON.stringify({ error: { message: `synthetic-secret-marker-${APPROVED_KEY_SUFFIX}` } }); } };
+        },
+      });
+      const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(report.code, status === 429 ? 'rate_limited' : 'provider_forbidden');
+      assert.equal(calls, 1);
+      assert.equal(lock.quota.confirmedUnits, 1);
+      assert.equal(lock.quota.potentiallyConsumedUnits, 1);
+      assert.equal(JSON.stringify(lock).includes('synthetic-secret-marker'), false);
+      assert.equal(lock.status, 'failed');
+    }
+    const file = lockPath();
+    const report = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      fetchImpl: async () => {
+        const error = new Error('timed out');
+        error.name = 'TimeoutError';
+        throw error;
+      },
+    });
+    const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(report.code, 'ambiguous_submission');
+    assert.equal(lock.status, 'ambiguous');
+    assert.equal(lock.quota.confirmedUnits, 0);
+    assert.equal(lock.quota.potentiallyConsumedUnits, 1);
+    const repeat = await runYouTubeOperationalSync({
+      env: approvedEnv(),
+      execute: true,
+      approval: APPROVAL_TOKEN,
+      lockPath: file,
+      fetchImpl: async () => { throw new Error('ambiguous request was repeated'); },
+    });
+    assert.equal(repeat.code, 'duplicate_execution');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).quota.potentiallyConsumedUnits, 1);
+  });
+
+  test('rejects an unexpected method or endpoint before a network call', async () => {
+    const transport = createOneShotTransport({
+      env: approvedEnv(),
+      fetchImpl: async () => { throw new Error('rejected request reached the network'); },
+    });
+    await assert.rejects(transport({ method: 'POST', path: '/youtube/v3/channels', query: { id: CHANNEL_ID } }), { code: 'unauthorized_operation' });
+    await assert.rejects(transport({ method: 'GET', path: '/youtube/v3/search', query: {} }), { code: 'unauthorized_operation' });
+    await assert.rejects(transport({ method: 'GET', path: '/youtube/v3/channels', query: { pageToken: 'next' } }), { code: 'unauthorized_operation' });
+  });
+
+  test('the production YouTube adapter stays disabled', () => {
+    assert.throws(
+      () => createLiveYouTubeAdapter({
+        UGC_ENABLED: 'true',
+        UGC_PROVIDER_EXECUTION_ENABLED: 'true',
+        YOUTUBE_API_KEY: `synthetic-secret-marker-${APPROVED_KEY_SUFFIX}`,
+      }),
+      (error) => error.code === 'provider_execution_disabled'
+    );
+  });
+});

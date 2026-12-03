@@ -462,6 +462,50 @@ router.all('/process-support-email', verifyCronSecret, async (req, res) => {
   }
 });
 
+async function ugcRetentionCleanup(req, res) {
+  const { cleanupActivation } = require('../services/ugc/policy/compliance');
+  const { executeCleanup } = require('../services/ugc/policy/retentionService');
+  const activation = cleanupActivation();
+  if (!activation.ok) {
+    return res.status(403).json({ success: false, code: activation.code, message: activation.message });
+  }
+  const result = await executeCleanup({ execute: true, batchSize: 25, timeLimitMs: 20000 });
+  return res.status(result.ok ? 200 : 409).json({
+    success: Boolean(result.ok),
+    code: result.code || 'completed',
+    executed: result.executed === true,
+  });
+}
+
+router.get('/ugc-retention-cleanup', verifyCronSecret, ugcRetentionCleanup);
+router.post('/ugc-retention-cleanup', verifyCronSecret, ugcRetentionCleanup);
+
+function ugcScheduler(req, res) {
+  const { schedulerHttpResult } = require('../services/ugc/sync/scheduleEligibility');
+  const result = schedulerHttpResult();
+  return res.status(result.status).json(result.body);
+}
+
+router.get('/ugc-scheduler', verifyCronSecret, ugcScheduler);
+router.post('/ugc-scheduler', verifyCronSecret, ugcScheduler);
+
+function ugcSchedule(req, res) {
+  const { scheduleHttpResult } = require('../services/ugc/sync/dispatcher');
+  const result = scheduleHttpResult();
+  return res.status(result.status).json(result.body);
+}
+
+function ugcDispatch(req, res) {
+  const { dispatchHttpResult } = require('../services/ugc/sync/dispatcher');
+  const result = dispatchHttpResult();
+  return res.status(result.status).json(result.body);
+}
+
+router.get('/ugc-schedule', verifyCronSecret, ugcSchedule);
+router.post('/ugc-schedule', verifyCronSecret, ugcSchedule);
+router.get('/ugc-dispatch', verifyCronSecret, ugcDispatch);
+router.post('/ugc-dispatch', verifyCronSecret, ugcDispatch);
+
 router.get('/health', (req, res) => {
   res.status(200).json({
     success: true,
