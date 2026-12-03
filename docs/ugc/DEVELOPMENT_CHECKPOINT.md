@@ -25,6 +25,7 @@ What differs from the feature branches:
 - Backend: the 39 screenshots in `docs/ugc/screenshots/` are not in `main`. They show provider-collected values. `docs/ugc/screenshots/README.md` explains this and `.gitignore` keeps image files out. The originals remain on `feat/ugc-intelligence-platform`.
 - Backend: `scripts/ugcAnalyticsPreview.js` and the `x-ugc-preview` CORS header were not carried over. That script answered `/api/admin/ugc/*` without a session, using a request header. The phase documents still mention it as history.
 - Frontend: the development-only fake sign-in for `admin` / `admin123` and the `x-ugc-preview` request header were removed from `src/utils/adminApi.js`. The workspace signs in with a real administrator against a real backend. The fixed proxy to port 5099 in `vite.config.js` was removed, and `npm run dev:ugc-local` was added.
+- Backend service: `services/ugc/operations/localOperation.js` replays a repeated request key before the cooldown, active-synchronization and financial checks refuse. Previously the second of two concurrent clicks could be answered 409 or 403 instead of the idempotent duplicate response. It still never submits provider work.
 - Backend test: `test/ugcLocalAdminOperations.test.js` no longer assumes the first of two concurrent requests wins.
 - Backend test: `test/ugcProductionSafety.test.js` is new (see Production safety).
 
@@ -66,7 +67,7 @@ Both UGC worktrees had uncommitted JEE mock-test email and marks edits. They wer
 
 The latest Instagram account observation is 642 followers, 395 following, and 10 provider-reported posts, observed at `2026-12-02T18:41:50.174Z`. November 30 still has reserved $0.50 and settled $0.003233. December 2 settled $0.003233 with reserved $0. Both original failed executions still have `actualUsd` null, charge `unknown`, and no provider run id. Their reserved amounts remain $0.10 and $0.40. The Phase 6B.5 authorization and the Phase 1F.2 retry stay closed. The `admins` collection is empty. No classification collection is present.
 
-The intermittent failures of `test/ugcLocalAdminOperations.test.js` that were first attributed to a shared Mongoose connection were a test race. Both concurrent requests in the duplicate-request test answer 202, and the test assumed the first call was the winner. The test now identifies the winner by the `duplicate` flag. With the fix it passed 15 of 15 alone and 6 of 6 together with `test/ugcOperationalControls.test.js` and `test/ugcOperationsApi.test.js`.
+The intermittent failures of `test/ugcLocalAdminOperations.test.js` that were first attributed to a shared Mongoose connection had two causes in the duplicate-request test, which sends two concurrent requests with the same key. The test assumed the first call was always the winner. Under load, the second request could also be refused 409 or 403 after seeing the first request's pending synchronization. The test now identifies the winner by the `duplicate` flag, and the service replays a known request key. The file then passed 15 of 15 alone and 6 of 6 together with `test/ugcOperationalControls.test.js` and `test/ugcOperationsApi.test.js`. There was no shared-connection collision: each file runs in its own process with its own in-memory database.
 
 Run the UGC suite one file per process:
 
