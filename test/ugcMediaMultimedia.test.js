@@ -519,7 +519,7 @@ describe('UGC multimedia preparation', () => {
   });
 
   test('Actor videoUrl is captured before strip and never persisted on presented content', async () => {
-    resetMediaHandoffsForTests();
+    await resetMediaHandoffsForTests();
     const presented = await presentInstagramItem({
       id: 'future-reel-1',
       type: 'Video',
@@ -552,12 +552,12 @@ describe('UGC multimedia preparation', () => {
     assert.equal(withActorExpiry.receipt.earliestExpiry, '2031-06-01T12:00:00.000Z');
     assert.equal(withActorExpiry.receipt.primaryCarouselGap, false);
     assert.equal(contentNeedsVisualEvidence({ contentType: 'reel' }), true);
-    const peeked = peekMediaHandoff('instagram', 'future-reel-1');
+    const peeked = await peekMediaHandoff('instagram', 'future-reel-1');
     assert.equal(peeked.readyCount >= 1, true);
-    const claimed = claimMediaHandoff('instagram', 'future-reel-1');
+    const claimed = await claimMediaHandoff('instagram', 'future-reel-1');
     assert.equal(claimed.ok, true);
     assert.equal(claimed.items[0].url.includes('t50.mp4'), true);
-    assert.equal(peekMediaHandoff('instagram', 'future-reel-1'), null);
+    assert.equal(await peekMediaHandoff('instagram', 'future-reel-1'), null);
     const pending = await noteIngestedContent({
       _id: '000000000000000000000001',
       platform: 'instagram',

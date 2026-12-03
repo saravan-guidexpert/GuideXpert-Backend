@@ -45,24 +45,63 @@ function runCommand(binary, args, options = {}) {
   });
 }
 
-async function probeMedia(file, options = {}) {
-  const binary = resolveFfprobe(options) || resolveFfmpeg(options) || 'ffprobe';
-  const result = await runCommand(binary, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], options);
-  if (result.code !== 0) throw commandFailure('invalid_media', 'The media file could not be inspected.');
-  const parsed = JSON.parse(result.stdout || '{}');
-  const streams = parsed.streams || [];
-  const video = streams.find((stream) => stream.codec_type === 'video') || null;
-  const audio = streams.find((stream) => stream.codec_type === 'audio') || null;
-  const duration = Number(parsed.format && parsed.format.duration);
+function probeFromFfmpegStderr(stderr) {
+  const durationMatch = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr || '');
+  let durationSeconds = null;
+  if (durationMatch) {
+    durationSeconds = (Number(durationMatch[1]) * 3600)
+      + (Number(durationMatch[2]) * 60)
+      + Number(durationMatch[3]);
+  }
+  const videoMatch = /Video:\s*([^,\s]+).*?,\s*(\d+)x(\d+)/.exec(stderr || '');
+  const audioMatch = /Audio:\s*([^,\s]+)/.exec(stderr || '');
   return {
-    durationSeconds: Number.isFinite(duration) ? duration : null,
-    width: video && video.width ? Number(video.width) : null,
-    height: video && video.height ? Number(video.height) : null,
-    videoCodec: video && video.codec_name ? video.codec_name : null,
-    audioCodec: audio && audio.codec_name ? audio.codec_name : null,
-    hasAudio: Boolean(audio),
-    valid: Boolean(video || audio),
+    durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : null,
+    width: videoMatch ? Number(videoMatch[2]) : null,
+    height: videoMatch ? Number(videoMatch[3]) : null,
+    videoCodec: videoMatch ? videoMatch[1] : null,
+    audioCodec: audioMatch ? audioMatch[1] : null,
+    hasAudio: Boolean(audioMatch),
+    valid: Boolean(videoMatch || audioMatch),
   };
+}
+
+async function probeMedia(file, options = {}) {
+  const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file];
+  const candidates = [resolveFfprobe(options), 'ffprobe'].filter(Boolean);
+  for (const binary of candidates) {
+    try {
+      const result = await runCommand(binary, args, options);
+      if (result.code === 0 && result.stdout) {
+        const parsed = JSON.parse(result.stdout || '{}');
+        const streams = parsed.streams || [];
+        const video = streams.find((stream) => stream.codec_type === 'video') || null;
+        const audio = streams.find((stream) => stream.codec_type === 'audio') || null;
+        const duration = Number(parsed.format && parsed.format.duration);
+        return {
+          durationSeconds: Number.isFinite(duration) ? duration : null,
+          width: video && video.width ? Number(video.width) : null,
+          height: video && video.height ? Number(video.height) : null,
+          videoCodec: video && video.codec_name ? video.codec_name : null,
+          audioCodec: audio && audio.codec_name ? audio.codec_name : null,
+          hasAudio: Boolean(audio),
+          valid: Boolean(video || audio),
+        };
+      }
+    } catch {
+      // Try the next candidate / ffmpeg stderr fallback.
+    }
+  }
+
+  const ffmpeg = resolveFfmpeg(options) || 'ffmpeg';
+  try {
+    const result = await runCommand(ffmpeg, ['-i', file, '-f', 'null', '-'], options);
+    const probed = probeFromFfmpegStderr(result.stderr || '');
+    if (probed.valid) return probed;
+  } catch {
+    // Fall through — invalid_media below.
+  }
+  throw commandFailure('invalid_media', 'The media file could not be inspected.');
 }
 
 async function extractFrames(source, directory, probe, options = {}) {

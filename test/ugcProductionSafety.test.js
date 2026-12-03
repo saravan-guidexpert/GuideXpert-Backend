@@ -74,6 +74,8 @@ const ROUTES = [
   ['GET', '/operations/overview'],
   ['GET', '/operations/history'],
   ['GET', '/operations/providers'],
+  ['POST', '/operations/multimedia-runtime-diagnostic'],
+  ['GET', '/operations/multimedia-authorization'],
   ['GET', '/operations/requests/request-key-1'],
   ['POST', `/operations/accounts/${ID}/verify`],
   ['POST', `/operations/accounts/${ID}/collect`],

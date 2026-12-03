@@ -43,9 +43,12 @@ function resolvePackaged(name) {
 }
 
 function resolveBinary(name, envName) {
+  // Prefer staged local validation binaries when present (working arch), then packaged
+  // ffmpeg-static / ffprobe-static (required on Vercel Linux), then PATH.
+  // Do not require UGC_FFMPEG_PATH / UGC_FFPROBE_PATH.
   return executable(process.env[envName])
-    || resolvePackaged(name)
     || executable(path.join(LOCAL_BIN, name))
+    || resolvePackaged(name)
     || resolveFromPath(name);
 }
 

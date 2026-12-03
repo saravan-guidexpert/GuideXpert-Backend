@@ -13,6 +13,12 @@ const inventory = require('./inventory');
 const states = require('./states');
 const binaries = require('./binaries');
 const handoff = require('./handoff');
+const durableHandoff = require('./durableHandoff');
+const budgetMs = require('./budgetMs');
+const multimediaAuthorization = require('./multimediaAuthorization');
+const runtimeDiagnostic = require('./runtimeDiagnostic');
+const deferred = require('./deferred');
+const sameInvocation = require('./sameInvocation');
 
 module.exports = {
   ...limits,
@@ -28,4 +34,10 @@ module.exports = {
   ...states,
   ...binaries,
   ...handoff,
+  ...durableHandoff,
+  ...budgetMs,
+  ...multimediaAuthorization,
+  ...runtimeDiagnostic,
+  ...deferred,
+  ...sameInvocation,
 };
