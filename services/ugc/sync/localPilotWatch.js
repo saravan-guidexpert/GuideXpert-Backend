@@ -23,7 +23,19 @@ function localPilotWatchPlan() {
   };
 }
 
-function armLocalPilotWatch(argv = []) {
+function armLocalPilotWatch(argv = [], env = process.env) {
+  const { refuseLocalWatcher } = require('./watcherHandover');
+  const refused = refuseLocalWatcher(env);
+  if (refused.refuse) {
+    return {
+      ...localPilotWatchPlan(),
+      armed: false,
+      started: false,
+      code: refused.code,
+      soleOwner: 'vercel_cron',
+      message: 'Local Instagram watcher ownership was transferred to Vercel. Refusing to arm.',
+    };
+  }
   const approved = argv.includes('--arm') && argv.includes('--approve') && argv[argv.indexOf('--approve') + 1] === APPROVAL;
   if (!approved) {
     return { ...localPilotWatchPlan(), started: false, code: 'pilot_inactive' };

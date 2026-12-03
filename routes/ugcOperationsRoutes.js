@@ -146,7 +146,7 @@ function buildOperationsRouter(options = {}) {
       accountId: { $in: result.accounts.map((account) => account.accountId) },
     }).select('accountId status expiresAt scope remainingProfile remainingContent maxOccurrences cumulativeExposureUsd historicalExposure').lean();
     const financeAllowed = grants.includes('view_financials');
-    const authorizationState = (accountId) => {
+    const manualAuthorizationState = (accountId) => {
       const mine = authorizationRows.filter((row) => String(row.accountId) === String(accountId) && row.scope !== 'recurring');
       if (mine.some((row) => row.status === 'active' && new Date(row.expiresAt).getTime() > now)) return 'active';
       if (mine.some((row) => row.status === 'expired' || new Date(row.expiresAt).getTime() <= now)) return 'expired';
@@ -155,7 +155,20 @@ function buildOperationsRouter(options = {}) {
     const executionMode = activation.ok
       ? (activation.mode === 'production' ? 'production' : 'local')
       : 'disabled';
-    result.liveExecution = activation.ok ? 'enabled' : 'disabled';
+    const liveSyncFlag = env.UGC_LIVE_SYNC_ENABLED === 'true';
+    result.liveExecution = activation.ok && liveSyncFlag ? 'enabled' : 'disabled';
+    result.execution = {
+      activationOk: activation.ok,
+      activationMode: activation.ok ? activation.mode : null,
+      liveSyncFlag,
+      ownership: env.UGC_WATCHER_HANDOVER === 'released' ? 'vercel_cron' : 'local_or_unreleased',
+      liveExecution: result.liveExecution,
+      reason: !activation.ok
+        ? (activation.message || 'Execution activation is inactive.')
+        : (!liveSyncFlag
+          ? 'UGC_LIVE_SYNC_ENABLED is not true on this runtime.'
+          : 'Activation and live-sync flags permit provider transport; financial admission and authorization still apply per operation.'),
+    };
     result.localExecution = {
       available: accessCode === 'available',
       mode: accessCode === 'available' ? executionMode : 'disabled',
@@ -170,18 +183,24 @@ function buildOperationsRouter(options = {}) {
       reason: accessReason,
     };
     result.accounts = result.accounts.map((account) => {
-      const authState = authorizationState(account.accountId);
+      const manualState = manualAuthorizationState(account.accountId);
+      const recurring = authorizationRows
+        .filter((row) => String(row.accountId) === String(account.accountId) && row.scope === 'recurring')
+        .sort((left, right) => Number(right.status === 'active') - Number(left.status === 'active'))[0] || null;
+      const recurringActive = Boolean(recurring && recurring.status === 'active' && new Date(recurring.expiresAt).getTime() > now);
       let code = accessCode;
       let reason = accessReason;
       if (accessCode === 'available' && account.platform === 'youtube') {
         code = 'youtube_restricted';
         reason = 'YouTube synchronization remains restricted.';
-      } else if (accessCode === 'available' && authState === 'expired') {
-        code = 'authorization_expired';
-        reason = 'The execution authorization has expired.';
-      } else if (accessCode === 'available' && authState !== 'active') {
-        code = 'authorization_missing';
-        reason = 'An active execution authorization is required.';
+      } else if (accessCode === 'available' && manualState === 'expired') {
+        code = 'manual_authorization_expired';
+        reason = 'The manual (non-recurring) execution authorization has expired.';
+      } else if (accessCode === 'available' && manualState !== 'active') {
+        code = 'manual_authorization_missing';
+        reason = recurringActive
+          ? 'No active manual authorization. A recurring authorization exists for the scheduler only and cannot be consumed by manual actions.'
+          : 'An active manual execution authorization is required for operator-triggered collection.';
       }
       const allowed = code === 'available';
       const action = {
@@ -196,26 +215,38 @@ function buildOperationsRouter(options = {}) {
       };
       const blockers = Array.isArray(account.blockers) ? account.blockers.filter((item) => item !== 'Live execution is disabled.') : [];
       if (!allowed) blockers.push(reason);
-      const recurring = authorizationRows
-        .filter((row) => String(row.accountId) === String(account.accountId) && row.scope === 'recurring')
-        .sort((left, right) => Number(right.status === 'active') - Number(left.status === 'active'))[0] || null;
       const automatic = account.policy && account.policy.enabled === true
         ? (account.policy.paused ? 'paused' : 'enabled')
         : 'disabled';
-      if (automatic === 'enabled' && (!recurring || recurring.status !== 'active')) {
+      if (automatic === 'enabled' && !recurringActive) {
         blockers.push('An enabled policy does not authorize expenditure. A recurring authorization is required.');
       }
       if (automatic === 'paused') blockers.push(account.policy.pauseReason || 'Automatic synchronization is paused.');
+      const scheduleEligible = activation.ok
+        && liveSyncFlag
+        && automatic === 'enabled'
+        && recurringActive
+        && account.platform === 'instagram'
+        && account.verified === true;
       const schedule = {
         automatic,
-        executionAvailable: false,
+        executionAvailable: scheduleEligible,
+        executionAvailabilityReason: scheduleEligible
+          ? 'Scheduler may consume the active recurring authorization when the next eligible window opens and financial admission passes.'
+          : (!activation.ok
+            ? 'Execution activation is inactive.'
+            : (!liveSyncFlag
+              ? 'Live synchronization flag is off.'
+              : (!recurringActive
+                ? 'No active recurring authorization.'
+                : (automatic !== 'enabled' ? 'Automatic policy is not enabled.' : 'Scheduler execution is not available.')))),
         profileIntervalMs: account.policy ? account.policy.profileIntervalMs : null,
         contentIntervalMs: account.policy ? account.policy.contentIntervalMs : null,
         maxContentItems: account.policy ? account.policy.maxContentItems : null,
         nextEligibleAt: account.policy ? account.policy.nextEligibleAt : null,
         lastAttemptedAt: account.policy ? account.policy.lastAttemptedAt : null,
         lastSucceededAt: account.policy ? account.policy.lastSucceededAt : null,
-        remainingOccurrences: recurring ? Math.min(Number(recurring.remainingProfile) || 0, Number(recurring.remainingContent) || 0) : 0,
+        remainingOccurrences: recurringActive ? Math.min(Number(recurring.remainingProfile) || 0, Number(recurring.remainingContent) || 0) : 0,
         maximumOccurrences: recurring ? recurring.maxOccurrences || null : null,
         authorizationStatus: recurring ? recurring.status : 'missing',
         authorizationExpiresAt: recurring ? recurring.expiresAt : null,
@@ -229,8 +260,22 @@ function buildOperationsRouter(options = {}) {
         ...account,
         manualSynchronization: action.available
           ? { available: true, reason: 'Confirmation is required before the request is sent.' }
-          : { available: false, reason },
-        authorization: { active: allowed, code, reason },
+          : { available: false, reason, code },
+        authorization: {
+          manual: { active: manualState === 'active', status: manualState, code, reason },
+          recurring: {
+            active: recurringActive,
+            status: recurring ? recurring.status : 'missing',
+            code: recurringActive ? 'recurring_active' : 'recurring_missing',
+            reason: recurringActive
+              ? 'Recurring authorization is reserved for the scheduler.'
+              : 'No active recurring authorization.',
+          },
+          // Backward-compatible summary for existing UI: manual operator actions only.
+          active: allowed,
+          code,
+          reason,
+        },
         blockers,
         actions: {
           verify,
@@ -242,7 +287,6 @@ function buildOperationsRouter(options = {}) {
         schedule,
       };
     });
-    result.liveExecution = 'disabled';
     sendRead(res, result);
   }));
 
