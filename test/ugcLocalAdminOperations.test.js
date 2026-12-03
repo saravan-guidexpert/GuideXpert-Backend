@@ -245,8 +245,13 @@ describe('UGC local admin operations', { timeout: 180000, concurrency: 1 }, () =
       body: { requestKey: 'fixture-click-001', remainingUsd: 999 },
     });
     const [accepted, duplicate] = await Promise.all([first, second]);
-    const acceptedBody = accepted.status === 202 ? accepted.body : duplicate.body;
-    const duplicateBody = accepted.status === 202 ? duplicate.body : accepted.body;
+    // Both requests answer 202. Which one wins the request-key insert is a race, so
+    // identify the winner by the duplicate flag instead of by call order.
+    assert.equal(accepted.status, 202);
+    assert.equal(duplicate.status, 202);
+    const bodies = [accepted.body, duplicate.body];
+    const acceptedBody = bodies.find((body) => body.duplicate === false) || {};
+    const duplicateBody = bodies.find((body) => body.duplicate === true) || {};
     assert.equal(acceptedBody.accepted, true);
     assert.equal(acceptedBody.executionId, null);
     assert.equal(acceptedBody.providerRequests, 0);
