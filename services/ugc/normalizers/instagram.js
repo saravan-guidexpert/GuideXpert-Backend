@@ -2,6 +2,7 @@
 
 const { normalizeItem } = require('../../../feasibility/instagram/normalize');
 const { publicField, stringId } = require('./contract');
+const { captureMediaHandoffFromRaw } = require('../media/handoff');
 
 function stripInstagramPayload(raw) {
   if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -80,14 +81,28 @@ function toContent(record, source) {
   };
 }
 
-function presentInstagramItem(raw, provider, retrievedAt, source) {
-  const record = normalizeItem(provider, stripInstagramPayload(raw), retrievedAt);
+async function presentInstagramItem(raw, provider, retrievedAt, source, options = {}) {
+  const provisionalId = raw && (raw.id || raw.shortCode);
+  const stripped = stripInstagramPayload(raw);
+  const record = normalizeItem(provider, stripped, retrievedAt);
   if (record.recordType === 'error') {
     return { ok: false, code: 'invalid_provider_response' };
   }
   if (record.recordType === 'profile') return { ok: true, profile: toProfile(record, source) };
   const content = toContent(record, source);
+  // Signed media URLs must never land on persisted content metadata.
   delete content.videoUrl;
+  const platformContentId = content.platformContentId && content.platformContentId.value
+    ? content.platformContentId.value
+    : provisionalId;
+  const captured = await captureMediaHandoffFromRaw(raw, {
+    platform: 'instagram',
+    platformContentId,
+    contentType: content.contentType && content.contentType.value,
+  }, options);
+  // Redacted receipt only — never attach ephemeralUrls onto the persisted content object.
+  content.mediaHandoff = captured.receipt;
+  content.mediaHandoffStatus = captured.ok ? 'ephemeral_ready' : 'unavailable';
   return { ok: true, content };
 }
 

@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcRetryAuthorizationSchema = new mongoose.Schema({
   authorizationKey: { type: String, required: true, maxlength: 80 },
@@ -35,5 +36,5 @@ ugcRetryAuthorizationSchema.index(
   { unique: true, name: 'ugc_retry_authorization_key' }
 );
 
-const UgcRetryAuthorization = mongoose.model('UgcRetryAuthorization', ugcRetryAuthorizationSchema);
+const UgcRetryAuthorization = bindUgcModel('UgcRetryAuthorization', ugcRetryAuthorizationSchema);
 module.exports = UgcRetryAuthorization;

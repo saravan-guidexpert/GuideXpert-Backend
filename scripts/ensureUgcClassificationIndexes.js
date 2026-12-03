@@ -14,6 +14,12 @@ const { assertCliAllowed } = require('./ensureUgcCreatorIndexes');
 const INDEXES = [
   {
     collection: 'ugc_classification_attempts',
+    name: 'ugc_classification_attempts_content',
+    keys: { contentId: 1 },
+    options: { unique: true },
+  },
+  {
+    collection: 'ugc_classification_attempts',
     name: 'ugc_classification_attempts_key',
     keys: { idempotencyKey: 1 },
     options: { unique: true },

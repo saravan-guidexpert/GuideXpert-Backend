@@ -1,11 +1,10 @@
 'use strict';
 
-const { planLocalAuthorization, PHASE_6D } = require('../services/ugc/execution/localInstagramAuthorization');
-
-const URI = 'mongodb://127.0.0.1:27018/ugc_validation';
+const { planLocalAuthorization, replacementAuthorizationInput } = require('../services/ugc/execution/localInstagramAuthorization');
+const { connectValidationDb } = require('../services/ugc/validation/connectValidationDb');
 
 function approved(argv) {
-  return argv.includes('--issue') && argv.includes('--approve') && argv[argv.indexOf('--approve') + 1] === 'phase-6d-local-ui';
+  return argv.includes('--issue') && argv.includes('--approve') && argv[argv.indexOf('--approve') + 1] === 'phase-6d-local-ui-replacement-01';
 }
 
 function actorId(argv) {
@@ -32,27 +31,24 @@ async function issueFromCommand(argv) {
     return { ok: false, code: 'unauthorized', issued: false, writesDatabase: false, providerRequests: 0 };
   }
   const mongoose = require('mongoose');
-  await mongoose.connect(URI, { autoIndex: false, serverSelectionTimeoutMS: 5000 });
-  const database = mongoose.connection.db.databaseName;
-  const host = mongoose.connection.host;
-  if (host !== '127.0.0.1' || database !== 'ugc_validation') {
-    await mongoose.disconnect();
+  try {
+    await connectValidationDb();
+  } catch (err) {
+    if (mongoose.connection.readyState !== 0) await mongoose.disconnect().catch(() => {});
     return { ok: false, code: 'database_refused', issued: false, writesDatabase: false, providerRequests: 0 };
   }
-  const { issueOperationalAuthorization } = require('../services/ugc/execution/operationalAuthorization');
-  const issued = await issueOperationalAuthorization({
-    authorizationKey: PHASE_6D.authorizationKey,
-    accountId: PHASE_6D.accountId,
-    provider: PHASE_6D.provider,
-    platform: PHASE_6D.platform,
-    operations: PHASE_6D.operations,
-    maxContentItems: PHASE_6D.maxContentItems,
-    maxProfileExecutions: PHASE_6D.maxProfileExecutions,
-    maxContentExecutions: PHASE_6D.maxContentExecutions,
-    maxExposureUsd: PHASE_6D.maxExposureUsd,
-    expiresAt: new Date(Date.now() + PHASE_6D.expiresInMs),
-    scope: PHASE_6D.scope,
-  }, actor, new Date());
+  const { issueBoundedAuthorization } = require('../services/ugc/execution/operationalAuthorization');
+  const UgcSynchronization = require('../models/UgcSynchronization');
+  const { ACTIVE_SYNC_STATUSES } = require('../models/UgcSynchronization');
+  const active = await UgcSynchronization.countDocuments({
+    accountId: replacementAuthorizationInput().accountId,
+    status: { $in: ACTIVE_SYNC_STATUSES },
+  });
+  if (active !== 0) {
+    await mongoose.disconnect();
+    return { ok: false, code: 'duplicate_synchronization', issued: false, writesDatabase: false, providerRequests: 0 };
+  }
+  const issued = await issueBoundedAuthorization(replacementAuthorizationInput(), actor, new Date());
   await mongoose.disconnect();
   return {
     ok: issued.ok === true,

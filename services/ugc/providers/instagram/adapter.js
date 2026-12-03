@@ -235,7 +235,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
     const submitted = await submitRun({ profileUrl, mode: 'profile', ...options });
     if (submitted.outcome !== 'succeeded') return { operation: 'resolveAccount', ...submitted, profile: null };
     const items = await getDatasetItems(submitted);
-    const presented = presentInstagramItem(items[0], actorId, new Date().toISOString(), {
+    const presented = await presentInstagramItem(items[0], actorId, new Date().toISOString(), {
       actorId,
       runId: submitted.runId,
     });
@@ -253,7 +253,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
     const items = await getDatasetItems(submitted);
     const content = [];
     for (const item of items) {
-      const presented = presentInstagramItem(item, actorId, new Date().toISOString(), {
+      const presented = await presentInstagramItem(item, actorId, new Date().toISOString(), {
         actorId,
         runId: submitted.runId,
       });
@@ -291,7 +291,15 @@ function createLiveInstagramAdapter(env = process.env) {
   if (env.UGC_INSTAGRAM_PRIMARY_ACTOR === FALLBACK_ACTOR) {
     throw providerError('fallback_disabled', 'The Instagram fallback provider is disabled.', { retryable: false });
   }
-  throw providerError('provider_execution_disabled', 'Live Instagram execution is not wired in this phase.', { retryable: false });
+  if (env.UGC_PROVIDER_FALLBACK_ENABLED === 'true') {
+    throw providerError('fallback_disabled', 'Provider fallback must stay disabled.', { retryable: false });
+  }
+  const { createProductionInstagramTransport } = require('./productionTransport');
+  const transport = createProductionInstagramTransport(env);
+  return createInstagramAdapter({
+    request: transport.instagramRequest.bind(transport),
+    actorId: env.UGC_INSTAGRAM_PRIMARY_ACTOR,
+  });
 }
 
 module.exports = {

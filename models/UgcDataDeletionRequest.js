@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcDataDeletionRequestSchema = new mongoose.Schema({
   requestKey: { type: String, required: true, maxlength: 120 },
@@ -31,5 +32,4 @@ ugcDataDeletionRequestSchema.index(
   { unique: true, name: 'ugc_data_deletion_request_key' }
 );
 
-module.exports = mongoose.models.UgcDataDeletionRequest
-  || mongoose.model('UgcDataDeletionRequest', ugcDataDeletionRequestSchema);
+module.exports = bindUgcModel('UgcDataDeletionRequest', ugcDataDeletionRequestSchema);

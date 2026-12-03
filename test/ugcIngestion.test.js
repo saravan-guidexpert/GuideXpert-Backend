@@ -97,8 +97,8 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
     });
   }
 
-  function profile(overrides = {}) {
-    const presented = presentInstagramItem({
+  async function profile(overrides = {}) {
+    const presented = await presentInstagramItem({
       id: INSTAGRAM_ID,
       username: '___venkat.__.32',
       fullName: 'ᴠᴇɴᴋᴀᴛ :⁠^⁠)',
@@ -111,8 +111,8 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
     return presented.profile;
   }
 
-  function content(raw, retrievedAt = '2026-11-30T16:14:07.038Z') {
-    const presented = presentInstagramItem({
+  async function content(raw, retrievedAt = '2026-11-30T16:14:07.038Z') {
+    const presented = await presentInstagramItem({
       ownerId: INSTAGRAM_ID,
       timestamp: '2026-07-14T13:46:31.000Z',
       likes: 89,
@@ -125,7 +125,7 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('ingests an Instagram profile from the stored result and preserves its observation time', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'profile');
-    const stored = await execution(account, 'instagram_profile', { profile: profile() });
+    const stored = await execution(account, 'instagram_profile', { profile: await profile() });
     const fingerprint = fingerprintResult(stored.result);
     const saved = await ingestExecution(stored._id, { clock: () => new Date('2027-01-01T00:00:00.000Z') });
     const again = await ingestExecution(stored._id);
@@ -147,8 +147,8 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
   test('ingests Instagram content, including a collaborator owner, without a second snapshot on replay', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'content');
     const items = [
-      content({ id: '3941108712640382891', type: 'Sidecar' }),
-      content({
+      await content({ id: '3941108712640382891', type: 'Sidecar' }),
+      await content({
         id: '3930219418973018757',
         type: 'Video',
         productType: 'clips',
@@ -217,10 +217,10 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('a partial item failure stays partial and a replay does not duplicate the saved item', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'partial');
-    const bad = content({ id: '200', type: 'Sidecar' });
+    const bad = await content({ id: '200', type: 'Sidecar' });
     bad.viewsAreNotPlays = false;
     const stored = await execution(account, 'instagram_content', {
-      content: [content({ id: '100', type: 'Image', likes: 5 }), bad],
+      content: [await content({ id: '100', type: 'Image', likes: 5 }), bad],
     });
     const saved = await ingestExecution(stored._id);
     const again = await ingestExecution(stored._id);
@@ -234,32 +234,32 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('rejects a failed execution, an identity mismatch, and an archived creator', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'reject');
-    const failed = await execution(account, 'instagram_profile', { profile: profile() }, { status: 'failed', key: 'failed' });
+    const failed = await execution(account, 'instagram_profile', { profile: await profile() }, { status: 'failed', key: 'failed' });
     const rejected = await ingestExecution(failed._id);
     assert.equal(rejected.code, 'execution_not_succeeded');
     assert.equal((await UgcIngestion.findOne({ executionId: failed._id }).lean()).status, 'skipped');
-    const mismatched = profile();
+    const mismatched = await profile();
     mismatched.platformAccountId = { value: 'other', availability: 'present' };
     const mismatchExecution = await execution(account, 'instagram_profile', { profile: mismatched }, { key: 'mismatch' });
     const mismatch = await ingestExecution(mismatchExecution._id);
     assert.equal(mismatch.code, 'identity_mismatch');
     const archived = await verifiedAccount('instagram', '555', 'archived', { creatorStatus: 'archived' });
-    const archivedExecution = await execution(archived, 'instagram_profile', { profile: { ...profile(), platformAccountId: { value: '555', availability: 'present' } } });
+    const archivedExecution = await execution(archived, 'instagram_profile', { profile: { ...await profile(), platformAccountId: { value: '555', availability: 'present' } } });
     const archivedResult = await ingestExecution(archivedExecution._id);
     assert.equal(archivedResult.code, 'creator_archived');
     await UgcCreatorAccount.updateOne({ _id: account._id }, { status: 'archived' });
-    const activeExecution = await execution(account, 'instagram_profile', { profile: profile() }, { key: 'archived-account' });
+    const activeExecution = await execution(account, 'instagram_profile', { profile: await profile() }, { key: 'archived-account' });
     assert.equal((await ingestExecution(activeExecution._id)).code, 'account_unavailable');
     assert.equal(await UgcAccountMetricSnapshot.countDocuments(), 0);
-    assert.equal((await ingestExecution(failed._id, { result: { profile: profile() } })).code, 'client_result_rejected');
+    assert.equal((await ingestExecution(failed._id, { result: { profile: await profile() } })).code, 'client_result_rejected');
   });
 
   test('recovers interrupted ingestion without a second snapshot or a provider status change', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'recover');
     const stored = await execution(account, 'instagram_content', {
       content: [
-        content({ id: '301', type: 'Sidecar' }),
-        content({ id: '302', type: 'Image', timestamp: '2026-02-02T00:00:00.000Z', likes: 4 }),
+        await content({ id: '301', type: 'Sidecar' }),
+        await content({ id: '302', type: 'Image', timestamp: '2026-02-02T00:00:00.000Z', likes: 4 }),
       ],
     });
     const steps = ['content', 'association', 'snapshot', 'item', 'completion'];
@@ -287,7 +287,7 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('a current lease blocks another worker and an expired lease can be recovered', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'race');
-    const stored = await execution(account, 'instagram_profile', { profile: profile() });
+    const stored = await execution(account, 'instagram_profile', { profile: await profile() });
     await assert.rejects(
       () => ingestExecution(stored._id, { interruptAfter: 'completion', leaseMs: 60000, workerId: 'worker-a' }),
       (err) => err.code === 'interrupted'
@@ -306,7 +306,7 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('a changed stored result is not ingested over a completed observation', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'frozen');
-    const stored = await execution(account, 'instagram_profile', { profile: profile() });
+    const stored = await execution(account, 'instagram_profile', { profile: await profile() });
     await ingestExecution(stored._id);
     const snapshot = await UgcAccountMetricSnapshot.findOne().lean();
     stored.result.profile.followerCount = { value: 1, availability: 'present' };
@@ -321,7 +321,7 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('ingestion does not change an unresolved reservation or a known settled charge', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'ledger');
-    const succeeded = await execution(account, 'instagram_profile', { profile: profile() }, {
+    const succeeded = await execution(account, 'instagram_profile', { profile: await profile() }, {
       key: 'settled-profile',
       actualUsd: 0.001193,
       chargeState: 'known',
@@ -362,10 +362,10 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
 
   test('a missing metric stays missing and a batch limit leaves the next execution pending', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'sparse');
-    const sparse = profile();
+    const sparse = await profile();
     delete sparse.followerCount;
-    const first = await execution(account, 'instagram_profile', { profile: { ...profile(), followerCount: { value: null, availability: 'missing' } } }, { key: 'sparse-profile' });
-    const second = await execution(account, 'instagram_content', { content: [content({ id: '401', type: 'Image' })] }, { key: 'next-content' });
+    const first = await execution(account, 'instagram_profile', { profile: { ...await profile(), followerCount: { value: null, availability: 'missing' } } }, { key: 'sparse-profile' });
+    const second = await execution(account, 'instagram_content', { content: [await content({ id: '401', type: 'Image' })] }, { key: 'next-content' });
     await ingestExecution(first._id);
     const limited = await ingestExecutions([second._id, first._id], { limit: 1 });
     assert.equal((await UgcAccountMetricSnapshot.findOne().lean()).followerCount.availability, 'missing');
@@ -374,14 +374,16 @@ describe('UGC content ingestion', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(sparse.followerCount, undefined);
   });
 
-  test('the backfill command refuses a remote database and an execution outside the allow list', async () => {
+  test('the backfill command refuses the production application database and an execution outside the allow list', async () => {
     await assert.rejects(
-      async () => assertIngestionTarget({ MONGODB_URI: 'mongodb+srv://example.mongodb.net/ugc_validation' }, []),
-      { code: 'remote_refused' }
+      async () => assertIngestionTarget({ MONGODB_URI: 'mongodb+srv://example.mongodb.net/test' }, []),
+      { code: 'production_database_refused' }
     );
     await assert.rejects(
       async () => assertIngestionTarget({ MONGODB_URI: 'mongodb://127.0.0.1:27018/ugc_validation' }, ['6b0d9c7f6485dc04190f76d1']),
       { code: 'execution_not_allowed' }
     );
+    const allowed = assertIngestionTarget({ MONGODB_URI: 'mongodb+srv://example.mongodb.net/ugc_validation' }, []);
+    assert.equal(allowed.dbName, 'ugc_validation');
   });
 });

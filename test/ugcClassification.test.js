@@ -170,7 +170,8 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
 
     const second = buildEvidence({ ...content, caption: 'A different cooking recipe' });
     const blocked = await enqueueClassification(content, second.evidence);
-    assert.equal(blocked.attempt.status, 'skipped');
+    assert.equal(blocked.duplicate, true);
+    assert.equal(blocked.attempt.status, 'classified');
     const active = await UgcContentClassification.findOne({ contentId: content.contentId, active: true }).lean();
     assert.equal(active.primaryGenre, 'education_learning');
     assert.equal(active.version, 1);
@@ -222,7 +223,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
     const reclaimed = await claimAttempt({ owner: 'c' });
     await UgcClassificationAttempt.updateOne({ _id: reclaimed._id }, { $set: { submissionStarted: true, leaseExpiresAt: new Date('2026-12-01T00:00:00.000Z') } });
     const ambiguous = await recoverExpiredLeases({ now: new Date('2026-12-02T00:00:00.000Z') });
-    assert.equal(ambiguous[0].status, 'failed');
+    assert.equal(ambiguous[0].status, 'submission_unknown');
     assert.equal(ambiguous[0].ambiguous, true);
     assert.equal(await claimAttempt({ owner: 'd' }), null);
 
@@ -238,12 +239,12 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
         return mockClassify(value);
       },
     });
-    assert.equal(timed.attempt.status, 'failed');
+    assert.equal(timed.attempt.status, 'submission_unknown');
     assert.equal(timed.attempt.ambiguous, true);
     assert.equal(timed.attempt.error.code, 'ambiguous_submission');
     const repeated = await enqueueClassification(other, otherEvidence);
     assert.equal(repeated.duplicate, true);
-    assert.equal(repeated.attempt.status, 'failed');
+    assert.equal(repeated.attempt.status, 'submission_unknown');
   });
 
   test('invalid model output is bounded and insufficient evidence is unclassified', async () => {
@@ -258,32 +259,34 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
     const content = identity();
     const evidence = buildEvidence({ ...content, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(content, evidence);
-    let attempt = await claimAttempt({ owner: 'invalid' });
-    let result = await processAttempt(attempt, evidence, { classify: async () => ({ primaryGenre: 'reel' }) });
-    assert.equal(result.attempt.status, 'pending');
-    attempt = await claimAttempt({ owner: 'invalid-2' });
-    result = await processAttempt(attempt, evidence, { classify: async () => ({ primaryGenre: 'reel' }) });
-    attempt = await claimAttempt({ owner: 'invalid-3' });
-    result = await processAttempt(attempt, evidence, { classify: async () => ({ primaryGenre: 'reel' }) });
-    assert.equal(result.attempt.status, 'failed');
+    const attempt = await claimAttempt({ owner: 'invalid' });
+    const result = await processAttempt(attempt, evidence, { classify: async () => ({ primaryGenre: 'reel' }) });
+    assert.equal(result.attempt.status, 'review_required');
     assert.equal(result.attempt.error.code, 'invalid_model_response');
+    assert.equal(await claimAttempt({ owner: 'invalid-2' }), null);
+    const stored = await UgcContentClassification.findOne({ contentId: content.contentId, active: true }).lean();
+    assert.equal(stored.primaryGenre, 'unclassified');
+    assert.equal(stored.reviewRequired, true);
   });
 
-  test('a new evidence fingerprint keeps the previous classification version', async () => {
+  test('a caption or model change does not classify the same content again', async () => {
     const content = identity();
     const first = buildEvidence({ ...content, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(content, first);
     await processAttempt(await claimAttempt({ owner: 'v1' }), first);
+    const previousModel = process.env.UGC_GEMINI_MODEL;
+    process.env.UGC_GEMINI_MODEL = 'gpt-6-luna';
     const second = buildEvidence({ ...content, caption: 'A cooking recipe for biryani' }).evidence;
-    await enqueueClassification(content, second);
-    const done = await processAttempt(await claimAttempt({ owner: 'v2' }), second);
-    assert.equal(done.attempt.status, 'classified');
-    const rows = await UgcContentClassification.find({ contentId: content.contentId }).sort({ version: 1 }).lean();
-    assert.equal(rows.length, 2);
-    assert.equal(rows[0].active, false);
-    assert.equal(rows[1].active, true);
-    assert.equal(rows[1].version, 2);
-    assert.equal(rows[1].primaryGenre, 'food_cooking');
+    const again = await enqueueClassification(content, second);
+    if (previousModel == null) delete process.env.UGC_GEMINI_MODEL;
+    else process.env.UGC_GEMINI_MODEL = previousModel;
+    assert.equal(again.duplicate, true);
+    assert.equal(await claimAttempt({ owner: 'v2' }), null);
+    const rows = await UgcContentClassification.find({ contentId: content.contentId }).lean();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].active, true);
+    assert.equal(rows[0].version, 1);
+    assert.equal(rows[0].primaryGenre, 'technology_ai');
   });
 
   test('genre analytics count canonical content once and label secondary overlap', () => {

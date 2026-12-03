@@ -16,7 +16,8 @@ const MAX_BATCH = 100;
 const DEFAULT_TIME_LIMIT_MS = 25000;
 
 function databaseName() {
-  return mongoose.connection && mongoose.connection.name ? mongoose.connection.name : '';
+  const { ugcDatabaseName } = require('../db/connection');
+  return ugcDatabaseName() || (mongoose.connection && mongoose.connection.name) || '';
 }
 
 function persistentDatabase() {

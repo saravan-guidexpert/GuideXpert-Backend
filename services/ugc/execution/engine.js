@@ -158,7 +158,24 @@ function createExecutionEngine(options = {}) {
       updatedBy: input.actorId,
     };
     let syncConsumed = null;
-    if (openCharge && !retryConsumed) {
+    let operationPermit = null;
+    if (input.operationPermit) {
+      if (input.syncAuthorizationKey || input.retryAuthorizationKey) {
+        return failure('invalid_configuration', 'A bound operation cannot also use a historical authorization.');
+      }
+      const { assertSubmissionPermit } = require('./operationBinding');
+      const permitted = await assertSubmissionPermit(input.operationPermit, {
+        operation,
+        idempotencyKey: input.idempotencyKey,
+        maxApprovedUsd,
+        resultsLimit: request.resultsLimit,
+        now: clock(),
+      });
+      if (!permitted.ok) {
+        return { ok: false, code: permitted.code, message: permitted.message, execution: openCharge };
+      }
+      operationPermit = permitted.permit;
+    } else if (openCharge && !retryConsumed) {
       if (input.syncAuthorizationKey && input.retryAuthorizationKey) {
         return failure('invalid_configuration', 'A new synchronization cannot also retry the historical submission.');
       }
@@ -207,6 +224,10 @@ function createExecutionEngine(options = {}) {
     try {
       const created = await UgcProviderExecution.create(payload);
       if (retryConsumed) await recordConsumedExecution(retryConsumed, created._id);
+      if (operationPermit) {
+        const { recordStageSubmission } = require('./operationBinding');
+        await recordStageSubmission(operationPermit, operation, created._id);
+      }
       if (syncConsumed) {
         const { recordSyncConsumption } = require('./syncAuthorization');
         await recordSyncConsumption(input.syncAuthorizationKey, syncConsumed, created._id);
@@ -222,7 +243,13 @@ function createExecutionEngine(options = {}) {
         throw err;
       }
       const existing = await UgcProviderExecution.findOne({ idempotencyKey: input.idempotencyKey }).lean();
-      if (existing && sameIntent(existing, payload)) return { ok: true, created: false, execution: existing };
+      if (existing && sameIntent(existing, payload)) {
+        if (operationPermit) {
+          const { recordStageSubmission } = require('./operationBinding');
+          await recordStageSubmission(operationPermit, operation, existing._id);
+        }
+        return { ok: true, created: false, execution: existing };
+      }
       const active = await UgcProviderExecution.findOne({
         accountId: account._id,
         operation,
@@ -433,7 +460,7 @@ function createExecutionEngine(options = {}) {
     const items = await adapters.instagram.getDatasetItems(run);
     const retrievedAt = clock().toISOString();
     if (execution.operation === 'instagram_profile') {
-      const presented = presentInstagramItem(items[0], PRIMARY_ACTOR, retrievedAt, { runId: run.runId });
+      const presented = await presentInstagramItem(items[0], PRIMARY_ACTOR, retrievedAt, { runId: run.runId });
       if (!presented.ok || !presented.profile) {
         throw providerError('invalid_provider_response', 'The provider profile could not be normalized.', { retryable: false });
       }
@@ -441,7 +468,7 @@ function createExecutionEngine(options = {}) {
     }
     const content = [];
     for (const item of items) {
-      const presented = presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId });
+      const presented = await presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId });
       if (!presented.ok || !presented.content) continue;
       const ownerId = presented.content.platformAccountId.value;
       presented.content.collaboratorOwned = Boolean(execution.request.trackedAccountId)

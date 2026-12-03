@@ -81,8 +81,8 @@ A persistence retry reads the stored execution. It does not call an adapter and 
 The command does not load `.env` and does not read provider credentials. It refuses a remote URI, a database other than `ugc_validation`, and any execution id outside the three allow-listed ids.
 
 ```bash
-MONGODB_URI=mongodb://127.0.0.1:27018/ugc_validation node scripts/ugcIngestExecutions.js
-MONGODB_URI=mongodb://127.0.0.1:27018/ugc_validation node scripts/ugcIngestExecutions.js --apply
+UGC_VALIDATION_DATABASE=ugc_validation node scripts/ugcIngestExecutions.js
+UGC_VALIDATION_DATABASE=ugc_validation node scripts/ugcIngestExecutions.js --apply
 ```
 
 The dry run printed three succeeded executions: the Instagram profile observed at `2026-11-30T16:13:51.872Z`, five Instagram items observed at `2026-11-30T16:14:07.038Z`, and the YouTube channel observed at `2026-11-30T15:55:44.919Z` with five videos observed at `2026-11-30T15:55:45.468Z`. Indexes were verified before either mode wrote. The two ingestion indexes were created on this local database only.

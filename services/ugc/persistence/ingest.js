@@ -274,7 +274,7 @@ async function persistContentItem(input) {
   if (input.interruptAfter === 'snapshot') {
     throw Object.assign(new Error('Persistence stopped after the metric snapshot.'), { code: 'interrupted' });
   }
-  return {
+  const result = {
     ok: true,
     created: snapshot.created,
     replayed: !snapshot.created,
@@ -282,6 +282,15 @@ async function persistContentItem(input) {
     association: associated.association,
     snapshot: snapshot.snapshot,
   };
+  if (saved.content && saved.content.platform === 'instagram') {
+    try {
+      const { noteIngestedContent } = require('../classification/eligibility');
+      result.classificationEligibility = await noteIngestedContent(saved.content);
+    } catch (err) {
+      result.classificationEligibility = { ok: false, eligible: false, recorded: false, code: 'eligibility_not_recorded', liveSubmission: 'disabled' };
+    }
+  }
+  return result;
 }
 
 async function persistNormalizedResult(input) {

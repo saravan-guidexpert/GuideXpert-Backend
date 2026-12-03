@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcBudgetDaySchema = new mongoose.Schema({
   dayKey: { type: String, required: true, maxlength: 10 },
@@ -27,5 +28,5 @@ ugcBudgetDaySchema.index(
   { unique: true, name: 'ugc_budget_days_provider' }
 );
 
-const UgcBudgetDay = mongoose.model('UgcBudgetDay', ugcBudgetDaySchema);
+const UgcBudgetDay = bindUgcModel('UgcBudgetDay', ugcBudgetDaySchema);
 module.exports = UgcBudgetDay;

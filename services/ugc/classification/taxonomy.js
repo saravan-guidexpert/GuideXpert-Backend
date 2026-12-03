@@ -46,6 +46,7 @@ const UNCLASSIFIED = {
 
 const PRESENTATION_STYLES = ['vlog', 'tutorial', 'interview', 'skit', 'review', 'commentary', 'performance', 'announcement', 'other', 'unknown'];
 const PROMOTIONAL_INTENTS = ['none', 'promotional', 'sponsored', 'unknown'];
+const CONTENT_INTENTS = ['educational', 'entertainment', 'informational', 'mixed', 'unknown'];
 const CONTENT_FORMATS = ['image', 'carousel', 'video', 'reel', 'unknown'];
 const EVIDENCE_MODES = ['metadata_only', 'visual', 'audio_text', 'multimodal'];
 const CLASSIFICATION_OUTCOMES = ['classified', 'insufficient_evidence'];
@@ -158,6 +159,7 @@ module.exports = {
   UNCLASSIFIED,
   PRESENTATION_STYLES,
   PROMOTIONAL_INTENTS,
+  CONTENT_INTENTS,
   CONTENT_FORMATS,
   EVIDENCE_MODES,
   CLASSIFICATION_OUTCOMES,

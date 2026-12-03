@@ -6,15 +6,17 @@ const requireAdminSection = require('../middleware/requireAdminSection');
 const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
 const { readOperationsOverview, readSynchronizationHistory, readProviderReadiness } = require('../services/ugc/operations/readiness');
-const { localExecutionActivation, isPreviewToken } = require('../services/ugc/operations/localActivation');
+const { isPreviewToken } = require('../services/ugc/operations/localActivation');
+const { executionActivation } = require('../services/ugc/operations/productionActivation');
 const { acceptLocalOperation, readOperationProgress } = require('../services/ugc/operations/localOperation');
-const { attachOperatorGrants } = require('../services/ugc/operations/permissions');
+const { attachOperatorGrants, decideOperation } = require('../services/ugc/operations/permissions');
+const { updateAutomaticSchedule } = require('../services/ugc/sync/scheduledOccurrence');
 const UgcOperationalAuthorization = require('../models/UgcOperationalAuthorization');
 
 const EXPECTED_APIFY_USER = 'DMESa3klvZdnInBLw';
 
 async function readServerPreflight() {
-  const activation = localExecutionActivation(process.env);
+  const activation = executionActivation(process.env);
   if (!activation.ok) {
     return { ok: false, code: 'preflight_failed', errors: ['preflight_missing'], providerRequests: 0, liveCall: false };
   }
@@ -88,7 +90,7 @@ function buildOperationsRouter(options = {}) {
   }
 
   async function accept(operation, req, res) {
-    const activation = localExecutionActivation(env);
+    const activation = executionActivation(env);
     const token = tokenFrom(req);
     if (!activation.ok || isPreviewToken(token)) return refuseExecution(req, res);
     const admin = await attachOperatorGrants(req.admin);
@@ -126,31 +128,109 @@ function buildOperationsRouter(options = {}) {
 
   router.get('/overview', gate, handle(async (req, res) => {
     const result = await readOperationsOverview(req.query);
-    const activation = localExecutionActivation(env);
+    const activation = executionActivation(env);
     const admin = await attachOperatorGrants(req.admin);
-    const permitted = activation.ok && admin && Array.isArray(admin.ugcGrants) && admin.ugcGrants.includes('request_synchronization');
-    const authorizations = permitted
-      ? await UgcOperationalAuthorization.find({ status: 'active' }).select('accountId').lean()
-      : [];
-    const allowedAccounts = new Set(authorizations.map((row) => String(row.accountId)));
-    result.localExecution = permitted
-      ? { available: true, mode: 'local', reason: 'A local administrator with an active authorization can request one bounded operation.' }
-      : { available: false, mode: 'disabled', reason: 'Local execution is not activated. Production execution remains disabled.' };
+    const grants = admin && Array.isArray(admin.ugcGrants) ? admin.ugcGrants : [];
+    const permissionGranted = grants.includes('request_synchronization');
+    let accessCode = 'available';
+    let accessReason = 'A local administrator with an active authorization can request one bounded operation.';
+    if (!activation.ok) {
+      accessCode = 'local_execution_inactive';
+      accessReason = activation.message || 'Local and production execution are inactive.';
+    } else if (!permissionGranted) {
+      accessCode = 'synchronization_permission_missing';
+      accessReason = 'This administrator does not have the synchronization permission.';
+    }
+    const now = Date.now();
+    const authorizationRows = await UgcOperationalAuthorization.find({
+      accountId: { $in: result.accounts.map((account) => account.accountId) },
+    }).select('accountId status expiresAt scope remainingProfile remainingContent maxOccurrences cumulativeExposureUsd historicalExposure').lean();
+    const financeAllowed = grants.includes('view_financials');
+    const authorizationState = (accountId) => {
+      const mine = authorizationRows.filter((row) => String(row.accountId) === String(accountId) && row.scope !== 'recurring');
+      if (mine.some((row) => row.status === 'active' && new Date(row.expiresAt).getTime() > now)) return 'active';
+      if (mine.some((row) => row.status === 'expired' || new Date(row.expiresAt).getTime() <= now)) return 'expired';
+      return 'missing';
+    };
+    const executionMode = activation.ok
+      ? (activation.mode === 'production' ? 'production' : 'local')
+      : 'disabled';
+    result.liveExecution = activation.ok ? 'enabled' : 'disabled';
+    result.localExecution = {
+      available: accessCode === 'available',
+      mode: accessCode === 'available' ? executionMode : 'disabled',
+      code: accessCode,
+      reason: accessReason,
+    };
+    result.access = {
+      localExecution: accessCode === 'local_execution_inactive' ? 'inactive' : 'available',
+      executionMode,
+      synchronizationPermission: permissionGranted ? 'granted' : 'missing',
+      code: accessCode,
+      reason: accessReason,
+    };
     result.accounts = result.accounts.map((account) => {
-      const allowed = permitted && allowedAccounts.has(account.accountId) && account.platform !== 'youtube';
-      const reason = account.platform === 'youtube'
-        ? 'YouTube synchronization remains restricted.'
-        : (allowed ? 'Confirmation is required before the request is sent.' : result.localExecution.reason);
-      const action = { available: allowed && account.verified === true, reason };
-      const verify = { available: allowed && account.verified !== true, reason: account.verified ? 'Identity is already verified.' : reason };
+      const authState = authorizationState(account.accountId);
+      let code = accessCode;
+      let reason = accessReason;
+      if (accessCode === 'available' && account.platform === 'youtube') {
+        code = 'youtube_restricted';
+        reason = 'YouTube synchronization remains restricted.';
+      } else if (accessCode === 'available' && authState === 'expired') {
+        code = 'authorization_expired';
+        reason = 'The execution authorization has expired.';
+      } else if (accessCode === 'available' && authState !== 'active') {
+        code = 'authorization_missing';
+        reason = 'An active execution authorization is required.';
+      }
+      const allowed = code === 'available';
+      const action = {
+        available: allowed && account.verified === true,
+        code: allowed ? 'available' : code,
+        reason: allowed ? 'Confirmation is required before the request is sent.' : reason,
+      };
+      const verify = {
+        available: allowed && account.verified !== true,
+        code: account.verified ? 'identity_verified' : action.code,
+        reason: account.verified ? 'Identity is already verified.' : reason,
+      };
       const blockers = Array.isArray(account.blockers) ? account.blockers.filter((item) => item !== 'Live execution is disabled.') : [];
       if (!allowed) blockers.push(reason);
+      const recurring = authorizationRows
+        .filter((row) => String(row.accountId) === String(account.accountId) && row.scope === 'recurring')
+        .sort((left, right) => Number(right.status === 'active') - Number(left.status === 'active'))[0] || null;
+      const automatic = account.policy && account.policy.enabled === true
+        ? (account.policy.paused ? 'paused' : 'enabled')
+        : 'disabled';
+      if (automatic === 'enabled' && (!recurring || recurring.status !== 'active')) {
+        blockers.push('An enabled policy does not authorize expenditure. A recurring authorization is required.');
+      }
+      if (automatic === 'paused') blockers.push(account.policy.pauseReason || 'Automatic synchronization is paused.');
+      const schedule = {
+        automatic,
+        executionAvailable: false,
+        profileIntervalMs: account.policy ? account.policy.profileIntervalMs : null,
+        contentIntervalMs: account.policy ? account.policy.contentIntervalMs : null,
+        maxContentItems: account.policy ? account.policy.maxContentItems : null,
+        nextEligibleAt: account.policy ? account.policy.nextEligibleAt : null,
+        lastAttemptedAt: account.policy ? account.policy.lastAttemptedAt : null,
+        lastSucceededAt: account.policy ? account.policy.lastSucceededAt : null,
+        remainingOccurrences: recurring ? Math.min(Number(recurring.remainingProfile) || 0, Number(recurring.remainingContent) || 0) : 0,
+        maximumOccurrences: recurring ? recurring.maxOccurrences || null : null,
+        authorizationStatus: recurring ? recurring.status : 'missing',
+        authorizationExpiresAt: recurring ? recurring.expiresAt : null,
+        manageable: permissionGranted && grants.includes('manage_schedules'),
+        financial: financeAllowed && recurring ? {
+          cumulativeExposureUsd: recurring.cumulativeExposureUsd || null,
+          historicalExposureUsd: recurring.historicalExposure ? recurring.historicalExposure.amountUsd : null,
+        } : 'withheld',
+      };
       return {
         ...account,
         manualSynchronization: action.available
           ? { available: true, reason: 'Confirmation is required before the request is sent.' }
           : { available: false, reason },
-        authorization: { active: allowed, reason },
+        authorization: { active: allowed, code, reason },
         blockers,
         actions: {
           verify,
@@ -159,6 +239,7 @@ function buildOperationsRouter(options = {}) {
           refresh_content: action,
           full_synchronization: action,
         },
+        schedule,
       };
     });
     result.liveExecution = 'disabled';
@@ -185,6 +266,36 @@ function buildOperationsRouter(options = {}) {
   router.post('/accounts/:accountId/refresh-profile', gate, handle(async (req, res) => accept('refresh-profile', req, res)));
   router.post('/accounts/:accountId/refresh-content', gate, handle(async (req, res) => accept('refresh-content', req, res)));
   router.post('/accounts/:accountId/synchronize', gate, handle(async (req, res) => accept('synchronize', req, res)));
+
+  router.post('/accounts/:accountId/schedule', gate, handle(async (req, res) => {
+    const activation = executionActivation(env);
+    if (!activation.ok) {
+      return res.status(403).json({
+        success: false,
+        code: 'live_execution_disabled',
+        message: activation.message,
+        providerRequests: 0,
+      });
+    }
+    const admin = await attachOperatorGrants(req.admin);
+    const decision = decideOperation(admin, 'manage_schedules');
+    if (!decision.allowed) {
+      return res.status(decision.status).json({ success: false, code: decision.code, message: decision.message, providerRequests: 0 });
+    }
+    const result = await updateAutomaticSchedule(req.params.accountId, req.body || {}, req.admin._id);
+    if (!result.ok) {
+      return res.status(403).json({ success: false, code: result.code, message: result.message, providerRequests: 0 });
+    }
+    return res.status(200).json({
+      success: true,
+      providerRequests: 0,
+      executionAvailable: false,
+      recurringAuthorization: result.recurringAuthorization === true,
+      message: result.message,
+      paused: result.policy ? result.policy.paused === true : false,
+      enabled: result.policy ? result.policy.enabled === true : false,
+    });
+  }));
 
   return router;
 }

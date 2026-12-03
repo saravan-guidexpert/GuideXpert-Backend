@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcRetentionRunSchema = new mongoose.Schema({
   runKey: { type: String, required: true, maxlength: 80 },
@@ -20,5 +21,4 @@ ugcRetentionRunSchema.index(
   { unique: true, partialFilterExpression: { status: 'running' }, name: 'ugc_retention_one_running' }
 );
 
-module.exports = mongoose.models.UgcRetentionRun
-  || mongoose.model('UgcRetentionRun', ugcRetentionRunSchema);
+module.exports = bindUgcModel('UgcRetentionRun', ugcRetentionRunSchema);

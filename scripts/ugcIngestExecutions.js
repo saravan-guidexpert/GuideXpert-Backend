@@ -5,8 +5,8 @@
  * load the application environment, does not read provider credentials, and
  * does not call a provider. Pass --apply to write. The default is a dry run.
  *
- *   MONGODB_URI=mongodb://127.0.0.1:27018/ugc_validation node scripts/ugcIngestExecutions.js
- *   MONGODB_URI=mongodb://127.0.0.1:27018/ugc_validation node scripts/ugcIngestExecutions.js --apply
+ *   UGC_VALIDATION_DATABASE=ugc_validation node scripts/ugcIngestExecutions.js
+ *   UGC_VALIDATION_DATABASE=ugc_validation node scripts/ugcIngestExecutions.js --apply
  */
 const mongoose = require('mongoose');
 require('../config/mongooseSafety');
@@ -19,6 +19,7 @@ const UgcIngestion = require('../models/UgcIngestion');
 const { assertIngestionTarget } = require('../services/ugc/ingestion/target');
 const { ingestExecutions } = require('../services/ugc/ingestion/orchestrator');
 const { verifyRequiredIndexes } = require('../services/ugc/validation/indexes');
+const { validationConnectOptions } = require('../services/ugc/validation/connectValidationDb');
 
 function executionIds() {
   const ids = [];
@@ -51,12 +52,13 @@ function publicResult(result) {
 }
 
 async function main() {
+  process.env.UGC_VALIDATION_DATABASE = process.env.UGC_VALIDATION_DATABASE || 'ugc_validation';
   const target = assertIngestionTarget(process.env, executionIds());
   const apply = process.argv.includes('--apply');
-  await mongoose.connect(target.uri, { autoIndex: false, serverSelectionTimeoutMS: 5000 });
+  await mongoose.connect(target.uri, validationConnectOptions());
   try {
-    if (mongoose.connection.host !== '127.0.0.1' && mongoose.connection.host !== 'localhost') {
-      throw Object.assign(new Error('Refusing a non-local database host.'), { code: 'remote_refused' });
+    if (mongoose.connection.name !== 'ugc_validation') {
+      throw Object.assign(new Error('Refusing a database that is not ugc_validation.'), { code: 'database_mismatch' });
     }
     const indexes = await verifyRequiredIndexes(mongoose.connection.db);
     if (!indexes.ok) {

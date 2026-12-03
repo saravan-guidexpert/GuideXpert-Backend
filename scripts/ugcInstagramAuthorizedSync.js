@@ -22,7 +22,7 @@ const UgcSyncAuthorization = require('../models/UgcSyncAuthorization');
 const { CLOSED_AUTHORIZATION_KEY } = require('../services/ugc/execution/instagramReconciliation');
 
 const APPROVAL = 'phase-6b5-instagram-one-profile-latest-5';
-const URI = 'mongodb://127.0.0.1:27018/ugc_validation';
+const { connectValidationDb } = require('../services/ugc/validation/connectValidationDb');
 
 function runCli(argv) {
   const args = Array.isArray(argv) ? argv : [];
@@ -91,10 +91,7 @@ async function executeLive() {
     process.stdout.write(`${JSON.stringify({ ok: false, code: 'pricing_model_unsupported', executed: false, providerRequests: 0, writesDatabase: false })}\n`);
     process.exit(2);
   }
-  await mongoose.connect(URI, { autoIndex: false, serverSelectionTimeoutMS: 5000 });
-  if (mongoose.connection.host !== '127.0.0.1' || mongoose.connection.db.databaseName !== 'ugc_validation') {
-    throw new Error('database_mismatch');
-  }
+  await connectValidationDb();
   const existingAuthorization = await UgcSyncAuthorization.findOne({ authorizationKey: PHASE_6B5.authorizationKey }).lean();
   if (existingAuthorization) {
     process.stdout.write(`${JSON.stringify({ ok: false, code: 'authorization_already_present', executed: false, providerRequests: 0, writesDatabase: false })}\n`);

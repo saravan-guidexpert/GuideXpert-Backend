@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const REVIEW_STATUSES = ['unreviewed', 'approved', 'corrected', 'rejected', 'insufficient'];
 const OUTCOMES = ['classified', 'insufficient_evidence', 'review_required'];
@@ -12,6 +13,7 @@ const correctionSchema = new mongoose.Schema({
   primaryGenre: { type: String, default: null, maxlength: 80 },
   secondaryGenres: { type: [String], default: [] },
   note: { type: String, default: null, maxlength: 300 },
+  intelligence: { type: mongoose.Schema.Types.Mixed, default: undefined },
 }, { _id: false });
 
 const ugcContentClassificationSchema = new mongoose.Schema({
@@ -35,6 +37,21 @@ const ugcContentClassificationSchema = new mongoose.Schema({
   modelConfidence: { type: Number, default: null },
   confidenceMeaning: { type: String, required: true, default: 'model_reported_uncalibrated' },
   explanation: { type: String, required: true, maxlength: 600 },
+  topics: { type: [String], default: [] },
+  contentFormat: { type: String, default: null, maxlength: 40 },
+  language: { type: String, default: null, maxlength: 40 },
+  languages: { type: [String], default: [] },
+  keywords: { type: [String], default: [] },
+  evidenceTypes: { type: [String], default: [] },
+  confidenceIndicator: { type: String, default: null, maxlength: 40 },
+  missingEvidence: { type: [String], default: [] },
+  reviewRequired: { type: Boolean, default: false },
+  contentTitle: { type: String, default: null, maxlength: 100 },
+  detailedGenre: { type: String, default: null, maxlength: 100 },
+  contentSummary: { type: String, default: null, maxlength: 800 },
+  contentIntent: { type: String, default: null, maxlength: 40 },
+  keyTakeaways: { type: [String], default: [] },
+  evidenceCoverage: { type: mongoose.Schema.Types.Mixed, default: null },
   status: { type: String, enum: OUTCOMES, required: true },
   reviewStatus: { type: String, enum: REVIEW_STATUSES, required: true, default: 'unreviewed' },
   modelOutput: { type: mongoose.Schema.Types.Mixed, required: true },
@@ -62,5 +79,5 @@ ugcContentClassificationSchema.index(
   { name: 'ugc_content_classifications_review' }
 );
 
-module.exports = mongoose.model('UgcContentClassification', ugcContentClassificationSchema);
+module.exports = bindUgcModel('UgcContentClassification', ugcContentClassificationSchema);
 module.exports.REVIEW_STATUSES = REVIEW_STATUSES;

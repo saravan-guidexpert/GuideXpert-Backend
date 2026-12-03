@@ -17,6 +17,7 @@ const EXPLICIT = new Set([
   'view_financials',
   'approve_provider_execution',
   'manage_privacy',
+  'request_ai_comparison',
 ]);
 
 function grantsOf(admin) {
@@ -76,9 +77,20 @@ async function issueOperatorGrant(input = {}) {
   if (permissions.length === 0 || permissions.some((permission) => !PERMISSIONS.includes(permission))) {
     return { ok: false, code: 'unknown_permission', message: 'That operational permission is not defined.' };
   }
+  const update = { $set: { permissions, issuedBy: input.issuedBy } };
+  if (typeof input.note === 'string' && input.note.trim()) {
+    update.$push = {
+      audit: {
+        action: 'permissions_updated',
+        actorId: input.issuedBy,
+        at: input.now instanceof Date ? input.now : new Date(),
+        note: input.note.trim().slice(0, 200),
+      },
+    };
+  }
   const saved = await UgcOperatorGrant.findOneAndUpdate(
     { adminId: input.adminId },
-    { $set: { permissions, issuedBy: input.issuedBy } },
+    update,
     { upsert: true, new: true, setDefaultsOnInsert: true }
   ).lean();
   return { ok: true, grant: saved, bypassesLimits: false };
@@ -86,8 +98,9 @@ async function issueOperatorGrant(input = {}) {
 
 async function attachOperatorGrants(admin) {
   if (!admin || !admin._id) return admin;
-  const stored = await UgcOperatorGrant.findOne({ adminId: admin._id }).lean();
-  return { ...admin, ugcGrants: stored ? stored.permissions : [] };
+  const plain = typeof admin.toObject === 'function' ? admin.toObject() : { ...admin };
+  const stored = await UgcOperatorGrant.findOne({ adminId: plain._id }).lean();
+  return { ...plain, ugcGrants: stored ? stored.permissions : [] };
 }
 
 module.exports = {

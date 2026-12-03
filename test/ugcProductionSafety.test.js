@@ -24,6 +24,7 @@ const UGC_FLAGS = [
   'UGC_PROVIDER_EXECUTION_ENABLED',
   'UGC_LIVE_SYNC_ENABLED',
   'UGC_CLASSIFICATION_ENABLED',
+  'UGC_AI_COMPARISON_ENABLED',
   'UGC_SCHEDULER_ENABLED',
   'UGC_DISPATCHER_ENABLED',
   'UGC_RETENTION_CLEANUP_ENABLED',
@@ -41,6 +42,8 @@ const ROUTES = [
   ['GET', '/deletion-requests'],
   ['POST', '/deletion-requests'],
   ['POST', '/deletion-requests/request-key-1/process'],
+  ['GET', '/operator-grants/me'],
+  ['PUT', `/operator-grants/${ID}`],
   ['GET', '/creators'],
   ['POST', '/creators'],
   ['GET', `/creators/${ID}`],
@@ -53,6 +56,10 @@ const ROUTES = [
   ['POST', `/creators/${ID}/accounts/${ID}/archive`],
   ['POST', `/creators/${ID}/accounts/${ID}/restore`],
   ['GET', '/analytics/comparisons'],
+  ['POST', '/analytics/comparisons/ai'],
+  ['GET', '/analytics/comparisons/history'],
+  ['GET', `/analytics/comparisons/history/${ID}`],
+  ['POST', `/analytics/comparisons/history/${ID}/refresh`],
   ['GET', '/analytics/overview'],
   ['GET', '/analytics/creators'],
   ['GET', `/analytics/creators/${ID}`],
@@ -60,6 +67,10 @@ const ROUTES = [
   ['GET', `/analytics/accounts/${ID}`],
   ['GET', '/analytics/content'],
   ['GET', `/analytics/content/${ID}`],
+  ['GET', '/analytics/genres/queue'],
+  ['POST', '/analytics/genres/review'],
+  ['GET', '/analytics/genres'],
+  ['GET', '/analytics/discovery'],
   ['GET', '/operations/overview'],
   ['GET', '/operations/history'],
   ['GET', '/operations/providers'],
@@ -69,6 +80,21 @@ const ROUTES = [
   ['POST', `/operations/accounts/${ID}/refresh-profile`],
   ['POST', `/operations/accounts/${ID}/refresh-content`],
   ['POST', `/operations/accounts/${ID}/synchronize`],
+  ['POST', `/operations/accounts/${ID}/schedule`],
+  ['GET', `/creators/${ID}/analytics`],
+  ['GET', `/accounts/${ID}/changes`],
+  ['GET', `/accounts/${ID}/history`],
+  ['GET', `/accounts/${ID}/content`],
+  ['GET', `/content/${ID}/performance`],
+  ['GET', '/influencers'],
+  ['POST', '/influencers'],
+  ['PATCH', `/influencers/${ID}`],
+  ['POST', `/influencers/${ID}/archive`],
+  ['GET', `/influencers/${ID}/status`],
+  ['POST', `/influencers/${ID}/verification`],
+  ['POST', `/influencers/${ID}/collection`],
+  ['POST', `/influencers/${ID}/schedule`],
+  ['GET', '/influencers/budget'],
 ];
 
 const EXECUTION_ROUTES = ROUTES.filter(([method, route]) => method === 'POST' && route.startsWith('/operations/accounts/'));
@@ -269,17 +295,50 @@ describe('UGC production safety', { concurrency: 1 }, () => {
     assert.equal(dispatchHttpResult(armed).body.executed, false);
   });
 
-  test('no UGC cron is registered and no UGC flag is enabled in deployment configuration', () => {
+  test('UGC crons may be registered but default flags stay fail-closed', () => {
     const root = path.join(__dirname, '..');
     const vercel = JSON.parse(fs.readFileSync(path.join(root, 'vercel.json'), 'utf8'));
-    for (const cron of vercel.crons || []) assert.equal(/ugc/i.test(cron.path), false, cron.path);
-    assert.equal(/UGC_/.test(JSON.stringify(vercel.env || {})), false);
-    const example = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
-    for (const line of example.split('\n')) {
-      const match = /^(UGC_[A-Z_]+)=(.*)$/.exec(line.trim());
-      if (match) assert.equal(match[2], 'false', `${match[1]} must default to false`);
+    const ugcCrons = (vercel.crons || []).filter((cron) => /ugc/i.test(cron.path));
+    for (const cron of ugcCrons) {
+      assert.match(cron.path, /^\/api\/cron\/ugc-(schedule|dispatch)$/);
     }
-    assert.equal(/UGC_LOCAL_EXECUTION=/.test(example), false);
+    assert.equal(/UGC_/.test(JSON.stringify(vercel.env || {})), false);
+    const { handleScheduleRequest, handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
+    return Promise.all([
+      handleScheduleRequest({ env: {} }),
+      handleDispatchRequest({ env: {} }),
+    ]).then(([schedule, dispatch]) => {
+      assert.equal(schedule.body.code, 'scheduler_not_activated');
+      assert.equal(dispatch.body.code, 'dispatcher_not_activated');
+      assert.equal(schedule.body.providerRequests, 0);
+      assert.equal(dispatch.body.providerRequests, 0);
+    }).then(() => {
+      const example = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+      const identity = {
+        UGC_OPENAI_MODEL: 'gpt-6-luna',
+        UGC_AI_COMPARISON_MODEL: 'gpt-6-luna',
+        UGC_CLASSIFICATION_PROVIDER: 'openai',
+        UGC_INSTAGRAM_PRIMARY_ACTOR: 'instagram-data-api/instagram-scraper',
+        UGC_PRODUCTION_DB_NAME: 'ugc_validation',
+        UGC_CLASSIFICATION_MAX_USD: '0.000712',
+        UGC_MULTIMEDIA_MAX_USD: '0.0071',
+        UGC_MULTIMEDIA_QUOTA: '1',
+        UGC_AI_COMPARISON_MAX_USD: '0.01',
+        UGC_DAILY_LIMIT_USD: '0.5',
+        UGC_DAILY_QUOTA_UNITS: '0',
+        UGC_MAX_INFLUENCERS: '2',
+      };
+      for (const line of example.split('\n')) {
+        const match = /^(UGC_[A-Z_]+)=(.*)$/.exec(line.trim());
+        if (!match) continue;
+        if (Object.prototype.hasOwnProperty.call(identity, match[1])) {
+          assert.equal(match[2], identity[match[1]], `${match[1]} is an identifier or ceiling, not an enablement flag`);
+        } else {
+          assert.equal(match[2], 'false', `${match[1]} must default to false`);
+        }
+      }
+      assert.equal(/UGC_LOCAL_EXECUTION=/.test(example), false);
+    });
   });
 
   test('server startup does not start a UGC scheduler or timer', () => {

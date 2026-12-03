@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 function stringIdentifier(value) {
   if (value === null || value === undefined || value === '') return null;
@@ -83,6 +84,43 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
     ref: 'Admin',
     required: true,
   },
+  tags: { type: [String], default: undefined },
+  priority: { type: String, enum: ['low', 'normal', 'high'], default: 'normal' },
+  managementNotes: { type: String, default: '', maxlength: 2000 },
+  onboardingStage: {
+    type: String,
+    enum: [
+      'draft',
+      'pending_verification',
+      'verification_authorized',
+      'verifying',
+      'verified',
+      'initial_collection_pending',
+      'active',
+      'paused',
+      'verification_failed',
+      'archived',
+    ],
+  },
+  verification: {
+    displayName: { type: String, default: '', maxlength: 120 },
+    biography: { type: String, default: '', maxlength: 500 },
+    profileImageRef: { type: String, default: '', maxlength: 500 },
+    reportedUsername: { type: String, default: '', maxlength: 80 },
+    followerCount: { type: Number, default: null },
+    followingCount: { type: Number, default: null },
+    mediaCount: { type: Number, default: null },
+    publicAccessibility: { type: String, enum: ['unknown', 'public', 'restricted'], default: 'unknown' },
+  },
+  audit: {
+    type: [{
+      action: { type: String, required: true, maxlength: 40 },
+      actorId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      at: { type: Date, required: true },
+      note: { type: String, default: '', maxlength: 200 },
+    }],
+    default: undefined,
+  },
 }, {
   collection: 'ugc_creator_accounts',
   timestamps: true,
@@ -110,5 +148,5 @@ ugcCreatorAccountSchema.index(
   }
 );
 
-const UgcCreatorAccount = mongoose.model('UgcCreatorAccount', ugcCreatorAccountSchema);
+const UgcCreatorAccount = bindUgcModel('UgcCreatorAccount', ugcCreatorAccountSchema);
 module.exports = UgcCreatorAccount;

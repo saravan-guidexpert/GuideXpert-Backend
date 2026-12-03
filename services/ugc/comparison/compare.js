@@ -8,7 +8,7 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const { readAccountAnalytics, readCreatorAnalytics, MAX_PAGE_SIZE, MAX_SAMPLE } = require('../analytics');
-const { readGenreAnalytics } = require('../classification/analytics');
+const { readGenreAnalytics, compareGenreCoverage } = require('../classification/analytics');
 const {
   COMPARISON_CONTRACT_VERSION,
   DEFINITIONS,
@@ -469,34 +469,41 @@ async function sharedContent(subjects, query) {
 }
 
 async function genreSection(subjects, fixtures) {
-  if (fixtures) {
+  function withComparison(payload) {
     return {
+      ...payload,
+      comparison: payload.availability === 'present' ? compareGenreCoverage(payload.subjects) : null,
+      overallWinner: null,
+    };
+  }
+  if (fixtures) {
+    return withComparison({
       availability: 'present',
       source: 'fixture',
       subjects: subjects.map((subject) => ({
         subject: subject.key,
         report: readGenreAnalytics({ items: fixtures[subject.key] || [] }),
       })),
-    };
+    });
   }
   const contentIds = [...new Set(subjects.flatMap((subject) => subject.accounts.flatMap((account) => account.contentIds)))];
-  if (contentIds.length === 0) return { availability: 'unavailable', reason: 'no_collected_content', subjects: [] };
+  if (contentIds.length === 0) return withComparison({ availability: 'unavailable', reason: 'no_collected_content', subjects: [] });
   const rows = await UgcContentClassification.find({ contentId: { $in: contentIds }, active: true }).select('contentId primaryGenre secondaryGenres status reviewStatus active').lean();
-  if (rows.length === 0) return { availability: 'unavailable', reason: 'no_classifications', subjects: [] };
+  if (rows.length === 0) return withComparison({ availability: 'unavailable', reason: 'no_classifications', subjects: [] });
   const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
-  return {
+  return withComparison({
     availability: 'present',
     source: 'stored_classifications',
     subjects: subjects.map((subject) => ({
       subject: subject.key,
       report: readGenreAnalytics({
-        items: subject.accounts.flatMap((account) => account.contentIds).map((contentId) => ({
+        items: [...new Set(subject.accounts.flatMap((account) => account.contentIds).map(String))].map((contentId) => ({
           contentId,
           classification: byContent.get(contentId) || null,
         })),
       }),
     })),
-  };
+  });
 }
 
 function warningsFor(subjects, pairs, shared, genres) {

@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcChargeRevisionSchema = new mongoose.Schema({
   revisionKey: { type: String, required: true, maxlength: 120 },
@@ -19,4 +20,4 @@ const ugcChargeRevisionSchema = new mongoose.Schema({
 ugcChargeRevisionSchema.index({ revisionKey: 1 }, { unique: true, name: 'ugc_charge_revisions_key' });
 ugcChargeRevisionSchema.index({ executionId: 1, status: 1 }, { name: 'ugc_charge_revisions_recovery' });
 
-module.exports = mongoose.model('UgcChargeRevision', ugcChargeRevisionSchema);
+module.exports = bindUgcModel('UgcChargeRevision', ugcChargeRevisionSchema);

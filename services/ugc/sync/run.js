@@ -7,12 +7,15 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
+const UgcOperationRequest = require('../../../models/UgcOperationRequest');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
 const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { createPoller } = require('../execution/poller');
 const { ingestExecution } = require('../ingestion/orchestrator');
 const { assertOffline, loadEligibleAccount } = require('./policy');
+const { verifyProviderPreflight } = require('../execution/providerPreflight');
+const { assertCumulativeAllowance, assertStagePreflight, evaluateOperationBinding } = require('../execution/operationBinding');
 
 const TERMINAL_EXECUTION = new Set(['succeeded', 'failed', 'cancelled', 'ambiguous_submission', 'timed_out']);
 
@@ -154,6 +157,23 @@ async function finalize(sync, status, code, message, now) {
   };
 }
 
+async function releaseClaim(sync, code, message, status) {
+  const updated = await UgcSynchronization.findOneAndUpdate(
+    { _id: sync._id, claimToken: sync.claimToken },
+    {
+      $set: {
+        status,
+        claimExpiresAt: new Date(0),
+        claimOwner: null,
+        claimToken: null,
+        error: { code, message },
+      },
+    },
+    { new: true }
+  ).lean();
+  return { ok: false, status, code, message, synchronization: updated, providerRequests: 0 };
+}
+
 async function holdForIngestion(sync, code, message) {
   const updated = await UgcSynchronization.findOneAndUpdate(
     { _id: sync._id, claimToken: sync.claimToken },
@@ -176,6 +196,16 @@ async function holdForIngestion(sync, code, message) {
 }
 
 async function scheduleNext(policy, status, now, scope) {
+  if (policy && policy.cadence === 'twice_daily_ist') {
+    await UgcSyncPolicy.updateOne({ _id: policy._id }, {
+      $set: {
+        lastSucceededAt: status === 'completed' ? now : policy.lastSucceededAt,
+        consecutiveFailures: status === 'completed' ? 0 : Number(policy.consecutiveFailures || 0) + 1,
+        claimExpiresAt: new Date(0),
+      },
+    });
+    return;
+  }
   const interval = scope === 'content' ? policy.contentIntervalMs : policy.profileIntervalMs;
   const failures = status === 'completed' ? 0 : policy.consecutiveFailures + 1;
   const delay = status === 'completed'
@@ -221,6 +251,25 @@ async function runSynchronization(input) {
   }
   const account = eligible.ok ? eligible.account : await UgcCreatorAccount.findById(accountId).lean();
   if (!account || !policy) return failure('account_unavailable', 'The tracked account does not have a synchronization policy.');
+  let operationPermit = null;
+  let blockNewSubmission = null;
+  if (active && active.intent === 'scheduled' && !input.syncAuthorizationKey) {
+    const binding = await evaluateOperationBinding({ synchronizationId: active._id, now });
+    if (!binding.ok) {
+      if (!active.executionIds || active.executionIds.length === 0) {
+        return { ok: false, code: binding.code, message: binding.message, status: active.status, providerRequests: 0 };
+      }
+      blockNewSubmission = binding.code;
+    } else {
+      operationPermit = { ...binding.permit, scheduled: true };
+    }
+  } else if (active && !input.syncAuthorizationKey && await openUnknownCharge(account._id)) {
+    const binding = await evaluateOperationBinding({ synchronizationId: active._id, now });
+    if (!binding.ok) {
+      return { ok: false, code: binding.code, message: binding.message, status: active.status, providerRequests: 0 };
+    }
+    operationPermit = binding.permit;
+  }
   const scope = active ? active.scope : (input.scope || 'full');
   const claim = await claimSync({
     accountId: account._id,
@@ -236,7 +285,8 @@ async function runSynchronization(input) {
   if (!claim.ok) return claim;
   if (!claim.resumed) await UgcSyncPolicy.updateOne({ _id: policy._id }, { $set: { lastAttemptedAt: now } });
   const unresolved = await openUnknownCharge(account._id);
-  const allowSubmit = eligible.ok && policy.enabled === true && !(await spendingBlocked(providerName(account.platform))) && (!unresolved || Boolean(input.syncAuthorizationKey));
+  const exposurePermitted = !unresolved || Boolean(input.syncAuthorizationKey) || Boolean(operationPermit && operationPermit.exposureAccepted);
+  const allowSubmit = eligible.ok && policy.enabled === true && !(await spendingBlocked(providerName(account.platform))) && exposurePermitted;
   try {
     return await executeClaim(claim.synchronization, {
       ...input,
@@ -245,6 +295,8 @@ async function runSynchronization(input) {
       policy,
       scope,
       allowSubmit,
+      operationPermit,
+      blockNewSubmission,
       resumed: claim.resumed,
     });
   } catch (err) {
@@ -254,6 +306,33 @@ async function runSynchronization(input) {
 }
 
 async function executeClaim(sync, input) {
+  if (sync && sync.occurrenceWindow) {
+    const { revalidateScheduledSubmission } = require('./collectionGuard');
+    const timing = await revalidateScheduledSubmission(sync, input.now);
+    if (timing.action === 'wait') {
+      return releaseClaim(sync, timing.code || 'spacing_deferred', timing.message, 'pending');
+    }
+    if (timing.action === 'cancel') {
+      await UgcSynchronization.updateOne(
+        { _id: sync._id, claimToken: sync.claimToken },
+        {
+          $set: {
+            status: 'cancelled',
+            completedAt: input.now,
+            claimExpiresAt: new Date(0),
+            claimOwner: null,
+            claimToken: null,
+            error: { code: timing.code || 'window_elapsed', message: timing.message },
+          },
+        }
+      );
+      await UgcOperationRequest.updateOne({ synchronizationId: sync._id }, { $set: { status: 'cancelled' } });
+      return { ok: false, status: 'cancelled', code: timing.code || 'window_elapsed', message: timing.message, providerRequests: 0 };
+    }
+    if (sync.notBefore && (!sync.executionIds || sync.executionIds.length === 0)) {
+      await UgcSynchronization.updateOne({ _id: sync._id }, { $set: { startedAt: input.now } });
+    }
+  }
   const operations = operationsFor(input.account.platform, input.scope);
   const known = await knownContentIds(input.account._id);
   const deadline = Date.now() + (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : 30000);
@@ -268,9 +347,43 @@ async function executeClaim(sync, input) {
     }
     let execution = await UgcProviderExecution.findOne({ idempotencyKey: `${sync._id}:${operation}` }).lean();
     if (!execution) {
+      if (input.policy && input.policy.paused === true) {
+        return releaseClaim(
+          sync,
+          'automatic_paused',
+          'Automatic synchronization is paused. No new provider run was submitted.',
+          (sync.executionIds || []).length ? 'awaiting_provider' : 'pending'
+        );
+      }
+      if (input.blockNewSubmission) {
+        return releaseClaim(
+          sync,
+          input.blockNewSubmission,
+          'A new provider run was not submitted.',
+          (sync.executionIds || []).length ? 'awaiting_provider' : 'pending'
+        );
+      }
       if (!input.allowSubmit) {
         outcomes.push({ operation, ok: false, code: 'submission_blocked' });
         break;
+      }
+      if (input.operationPermit && (input.operationPermit.exposureAccepted || input.operationPermit.scheduled === true)) {
+        const fresh = typeof input.rereadPreflight === 'function' ? await input.rereadPreflight() : null;
+        const snapshot = fresh && fresh.snapshot ? fresh.snapshot : null;
+        const cap = operation === 'instagram_profile' ? input.operationPermit.profileCapUsd : operation === 'instagram_content' ? input.operationPermit.contentCapUsd : 0;
+        let preflight = failure('preflight_failed', 'The provider preflight could not be read.');
+        if (snapshot && input.operationPermit.exposureAccepted) {
+          preflight = await assertStagePreflight(input.operationPermit, snapshot, cap, input.now);
+        } else if (snapshot && verifyProviderPreflight(snapshot).ok) {
+          preflight = await assertCumulativeAllowance(input.operationPermit);
+        }
+        if (!preflight.ok) {
+          if (outcomes.length === 0 && (sync.executionIds || []).length === 0) {
+            return releaseClaim(sync, preflight.code, preflight.message, 'pending');
+          }
+          return releaseClaim(sync, preflight.code, preflight.message, 'awaiting_provider');
+        }
+        input.preflight = snapshot;
       }
       if (operation === 'instagram_content' && input.syncAuthorizationKey && typeof input.rereadPreflight === 'function') {
         const fresh = await input.rereadPreflight();
@@ -287,12 +400,15 @@ async function executeClaim(sync, input) {
         operation,
         idempotencyKey: `${sync._id}:${operation}`,
         maxApprovedUsd: capped,
-        resultsLimit: operation === 'instagram_content' ? contentLimit(input.policy) : undefined,
+        resultsLimit: operation === 'instagram_content'
+          ? (input.operationPermit ? input.operationPermit.maxContentItems : contentLimit(input.policy))
+          : undefined,
         maxResults: operation.startsWith('youtube') ? contentLimit(input.policy) : undefined,
         uploadsPlaylistId: operation === 'youtube_uploads' ? input.policy.uploadsPlaylistId : undefined,
         trackedAccountId: input.account.platformAccountId,
         actorId: input.actorId,
         syncAuthorizationKey: input.syncAuthorizationKey,
+        operationPermit: input.operationPermit,
         preflight: input.preflight,
       });
       if (!created.ok) {
@@ -326,7 +442,7 @@ async function executeClaim(sync, input) {
     }
     if (!execution || execution.status !== 'succeeded') {
       outcomes.push({ operation, ok: false, code: execution ? execution.status : 'missing_execution' });
-      if ((execution && execution.chargeState === 'unknown') || input.syncAuthorizationKey) break;
+      if ((execution && execution.chargeState === 'unknown') || input.syncAuthorizationKey || input.operationPermit) break;
       continue;
     }
     await UgcSynchronization.updateOne({ _id: sync._id, claimToken: sync.claimToken }, { $set: { status: 'awaiting_ingestion' } });
@@ -366,19 +482,24 @@ async function executeClaim(sync, input) {
   );
 }
 
-async function cancelPendingSynchronization(syncId) {
+async function cancelPendingSynchronization(syncId, reason) {
+  const code = typeof reason === 'string' && /^[a-z0-9_]{1,80}$/.test(reason) ? reason : 'cancelled';
   const updated = await UgcSynchronization.findOneAndUpdate(
     { _id: syncId, status: 'pending', executionIds: { $size: 0 } },
     {
       $set: {
         status: 'cancelled',
         completedAt: new Date(),
-        error: { code: 'cancelled', message: 'The pending synchronization was cancelled before provider submission.' },
+        error: { code, message: 'The pending synchronization was cancelled before provider submission.' },
       },
     },
     { new: true }
   ).lean();
   if (!updated) return failure('cancel_unavailable', 'A synchronization with provider work cannot be cancelled here.');
+  await UgcOperationRequest.updateOne(
+    { synchronizationId: updated._id, status: 'accepted' },
+    { $set: { status: 'cancelled' } }
+  );
   return { ok: true, synchronization: updated };
 }
 

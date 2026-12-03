@@ -60,6 +60,46 @@ function referencesFor(evidence, ids) {
   return ids.filter((id) => present.has(id)).map((id) => ({ id, kind: present.get(id) }));
 }
 
+function descriptor(evidence, decision, text) {
+  const format = evidence.dimensions && evidence.dimensions.contentFormat && evidence.dimensions.contentFormat.availability === 'present'
+    ? evidence.dimensions.contentFormat.value
+    : 'unknown';
+  const languageItem = (evidence.items || []).find((item) => item.id === 'language' && item.availability === 'present');
+  const kinds = (evidence.items || []).filter((item) => item.availability === 'present').map((item) => item.kind);
+  const evidenceTypes = [...new Set([...kinds, evidence.mode])].slice(0, 16);
+  const keywords = [];
+  for (const [, pattern] of KEYWORDS) {
+    const match = text.match(pattern);
+    if (match && !keywords.includes(match[0].toLowerCase())) keywords.push(match[0].toLowerCase());
+  }
+  const missingEvidence = ['transcript', 'image', 'spoken'].filter((kind) => !(evidence.items || []).some((item) => item.kind === kind && item.availability === 'present'));
+  const language = languageItem ? languageItem.value.slice(0, 40) : null;
+  return {
+    topics: decision.abstained ? [] : [decision.primaryGenre, ...decision.secondaryGenres].slice(0, 4),
+    contentFormat: format,
+    language,
+    languages: language ? [language] : [],
+    keywords: keywords.slice(0, 12),
+    evidenceTypes,
+    confidenceIndicator: decision.abstained ? 'insufficient' : 'low',
+    missingEvidence,
+    reviewRequired: decision.abstained === true,
+    contentTitle: decision.abstained ? null : String(text).trim().slice(0, 100) || null,
+    detailedGenre: decision.abstained ? null : decision.primaryGenre,
+    contentSummary: decision.abstained ? null : `Mock summary from supplied text: ${String(text).trim().slice(0, 200)}`,
+    contentIntent: decision.abstained ? 'unknown' : (/\btutorial|learn|lesson\b/i.test(text) ? 'educational' : 'informational'),
+    keyTakeaways: decision.abstained ? [] : [`Mock takeaway for ${decision.primaryGenre}`],
+    evidenceCoverage: {
+      caption: (evidence.items || []).some((item) => item.kind === 'caption' && item.availability === 'present'),
+      frames: (evidence.items || []).some((item) => item.kind === 'frame' && item.availability === 'present'),
+      slides: (evidence.items || []).some((item) => item.kind === 'image' && item.availability === 'present'),
+      transcript: (evidence.items || []).some((item) => item.kind === 'transcript' && item.availability === 'present'),
+      audio: (evidence.items || []).some((item) => [...AUDIO_KINDS].includes(item.kind) && item.availability === 'present'),
+      note: evidence.mode === 'metadata_only' ? 'Metadata only; no frames or transcript were supplied.' : null,
+    },
+  };
+}
+
 function mockClassify(evidence) {
   const modelId = approvedModelId();
   const text = presentText(evidence);
@@ -77,14 +117,16 @@ function mockClassify(evidence) {
     promotionalIntent: /\b(sponsored|#ad)\b/i.test(text) ? 'sponsored' : 'unknown',
     sponsorshipIndicators: /\b(sponsored|#ad)\b/i.test(text) ? ['sponsored'] : [],
     modelConfidence: null,
+    ...descriptor(evidence, decision, text),
   };
+  const modality = evidence.mode === 'metadata_only' ? ' Only text metadata was supplied. This result does not mean a video was watched.' : '';
   if (decision.abstained) {
     return {
       ...base,
       status: 'insufficient_evidence',
       primaryGenre: 'unclassified',
       secondaryGenres: [],
-      explanation: 'The supplied evidence does not support a genre.',
+      explanation: `The supplied evidence does not support a genre.${modality}`,
       evidenceReferences: [],
       abstained: true,
     };
@@ -94,7 +136,7 @@ function mockClassify(evidence) {
     status: 'classified',
     primaryGenre: decision.primaryGenre,
     secondaryGenres: decision.secondaryGenres,
-    explanation: `Mock rules selected ${decision.primaryGenre} from the supplied text.`,
+    explanation: `Mock rules selected ${decision.primaryGenre} from the supplied text.${modality}`,
     evidenceReferences: referencesFor(evidence, used),
     abstained: false,
   };

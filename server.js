@@ -93,6 +93,12 @@ const app = express();
 if (process.env.VERCEL === '1') {
   app.set('trust proxy', 1);
 }
+try {
+  const { createOnboardingEngine } = require('./services/ugc/onboarding/localEngine');
+  app.set('ugcOnboardingEngine', () => createOnboardingEngine(process.env));
+} catch (err) {
+  console.warn('[ugc] onboarding engine factory unavailable:', err && err.message ? err.message : err);
+}
 
 // OTP (MSG91): required in production only; in dev allow startup without them
 const requiredOtpEnv = ['MSG91_AUTH_KEY', 'MSG91_TEMPLATE_ID', 'OTP_SECRET'];

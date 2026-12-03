@@ -9,6 +9,8 @@ const { UgcError } = require('../services/ugc/errors');
 const creators = require('../services/ugc/creatorService');
 const analyticsRoutes = require('./ugcAnalyticsRoutes');
 const operationsRoutes = require('./ugcOperationsRoutes');
+const onboardingRoutes = require('./ugcOnboardingRoutes');
+const performance = require('../services/ugc/analytics/performanceRead');
 
 const router = express.Router();
 const sectionGate = requireAdminSection('ugc', 'UGC Analytics access is required.');
@@ -48,7 +50,15 @@ function rejectWritableBody(body) {
 }
 
 router.get('/status', requireAdmin, sectionGate, (req, res) => {
-  res.status(200).json(buildStatus());
+  const access = Array.isArray(req.admin.sectionAccess) ? req.admin.sectionAccess : [];
+  res.status(200).json({
+    ...buildStatus(),
+    operator: {
+      username: req.admin.username || null,
+      role: req.admin.isSuperAdmin ? 'Super admin' : 'Administrator',
+      ugcSection: req.admin.isSuperAdmin === true || access.includes('ugc'),
+    },
+  });
 });
 
 router.get('/compliance', creatorGate, handle(async (req, res) => {
@@ -95,8 +105,42 @@ router.post('/deletion-requests/:requestKey/process', creatorGate, handle(async 
   res.status(result.ok ? 200 : 409).json({ success: result.ok, ...payload });
 }));
 
+router.get('/operator-grants/me', creatorGate, handle(async (req, res) => {
+  const { attachOperatorGrants } = require('../services/ugc/operations/permissions');
+  const admin = await attachOperatorGrants(req.admin);
+  res.status(200).json({
+    success: true,
+    adminId: String(admin._id),
+    permissions: Array.isArray(admin.ugcGrants) ? admin.ugcGrants : [],
+  });
+}));
+
+router.put('/operator-grants/:adminId', creatorGate, handle(async (req, res) => {
+  if (req.admin.isSuperAdmin !== true) {
+    throw new UgcError('operational_permission_required', 403, 'Only a Super Admin can issue UGC operator grants.');
+  }
+  const { issueOperatorGrant } = require('../services/ugc/operations/permissions');
+  const { PERMISSIONS } = require('../models/UgcOperatorGrant');
+  const result = await issueOperatorGrant({
+    adminId: req.params.adminId,
+    issuedBy: req.admin._id,
+    permissions: Array.isArray(req.body && req.body.permissions) ? req.body.permissions : PERMISSIONS,
+    note: typeof (req.body && req.body.note) === 'string' ? req.body.note : 'production controlled testing',
+  });
+  if (!result.ok) throw new UgcError(result.code, 400, result.message);
+  res.status(200).json({
+    success: true,
+    grant: {
+      adminId: String(result.grant.adminId),
+      permissions: result.grant.permissions,
+    },
+    bypassesLimits: false,
+  });
+}));
+
 router.use('/analytics', analyticsRoutes);
 router.use('/operations', operationsRoutes);
+router.use('/influencers', onboardingRoutes);
 
 router.get('/creators', creatorGate, handle(async (req, res) => {
   const result = await creators.listCreators(req.query);
@@ -155,6 +199,48 @@ router.post('/creators/:creatorId/accounts/:accountId/restore', creatorGate, han
   rejectWritableBody(req.body);
   const result = await creators.restoreAccount(adminId(req), req.params.creatorId, req.params.accountId);
   res.status(200).json({ success: true, ...result });
+}));
+
+const PERFORMANCE_QUERY = new Set(['comparison', 'from', 'to', 'page', 'pageSize', 'timezone']);
+
+function performanceQuery(query) {
+  const input = {};
+  for (const [key, value] of Object.entries(query || {})) {
+    if (!PERFORMANCE_QUERY.has(key)) throw new UgcError('invalid_request', 400, 'The analytics query is not valid.');
+    if (typeof value !== 'string' || value === '') continue;
+    input[key] = value;
+  }
+  return input;
+}
+
+function sendPerformance(res, result) {
+  if (!result.ok) {
+    const status = result.code === 'account_unavailable' || result.code === 'creator_archived' || result.code === 'content_unavailable' ? 404 : 400;
+    return res.status(status).json({ success: false, code: result.code, message: result.message });
+  }
+  const body = { ...result };
+  delete body.ok;
+  return res.status(200).json({ success: true, ...body });
+}
+
+router.get('/creators/:creatorId/analytics', creatorGate, handle(async (req, res) => {
+  sendPerformance(res, await performance.readCreatorPerformance({ ...performanceQuery(req.query), creatorId: req.params.creatorId }));
+}));
+
+router.get('/accounts/:accountId/changes', creatorGate, handle(async (req, res) => {
+  sendPerformance(res, await performance.readAccountChanges({ ...performanceQuery(req.query), accountId: req.params.accountId }));
+}));
+
+router.get('/accounts/:accountId/history', creatorGate, handle(async (req, res) => {
+  sendPerformance(res, await performance.readAccountHistory({ ...performanceQuery(req.query), accountId: req.params.accountId }));
+}));
+
+router.get('/accounts/:accountId/content', creatorGate, handle(async (req, res) => {
+  sendPerformance(res, await performance.readAccountContentPerformance({ ...performanceQuery(req.query), accountId: req.params.accountId }));
+}));
+
+router.get('/content/:contentId/performance', creatorGate, handle(async (req, res) => {
+  sendPerformance(res, await performance.readContentPerformance({ ...performanceQuery(req.query), contentId: req.params.contentId }));
 }));
 
 module.exports = router;

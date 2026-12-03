@@ -26,3 +26,6 @@ smoke-results/
 # UGC screenshots show provider-collected data. Kept out of main.
 docs/ugc/screenshots/**/*.png
 docs/ugc/screenshots/*.png
+
+# Local JEE mock results export — student PII (name/mobile/email/scores). Never commit.
+data/jeeMockTestResults.json

@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcSyncPolicySchema = new mongoose.Schema({
   accountId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcCreatorAccount', required: true },
@@ -18,6 +19,9 @@ const ugcSyncPolicySchema = new mongoose.Schema({
   uploadsPlaylistId: { type: String, default: null, maxlength: 80 },
   claimToken: { type: String, default: null, maxlength: 80 },
   claimExpiresAt: { type: Date, default: null },
+  paused: { type: Boolean, default: false },
+  pauseReason: { type: String, default: null, maxlength: 120 },
+  cadence: { type: String, default: null, maxlength: 40 },
 }, {
   collection: 'ugc_sync_policies',
   timestamps: true,
@@ -26,4 +30,4 @@ const ugcSyncPolicySchema = new mongoose.Schema({
 ugcSyncPolicySchema.index({ accountId: 1 }, { unique: true, name: 'ugc_sync_policies_account' });
 ugcSyncPolicySchema.index({ enabled: 1, nextEligibleAt: 1 }, { name: 'ugc_sync_policies_due' });
 
-module.exports = mongoose.model('UgcSyncPolicy', ugcSyncPolicySchema);
+module.exports = bindUgcModel('UgcSyncPolicy', ugcSyncPolicySchema);

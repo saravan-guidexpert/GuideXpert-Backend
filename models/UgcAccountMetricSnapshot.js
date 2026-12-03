@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 const { AVAILABILITY, PLATFORMS, SCHEMA_VERSION } = require('../services/ugc/persistence/schema');
 
 const metricSchema = new mongoose.Schema({
@@ -42,4 +43,4 @@ ugcAccountMetricSnapshotSchema.index(
   { name: 'ugc_account_snapshots_history' }
 );
 
-module.exports = mongoose.model('UgcAccountMetricSnapshot', ugcAccountMetricSnapshotSchema);
+module.exports = bindUgcModel('UgcAccountMetricSnapshot', ugcAccountMetricSnapshotSchema);
