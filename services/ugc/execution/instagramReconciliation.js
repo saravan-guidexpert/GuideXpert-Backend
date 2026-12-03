@@ -78,6 +78,40 @@ function proposeInstagramReconciliation(input = {}) {
     return failure('evidence_mismatch', 'The stored Instagram financial evidence does not match the unresolved exposure.');
   }
   const availableCreditsUsd = input.ownerStatement ? input.ownerStatement.availableCreditsUsd : null;
+  const providerRuns = Array.isArray(input.providerRuns) ? input.providerRuns : null;
+  const failedWindow = {
+    start: '2026-11-30T15:50:00.000Z',
+    end: '2026-11-30T16:00:00.000Z',
+  };
+  const runsInWindow = providerRuns
+    ? providerRuns.filter((run) => {
+      const started = Date.parse(run && run.startedAt);
+      return Number.isFinite(started)
+        && started >= Date.parse(failedWindow.start)
+        && started <= Date.parse(failedWindow.end);
+    })
+    : null;
+  const neverSubmittedEvidence = {
+    stored: profile.providerRunId == null
+      && content.providerRunId == null
+      && profile.submittedAt == null
+      && content.submittedAt == null
+      && profile.status === 'failed'
+      && content.status === 'failed',
+    providerWindowChecked: Array.isArray(runsInWindow),
+    providerRunsInFailedWindow: Array.isArray(runsInWindow) ? runsInWindow.length : null,
+    conclusion: Array.isArray(runsInWindow) && runsInWindow.length === 0 && profile.providerRunId == null && content.providerRunId == null
+      ? 'never_submitted_no_provider_run_in_window'
+      : 'charge_not_established',
+  };
+  const recurring = input.recurringAuthorization || null;
+  const recurringAccounts = Boolean(recurring)
+    && String(recurring.accountId) === ACCOUNT_ID
+    && recurring.status === 'active'
+    && recurring.historicalExposure
+    && Array.isArray(recurring.historicalExposure.executionIds)
+    && recurring.historicalExposure.executionIds.map(String).sort().join(',') === [PROFILE_EXECUTION_ID, CONTENT_EXECUTION_ID].sort().join(',')
+    && Math.abs(Number(recurring.historicalExposure.amountUsd) - 0.5) < 1e-9;
   return {
     ok: true,
     applicable: false,
@@ -87,11 +121,13 @@ function proposeInstagramReconciliation(input = {}) {
     reopenClosedAuthorization: false,
     newAuthorizationSupported: false,
     revision: null,
-    reason: 'Both failed executions have a null actual charge and no provider run id. applyChargeRevision requires a known settled amount and cannot reduce one. A displayed credit balance does not identify these executions.',
+    reason: 'Both failed executions have a null actual charge and no provider run id. applyChargeRevision requires a known settled amount and cannot reduce one. A displayed credit balance does not identify these executions. Exposure stays retained; an active recurring authorization may account for it without clearing the ledger.',
     exposureUsd: 0.5,
     settledUsd: 0.003233,
     availableCreditsAreNotProof: availableCreditsUsd != null,
     billingCycle: 'unverified',
+    neverSubmittedEvidence,
+    accountedByRecurringAuthorization: recurringAccounts,
     scope: SCOPE,
   };
 }

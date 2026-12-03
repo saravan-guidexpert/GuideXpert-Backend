@@ -265,25 +265,201 @@ function geminiStatus() {
   }
 }
 
+async function assessUnknownExposure(env = process.env) {
+  const unknownRows = await UgcProviderExecution.find({
+    chargeState: 'unknown',
+    budgetStatus: { $in: ['reserved', 'unsettled'] },
+  }).select('_id accountId reservedUsd operation status providerRunId submittedAt').lean();
+  const UgcOperationalAuthorization = require('../../../models/UgcOperationalAuthorization');
+  const recurring = await UgcOperationalAuthorization.find({
+    scope: 'recurring',
+    status: 'active',
+  }).select('accountId historicalExposure authorizationKey expiresAt').lean();
+  const byAccount = new Map();
+  for (const row of unknownRows) {
+    const key = String(row.accountId);
+    if (!byAccount.has(key)) byAccount.set(key, []);
+    byAccount.get(key).push(row);
+  }
+  const accounted = [];
+  const blocking = [];
+  for (const [accountId, rows] of byAccount.entries()) {
+    const ids = rows.map((row) => String(row._id)).sort().join(',');
+    const amount = Number(rows.reduce((sum, row) => sum + Number(row.reservedUsd || 0), 0).toFixed(6));
+    const match = recurring.find((auth) => {
+      if (String(auth.accountId) !== accountId) return false;
+      if (!(auth.expiresAt && new Date(auth.expiresAt).getTime() > Date.now())) return false;
+      const stored = auth.historicalExposure;
+      if (!stored || !Array.isArray(stored.executionIds)) return false;
+      const storedIds = stored.executionIds.map(String).sort().join(',');
+      return storedIds === ids && Math.abs(Number(stored.amountUsd) - amount) < 1e-9;
+    });
+    const entry = {
+      accountId,
+      count: rows.length,
+      reservedUsd: amount,
+      neverSubmittedEvidence: rows.every((row) => row.providerRunId == null && row.submittedAt == null),
+      authorizationKey: match ? match.authorizationKey : null,
+    };
+    if (match) accounted.push(entry);
+    else blocking.push(entry);
+  }
+  return {
+    count: unknownRows.length,
+    reservedUsd: Number(unknownRows.reduce((sum, row) => sum + Number(row.reservedUsd || 0), 0).toFixed(6)),
+    accountedByRecurringAuthorization: accounted,
+    unresolvedBlocking: blocking,
+    admissionBlocked: blocking.length > 0,
+    retained: unknownRows.length > 0,
+  };
+}
+
+async function readInstagramPreflightGate(env = process.env) {
+  const token = env.APIFY_API_TOKEN;
+  if (!token) {
+    return {
+      freeCredit: { status: 'blocked', reason: 'APIFY_API_TOKEN is not configured.' },
+      freeCreditVerified: false,
+      snapshot: null,
+      preflightOk: false,
+    };
+  }
+  try {
+    const { readApifyPreflight } = require('../execution/providerPreflight');
+    const preflight = await readApifyPreflight(fetch, token);
+    if (!preflight.ok || !preflight.snapshot) {
+      return {
+        freeCredit: {
+          status: 'blocked',
+          reason: `Provider billing eligibility could not be verified (${(preflight.errors || ['preflight_failed']).join(',')}).`,
+        },
+        freeCreditVerified: false,
+        snapshot: preflight.snapshot || null,
+        preflightOk: false,
+        errors: preflight.errors || [],
+      };
+    }
+    const s = preflight.snapshot;
+    return {
+      freeCredit: {
+        status: 'verified',
+        reason: 'Free-plan preflight passed: included credits equal the usage ceiling, account is not paying, and no active Actor run was observed.',
+        planId: s.planId,
+        remainingUsd: s.remainingUsd,
+        usageUsd: s.usageUsd,
+        includedCreditsUsd: s.includedCreditsUsd,
+        activeRunCount: s.activeRunCount,
+      },
+      freeCreditVerified: true,
+      snapshot: {
+        planId: s.planId,
+        isPaying: s.isPaying,
+        remainingUsd: s.remainingUsd,
+        usageUsd: s.usageUsd,
+        includedCreditsUsd: s.includedCreditsUsd,
+        usageCeilingUsd: s.usageCeilingUsd,
+        activeRunCount: s.activeRunCount,
+        username: s.username,
+      },
+      preflightOk: true,
+      errors: [],
+    };
+  } catch (err) {
+    return {
+      freeCredit: { status: 'blocked', reason: 'Provider billing eligibility read failed.' },
+      freeCreditVerified: false,
+      snapshot: null,
+      preflightOk: false,
+      errors: ['preflight_exception'],
+    };
+  }
+}
+
 async function readProviderReadiness(env = process.env) {
-  const unknownCharges = await UgcProviderExecution.countDocuments({ chargeState: 'unknown', budgetStatus: { $in: ['reserved', 'unsettled'] } });
   const { executionActivation } = require('./productionActivation');
   const activation = executionActivation(env);
+  const liveSyncFlag = env.UGC_LIVE_SYNC_ENABLED === 'true';
+  const exposure = await assessUnknownExposure(env);
+  const preflightGate = await readInstagramPreflightGate(env);
+  const { describeBinaries } = require('../media/binaries');
+  const binaries = describeBinaries();
+  let ffmpegVersion = null;
+  if (binaries.ffmpeg) {
+    try {
+      const { spawnSync } = require('child_process');
+      const probed = spawnSync(binaries.ffmpeg, ['-version'], { encoding: 'utf8', timeout: 5000 });
+      if (probed.status === 0) {
+        ffmpegVersion = String(probed.stdout || '').split('\n')[0].slice(0, 120);
+      }
+    } catch {
+      ffmpegVersion = null;
+    }
+  }
+  const transportAvailable = activation.ok && Boolean(env.APIFY_API_TOKEN);
+  const financialEligible = preflightGate.preflightOk === true && exposure.admissionBlocked !== true;
+  const liveExecutionPermitted = transportAvailable && liveSyncFlag && financialEligible;
+  const publicExposure = {
+    count: exposure.count,
+    retained: exposure.retained,
+    admissionBlocked: exposure.admissionBlocked,
+    accountedAccounts: exposure.accountedByRecurringAuthorization.length,
+    blockingAccounts: exposure.unresolvedBlocking.length,
+    neverSubmittedEvidence: exposure.accountedByRecurringAuthorization.every((row) => row.neverSubmittedEvidence === true)
+      && exposure.accountedByRecurringAuthorization.length > 0,
+  };
+  const publicFreeCredit = preflightGate.freeCreditVerified
+    ? {
+      status: 'verified',
+      reason: preflightGate.freeCredit.reason,
+      planId: preflightGate.freeCredit.planId,
+      activeRunCount: preflightGate.freeCredit.activeRunCount,
+    }
+    : {
+      status: preflightGate.freeCredit.status,
+      reason: preflightGate.freeCredit.reason,
+    };
   return {
     ok: true,
-    contractVersion: 'ugc-operations-1',
+    contractVersion: 'ugc-operations-2',
     financialDetails: 'withheld',
-    liveExecution: activation.ok
-      ? { available: true, reason: `Execution activation mode is ${activation.mode}. Feature flags and financial admission still apply.` }
-      : { available: false, reason: activation.message || 'Provider execution remains disabled until activation gates are satisfied.' },
+    liveExecution: {
+      available: liveExecutionPermitted,
+      activationOk: activation.ok,
+      activationMode: activation.ok ? activation.mode : null,
+      activationCode: activation.ok ? null : activation.code,
+      liveSyncFlag,
+      transportAvailable,
+      financialEligible,
+      reason: liveExecutionPermitted
+        ? `Execution activation mode is ${activation.mode}. Free-credit preflight verified and unresolved exposure is either absent or accounted by an active recurring authorization.`
+        : (!activation.ok
+          ? (activation.message || 'Provider execution remains disabled until activation gates are satisfied.')
+          : (!liveSyncFlag
+            ? 'UGC_LIVE_SYNC_ENABLED is not true on this runtime.'
+            : (!preflightGate.preflightOk
+              ? preflightGate.freeCredit.reason
+              : (exposure.admissionBlocked
+                ? 'Unresolved historical provider exposure is not covered by an active recurring authorization.'
+                : 'Live execution is not permitted.')))),
+    },
     collectionOptions: COLLECTION_OPTIONS.map(({ estimatedInstagramUsd, ...option }) => option),
     instagram: {
       provider: 'instagram-data-api/instagram-scraper',
       configured: Boolean(env.APIFY_API_TOKEN),
-      executionAvailable: activation.ok && Boolean(env.APIFY_API_TOKEN),
-      freeCreditVerified: false,
-      unknownChargeBlocked: unknownCharges > 0,
-      unknownChargeCount: unknownCharges,
+      transportAvailable,
+      executionAvailable: liveExecutionPermitted,
+      freeCreditVerified: preflightGate.freeCreditVerified,
+      unknownChargeBlocked: exposure.admissionBlocked,
+      unknownChargeCount: exposure.count,
+      unknownExposure: publicExposure,
+      preflight: preflightGate.snapshot
+        ? {
+          planId: preflightGate.snapshot.planId,
+          isPaying: preflightGate.snapshot.isPaying,
+          activeRunCount: preflightGate.snapshot.activeRunCount,
+          username: preflightGate.snapshot.username,
+        }
+        : null,
     },
     youtube: {
       provider: 'youtube-data-api-v3',
@@ -292,9 +468,22 @@ async function readProviderReadiness(env = process.env) {
       quotaVerified: false,
       policy: publicPolicy(),
     },
+    media: {
+      ffmpegAvailable: Boolean(binaries.ffmpeg),
+      ffprobeAvailable: Boolean(binaries.ffprobe),
+      packaged: binaries.packaged === true,
+      ffmpegVersion,
+      runtime: process.platform,
+      vercel: Boolean(env.VERCEL || env.VERCEL_ENV),
+    },
     gemini: geminiStatus(),
     gates: {
-      freeCredit: { status: 'blocked', reason: 'Current provider billing eligibility was not read. An application ceiling is not proof the provider cannot bill.' },
+      freeCredit: publicFreeCredit,
+      historicalExposure: exposure.admissionBlocked
+        ? { status: 'blocked', reason: 'Unresolved unknown charges are not covered by an active recurring authorization.', exposure: publicExposure }
+        : (exposure.retained
+          ? { status: 'accounted', reason: 'Historical unknown reservations remain retained and are matched by an active recurring authorization historicalExposure set.', exposure: publicExposure }
+          : { status: 'clear', reason: 'No unsettled unknown provider charges.', exposure: publicExposure }),
       youtubeQuota: { status: 'blocked', reason: 'Current project quota was not read from Cloud Console.' },
     },
   };
@@ -306,4 +495,5 @@ module.exports = {
   readOperationsOverview,
   readSynchronizationHistory,
   readProviderReadiness,
+  assessUnknownExposure,
 };

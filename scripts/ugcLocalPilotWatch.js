@@ -54,11 +54,9 @@ function tokenFromEnvFile() {
 }
 
 function refusedEnvironment() {
-  if (process.env.VERCEL || process.env.VERCEL_ENV) return 'vercel_refused';
-  if (process.env.UGC_PROVIDER_EXECUTION_ENABLED === 'true') return 'provider_execution_disabled';
-  if (process.env.UGC_SCHEDULED_SIMULATION) return 'simulation_refused';
-  if (process.env.UGC_WATCHER_HANDOVER === 'released') return 'watcher_handover_released';
-  return null;
+  const { refuseLocalWatcher } = require('../services/ugc/sync/watcherHandover');
+  const decision = refuseLocalWatcher(process.env);
+  return decision.refuse ? decision.code : null;
 }
 
 async function readFinancial(token) {

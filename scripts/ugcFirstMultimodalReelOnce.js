@@ -105,6 +105,21 @@ async function findEligible() {
 }
 
 async function main() {
+  const { refuseLocalWatcher, handoverReleased } = require('../services/ugc/sync/watcherHandover');
+  if (handoverReleased(process.env) || refuseLocalWatcher(process.env).refuse) {
+    const result = {
+      ok: false,
+      code: 'production_ownership_required',
+      spentUsd: 0,
+      providerRequests: 0,
+      message: 'Local multimedia once-script is refused after production ownership transfer. Request a replacement production-bound owner approval; do not dual-arm this local gate.',
+      at: new Date().toISOString(),
+    };
+    writeJson(RESULT_PATH, result);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    process.exitCode = 2;
+    return;
+  }
   const auth = readAuth();
   if (auth.code !== APPROVAL) {
     throw new Error('Authorization file code mismatch.');
