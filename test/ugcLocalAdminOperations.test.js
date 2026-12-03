@@ -17,6 +17,8 @@ const UgcCreator = require('../models/UgcCreator');
 const UgcCreatorAccount = require('../models/UgcCreatorAccount');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
 const UgcAccountMetricSnapshot = require('../models/UgcAccountMetricSnapshot');
+const UgcOperationRequest = require('../models/UgcOperationRequest');
+const UgcSynchronization = require('../models/UgcSynchronization');
 const { buildOperationsRouter } = require('../routes/ugcOperationsRoutes');
 const { issueOperatorGrant } = require('../services/ugc/operations/permissions');
 const { issueOperationalAuthorization } = require('../services/ugc/execution/operationalAuthorization');
@@ -65,6 +67,15 @@ describe('UGC local admin operations', { timeout: 180000, concurrency: 1 }, () =
   before(async () => {
     mongo = await MongoMemoryServer.create();
     await mongoose.connect(mongo.getUri(), { dbName: 'ugc_local_admin' });
+    // Mongoose builds indexes in the background after connecting. The duplicate-request test
+    // depends on the unique request-key and active-synchronization indexes, so wait for them.
+    await Promise.all([
+      UgcCreator.init(),
+      UgcCreatorAccount.init(),
+      UgcProviderExecution.init(),
+      UgcOperationRequest.init(),
+      UgcSynchronization.init(),
+    ]);
     operator = makeAdmin(['ugc']);
     outsider = makeAdmin(['leads']);
     await issueOperatorGrant({
