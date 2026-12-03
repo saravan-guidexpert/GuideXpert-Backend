@@ -1,0 +1,114 @@
+'use strict';
+
+const mongoose = require('mongoose');
+
+function stringIdentifier(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value !== 'string') {
+    throw new Error('Platform account id must be a string');
+  }
+  return value;
+}
+
+const ugcCreatorAccountSchema = new mongoose.Schema({
+  creatorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'UgcCreator',
+    required: true,
+  },
+  platform: {
+    type: String,
+    enum: ['instagram', 'youtube'],
+    required: true,
+  },
+  platformAccountId: {
+    type: String,
+    default: null,
+    maxlength: 128,
+    set: stringIdentifier,
+  },
+  handle: {
+    type: String,
+    default: null,
+    maxlength: 80,
+  },
+  canonicalProfileUrl: {
+    type: String,
+    required: true,
+    maxlength: 500,
+  },
+  normalizedAccountKey: {
+    type: String,
+    required: true,
+    maxlength: 220,
+  },
+  status: {
+    type: String,
+    enum: ['active', 'archived'],
+    default: 'active',
+    required: true,
+  },
+  identityStatus: {
+    type: String,
+    enum: ['pending_verification', 'verified'],
+    default: 'pending_verification',
+    required: true,
+  },
+  syncStatus: {
+    type: String,
+    enum: ['never_synced'],
+    default: 'never_synced',
+    required: true,
+  },
+  lastSyncedAt: {
+    type: Date,
+    default: null,
+  },
+  archivedAt: {
+    type: Date,
+    default: null,
+  },
+  archivedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Admin',
+    default: null,
+  },
+  createdBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Admin',
+    required: true,
+  },
+  updatedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Admin',
+    required: true,
+  },
+}, {
+  collection: 'ugc_creator_accounts',
+  timestamps: true,
+});
+
+ugcCreatorAccountSchema.index(
+  { creatorId: 1, status: 1, platform: 1 },
+  { name: 'ugc_accounts_creator' }
+);
+
+ugcCreatorAccountSchema.index(
+  { platform: 1, normalizedAccountKey: 1 },
+  { unique: true, name: 'ugc_accounts_platform_normalized_key' }
+);
+
+ugcCreatorAccountSchema.index(
+  { platform: 1, platformAccountId: 1 },
+  {
+    unique: true,
+    name: 'ugc_accounts_platform_verified_id',
+    partialFilterExpression: {
+      identityStatus: 'verified',
+      platformAccountId: { $type: 'string' },
+    },
+  }
+);
+
+const UgcCreatorAccount = mongoose.model('UgcCreatorAccount', ugcCreatorAccountSchema);
+module.exports = UgcCreatorAccount;

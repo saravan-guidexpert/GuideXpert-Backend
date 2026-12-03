@@ -50,6 +50,8 @@ const ADMIN_SECTION_KEYS = [
   'answer-studio',
   'quora-reddit-system-prompt',
   'support-email',
+  // Registered before a sidebar entry. The UGC admin lives at /ugc-admin.
+  'ugc',
   CRM_SECTION,
   CRM_MANAGER_SECTION,
   CRM_ACCESS_SECTION,

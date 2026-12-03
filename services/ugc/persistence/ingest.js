@@ -1,0 +1,311 @@
+'use strict';
+
+/**
+ * Persist normalized provider results. This module does not call a provider
+ * and does not read or write the budget ledger. Snapshot identity is the
+ * source execution, so a later charge revision does not create another
+ * observation and does not require the charge to be final.
+ */
+const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
+const UgcProviderExecution = require('../../../models/UgcProviderExecution');
+const UgcContent = require('../../../models/UgcContent');
+const UgcContentAssociation = require('../../../models/UgcContentAssociation');
+const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
+const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
+const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
+const { SCHEMA_VERSION } = require('./schema');
+const { validateContent, validateProfile } = require('./validate');
+
+const PROFILE_OPERATIONS = new Set(['instagram_profile', 'youtube_channel', 'youtube_metadata']);
+const CONTENT_OPERATIONS = new Set(['instagram_content', 'youtube_uploads', 'youtube_metadata']);
+
+function failure(code, message) {
+  return { ok: false, code, message };
+}
+
+function availabilityMap(fields) {
+  return Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, field.availability]));
+}
+
+async function loadContext(input, expected) {
+  if (!input || !input.accountId || !input.sourceExecutionId) return failure('invalid_request', 'An account and source execution are required.');
+  const observedAt = new Date(input.observedAt);
+  if (Number.isNaN(observedAt.getTime())) return failure('invalid_timestamp', 'The observation time is not a valid timestamp.');
+  const account = await UgcCreatorAccount.findById(input.accountId).lean();
+  if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
+  const execution = await UgcProviderExecution.findById(input.sourceExecutionId).lean();
+  if (!execution) return failure('execution_not_found', 'The source execution does not exist.');
+  if (String(execution.accountId) !== String(account._id) || execution.platform !== account.platform) {
+    return failure('execution_mismatch', 'The source execution belongs to a different account.');
+  }
+  if (execution.status !== 'succeeded') return failure('execution_not_succeeded', 'Only a succeeded execution can be persisted.');
+  if (!expected.has(execution.operation)) return failure('operation_mismatch', 'This execution operation does not produce that record.');
+  return { ok: true, account, execution, observedAt };
+}
+
+async function existingSnapshot(model, filter) {
+  return model.findOne(filter).lean();
+}
+
+async function insertSnapshot(model, filter, doc) {
+  const existing = await existingSnapshot(model, filter);
+  if (existing) return { created: false, snapshot: existing };
+  try {
+    const snapshot = await model.create(doc);
+    return { created: true, snapshot: snapshot.toObject() };
+  } catch (err) {
+    if (!isMongoDuplicateKeyError(err)) throw err;
+    return { created: false, snapshot: await existingSnapshot(model, filter) };
+  }
+}
+
+async function saveContent(spec) {
+  const filter = { platform: spec.platform, platformContentId: spec.platformContentId };
+  const existing = await UgcContent.findOne(filter);
+  if (!existing) {
+    try {
+      const created = await UgcContent.create(spec.insert);
+      return { created: true, content: created.toObject() };
+    } catch (err) {
+      if (!isMongoDuplicateKeyError(err)) throw err;
+      return saveContent(spec);
+    }
+  }
+  if (existing.ownerPlatformAccountId && spec.ownerPlatformAccountId && existing.ownerPlatformAccountId !== spec.ownerPlatformAccountId) {
+    return { conflict: true, content: existing.toObject() };
+  }
+  const set = {};
+  const observed = spec.observedAt.getTime();
+  if (!existing.ownerPlatformAccountId && spec.ownerPlatformAccountId) set.ownerPlatformAccountId = spec.ownerPlatformAccountId;
+  if (observed < new Date(existing.firstDiscoveredAt).getTime()) {
+    set.firstDiscoveredAt = spec.observedAt;
+    set.firstSourceExecutionId = spec.sourceExecutionId;
+  }
+  const newest = observed >= new Date(existing.lastObservedAt).getTime();
+  if (newest) {
+    set.lastObservedAt = spec.observedAt;
+    set.lastSourceExecutionId = spec.sourceExecutionId;
+  }
+  for (const name of ['title', 'caption', 'description', 'permalink', 'durationSeconds']) {
+    const incoming = spec.fields[name];
+    const current = existing[name];
+    const incomingKnown = incoming.availability === 'present' || incoming.availability === 'zero';
+    const currentKnown = current && (current.availability === 'present' || current.availability === 'zero');
+    if (incomingKnown && (newest || !currentKnown)) set[name] = incoming;
+  }
+  if (spec.published.availability === 'present' && (newest || existing.publishedAtAvailability !== 'present')) {
+    set.publishedAt = spec.published.value;
+    set.publishedAtAvailability = 'present';
+  }
+  if (spec.kind.contentTypeAvailability === 'present' && (newest || existing.contentTypeAvailability !== 'present')) {
+    set.contentType = spec.kind.contentType;
+    set.contentTypeAvailability = 'present';
+  }
+  if (Object.keys(set).length > 0) {
+    set.fieldAvailability = availabilityMap({
+      title: set.title || existing.title,
+      caption: set.caption || existing.caption,
+      description: set.description || existing.description,
+      permalink: set.permalink || existing.permalink,
+      publishedAt: { availability: set.publishedAtAvailability || existing.publishedAtAvailability },
+      durationSeconds: set.durationSeconds || existing.durationSeconds,
+      contentType: { availability: set.contentTypeAvailability || existing.contentTypeAvailability },
+      shortsClassification: existing.shortsClassification,
+    });
+    await UgcContent.updateOne({ _id: existing._id }, { $set: set });
+  }
+  return { created: false, content: await UgcContent.findById(existing._id).lean() };
+}
+
+async function saveAssociation(spec) {
+  const filter = { accountId: spec.accountId, contentId: spec.contentId };
+  const existing = await UgcContentAssociation.findOne(filter).lean();
+  if (existing) {
+    if (existing.relationship !== spec.relationship) return { conflict: true, association: existing };
+    const set = {};
+    if (spec.observedAt.getTime() < new Date(existing.firstObservedAt).getTime()) {
+      set.firstObservedAt = spec.observedAt;
+      set.firstSourceExecutionId = spec.sourceExecutionId;
+    }
+    if (spec.observedAt.getTime() >= new Date(existing.lastObservedAt).getTime()) {
+      set.lastObservedAt = spec.observedAt;
+      set.lastSourceExecutionId = spec.sourceExecutionId;
+      if (spec.publishedAt) set.publishedAt = spec.publishedAt;
+    }
+    if (Object.keys(set).length > 0) await UgcContentAssociation.updateOne({ _id: existing._id }, { $set: set });
+    return { created: false, association: await UgcContentAssociation.findById(existing._id).lean() };
+  }
+  try {
+    const created = await UgcContentAssociation.create({
+      accountId: spec.accountId,
+      creatorId: spec.creatorId,
+      contentId: spec.contentId,
+      platform: spec.platform,
+      trackedPlatformAccountId: spec.trackedPlatformAccountId,
+      relationship: spec.relationship,
+      collaboratorOwned: spec.collaboratorOwned,
+      relationshipEvidence: spec.relationship === 'owned'
+        ? 'owner_id_matches_tracked_account'
+        : spec.relationship === 'collaborator'
+          ? 'owner_id_differs_from_tracked_account'
+          : 'owner_id_absent',
+      publishedAt: spec.publishedAt,
+      firstObservedAt: spec.observedAt,
+      lastObservedAt: spec.observedAt,
+      firstSourceExecutionId: spec.sourceExecutionId,
+      lastSourceExecutionId: spec.sourceExecutionId,
+    });
+    return { created: true, association: created.toObject() };
+  } catch (err) {
+    if (!isMongoDuplicateKeyError(err)) throw err;
+    return saveAssociation(spec);
+  }
+}
+
+async function persistAccountMetrics(input) {
+  const context = await loadContext(input, PROFILE_OPERATIONS);
+  if (!context.ok) return context;
+  const validated = validateProfile(input.profile, context.account);
+  if (!validated.ok) return validated;
+  const saved = await insertSnapshot(
+    UgcAccountMetricSnapshot,
+    { sourceExecutionId: context.execution._id, accountId: context.account._id },
+    {
+      schemaVersion: SCHEMA_VERSION,
+      accountId: context.account._id,
+      creatorId: context.account.creatorId,
+      platform: context.account.platform,
+      platformAccountId: context.account.platformAccountId,
+      provider: input.profile.provider,
+      observedAt: context.observedAt,
+      sourceExecutionId: context.execution._id,
+      ...validated.metrics,
+    }
+  );
+  return { ok: true, created: saved.created, replayed: !saved.created, snapshot: saved.snapshot };
+}
+
+async function persistContentItem(input) {
+  const context = await loadContext(input, CONTENT_OPERATIONS);
+  if (!context.ok) return context;
+  const validated = validateContent(input.content, context.account);
+  if (!validated.ok) return validated;
+  const fields = {
+    title: validated.title,
+    caption: validated.caption,
+    description: validated.description,
+    permalink: validated.permalink,
+    durationSeconds: validated.duration,
+  };
+  const saved = await saveContent({
+    platform: context.account.platform,
+    platformContentId: validated.platformContentId,
+    ownerPlatformAccountId: validated.ownerPlatformAccountId,
+    observedAt: context.observedAt,
+    sourceExecutionId: context.execution._id,
+    kind: validated.kind,
+    fields,
+    published: validated.published,
+    insert: {
+      schemaVersion: SCHEMA_VERSION,
+      platform: context.account.platform,
+      platformContentId: validated.platformContentId,
+      ownerPlatformAccountId: validated.ownerPlatformAccountId,
+      contentType: validated.kind.contentType,
+      contentTypeAvailability: validated.kind.contentTypeAvailability,
+      shortsClassification: validated.kind.shortsClassification,
+      title: validated.title,
+      caption: validated.caption,
+      description: validated.description,
+      permalink: validated.permalink,
+      publishedAt: validated.published.value,
+      publishedAtAvailability: validated.published.availability,
+      durationSeconds: validated.duration,
+      firstDiscoveredAt: context.observedAt,
+      lastObservedAt: context.observedAt,
+      provider: input.content.provider,
+      firstSourceExecutionId: context.execution._id,
+      lastSourceExecutionId: context.execution._id,
+      fieldAvailability: availabilityMap({
+        title: validated.title,
+        caption: validated.caption,
+        description: validated.description,
+        permalink: validated.permalink,
+        publishedAt: validated.published,
+        durationSeconds: validated.duration,
+        contentType: { availability: validated.kind.contentTypeAvailability },
+        shortsClassification: validated.kind.shortsClassification,
+      }),
+    },
+  });
+  if (saved.conflict) return failure('identity_conflict', 'The stored content owner does not match this observation.');
+  if (input.interruptAfter === 'content') {
+    throw Object.assign(new Error('Persistence stopped after the content record.'), { code: 'interrupted' });
+  }
+  const associated = await saveAssociation({
+    accountId: context.account._id,
+    creatorId: context.account.creatorId,
+    contentId: saved.content._id,
+    platform: context.account.platform,
+    trackedPlatformAccountId: context.account.platformAccountId,
+    relationship: validated.relationship,
+    collaboratorOwned: validated.collaboratorOwned,
+    publishedAt: saved.content.publishedAt,
+    observedAt: context.observedAt,
+    sourceExecutionId: context.execution._id,
+  });
+  if (associated.conflict) return failure('ownership_conflict', 'The stored account relationship does not match this observation.');
+  if (input.interruptAfter === 'association') {
+    throw Object.assign(new Error('Persistence stopped after the account association.'), { code: 'interrupted' });
+  }
+  const snapshot = await insertSnapshot(
+    UgcContentMetricSnapshot,
+    { sourceExecutionId: context.execution._id, contentId: saved.content._id },
+    {
+      schemaVersion: SCHEMA_VERSION,
+      contentId: saved.content._id,
+      accountId: context.account._id,
+      creatorId: context.account.creatorId,
+      observedAt: context.observedAt,
+      sourceExecutionId: context.execution._id,
+      ...validated.metrics,
+    }
+  );
+  if (input.interruptAfter === 'snapshot') {
+    throw Object.assign(new Error('Persistence stopped after the metric snapshot.'), { code: 'interrupted' });
+  }
+  return {
+    ok: true,
+    created: snapshot.created,
+    replayed: !snapshot.created,
+    content: saved.content,
+    association: associated.association,
+    snapshot: snapshot.snapshot,
+  };
+}
+
+async function persistNormalizedResult(input) {
+  const content = Array.isArray(input && input.content) ? input.content : [];
+  let accountSnapshot = null;
+  if (input && input.profile) {
+    accountSnapshot = await persistAccountMetrics(input);
+    if (!accountSnapshot.ok) return accountSnapshot;
+  }
+  const contentResults = [];
+  for (const item of content) {
+    contentResults.push(await persistContentItem({ ...input, content: item }));
+  }
+  const failed = contentResults.find((result) => !result.ok);
+  if (failed && !accountSnapshot) return { ...failed, contentResults };
+  return {
+    ok: contentResults.every((result) => result.ok),
+    accountSnapshot,
+    contentResults,
+  };
+}
+
+module.exports = {
+  persistAccountMetrics,
+  persistContentItem,
+  persistNormalizedResult,
+};
