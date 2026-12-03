@@ -19,6 +19,17 @@ function failure(code, message) {
   return { ok: false, code, message };
 }
 
+async function genreAttachment(kind, id) {
+  try {
+    const intelligence = require('../classification/intelligence');
+    if (kind === 'account') return await intelligence.readAccountGenreCoverage(id);
+    if (kind === 'creator') return await intelligence.readCreatorGenreCoverage(id);
+    return await intelligence.readContentIntelligence(id);
+  } catch (err) {
+    return { availability: 'unavailable', reason: 'classification_read_failed', liveInference: 'disabled', fabricated: false };
+  }
+}
+
 function dateOrNull(value, name, errors) {
   if (value == null) return null;
   const date = new Date(value);
@@ -99,7 +110,8 @@ async function readAccountAnalytics(input) {
   const built = buildReport(bundle, bundle.items, normalized.query);
   const visible = normalized.query.operational ? restrictYouTubeIdentity(built) : built;
   const report = normalized.query.operational ? restrictYouTubeReport(visible, normalized.query.capabilities) : visible;
-  return { ok: true, contractVersion: CONTRACT_VERSION, ...report, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
+  const genres = await genreAttachment('account', account._id);
+  return { ok: true, contractVersion: CONTRACT_VERSION, ...report, genres, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
 }
 
 async function readCreatorAnalytics(input) {
@@ -126,6 +138,12 @@ async function readCreatorAnalytics(input) {
     if (!normalized.query.operational) return built;
     return restrictYouTubeReport(restrictYouTubeIdentity(built), normalized.query.capabilities);
   });
+  const creatorGenres = await genreAttachment('creator', creator._id);
+  const accountsWithGenres = [];
+  for (const built of accounts) {
+    const accountId = built.accountOverview && built.accountOverview.account && built.accountOverview.account.id;
+    accountsWithGenres.push({ ...built, genres: accountId ? await genreAttachment('account', accountId) : creatorGenres });
+  }
   return {
     ok: true,
     contractVersion: CONTRACT_VERSION,
@@ -139,7 +157,8 @@ async function readCreatorAnalytics(input) {
         owned: unique.filter((item) => item.association.relationship === 'owned').length,
         collaboratorAssociated: unique.filter((item) => item.association.relationship !== 'owned').length,
       },
-      accounts,
+      genres: creatorGenres,
+      accounts: accountsWithGenres,
     },
   };
 }
@@ -274,6 +293,67 @@ async function readContentAnalytics(input) {
       historicalSufficiency: snapshots.length >= 2 ? 'present' : 'insufficient_data',
       ownershipLimitation: 'A different owner id is evidence of an ownership difference. It is not proof of an official collaboration.',
     },
+    classification: await genreAttachment('content', content._id),
+    originalCaption: content.caption && content.caption.availability === 'present'
+      ? { availability: 'present', value: content.caption.value }
+      : { availability: content.caption && content.caption.availability ? content.caption.availability : 'missing', value: null },
+    relatedContent: await relatedContentFor(content._id, content.platform),
+  };
+}
+
+async function relatedContentFor(contentId, platform, limit = 8) {
+  if (!contentId || platform !== 'instagram') {
+    return { availability: 'unavailable', reason: platform === 'youtube' ? 'youtube_related_disabled' : 'unsupported_platform', items: [] };
+  }
+  const UgcContentClassification = require('../../../models/UgcContentClassification');
+  const source = await UgcContentClassification.findOne({ contentId, active: true })
+    .select('primaryGenre topics')
+    .lean();
+  if (!source || !source.primaryGenre) {
+    return { availability: 'unavailable', reason: 'no_stored_classification', items: [] };
+  }
+  const topics = Array.isArray(source.topics) ? source.topics.slice(0, 8) : [];
+  const query = {
+    active: true,
+    contentId: { $ne: contentId },
+    primaryGenre: source.primaryGenre,
+  };
+  if (topics.length) query.$or = [{ topics: { $in: topics } }, { primaryGenre: source.primaryGenre }];
+  const rows = await UgcContentClassification.find(query)
+    .sort({ classifiedAt: -1 })
+    .limit(40)
+    .select('contentId primaryGenre topics contentTitle detailedGenre status reviewStatus')
+    .lean();
+  const ids = rows.map((row) => row.contentId);
+  const contents = ids.length
+    ? await UgcContent.find({ _id: { $in: ids }, platform: 'instagram' })
+      .select('_id platformContentId permalink title caption publishedAt')
+      .lean()
+    : [];
+  const byId = new Map(contents.map((row) => [String(row._id), row]));
+  const items = [];
+  for (const row of rows) {
+    const content = byId.get(String(row.contentId));
+    if (!content) continue;
+    const overlap = topics.filter((topic) => (row.topics || []).includes(topic));
+    items.push({
+      contentId: String(row.contentId),
+      platformContentId: content.platformContentId,
+      primaryGenre: row.primaryGenre,
+      contentTitle: row.contentTitle || null,
+      detailedGenre: row.detailedGenre || null,
+      overlappingTopics: overlap,
+      permalink: content.permalink && content.permalink.availability === 'present' ? content.permalink.value : null,
+      publishedAt: content.publishedAt || null,
+    });
+    if (items.length >= limit) break;
+  }
+  return {
+    availability: items.length ? 'present' : 'empty',
+    reason: null,
+    matchingMode: 'primary_genre_and_overlapping_topics',
+    matchingNote: 'Deterministic Mongo match on shared primaryGenre with optional overlapping topics. Instagram only.',
+    items,
   };
 }
 
@@ -334,8 +414,53 @@ async function readContentLibrary(input) {
   const activeCreatorIds = new Set(creators.map((row) => String(row._id)));
   const activeAccounts = accounts.filter((account) => activeCreatorIds.has(String(account.creatorId)));
   const bundle = await loadBundle(activeAccounts, creator || { _id: null, displayName: '', status: 'active' }, query);
-  const needle = input && input.q ? String(input.q).trim().toLowerCase() : '';
-  const items = preferAssociation(bundle.items).filter((item) => textMatch(item, needle));
+  const needleText = input && input.q ? String(input.q).trim().toLowerCase() : '';
+  let items = preferAssociation(bundle.items).filter((item) => textMatch(item, needleText));
+  const contentIds = items.map((item) => item.content._id);
+  const UgcContentClassification = require('../../../models/UgcContentClassification');
+  const classifications = contentIds.length
+    ? await UgcContentClassification.find({ contentId: { $in: contentIds }, active: true }).lean()
+    : [];
+  const classificationByContent = new Map(classifications.map((row) => [String(row.contentId), row]));
+  const primaryGenre = input && input.primaryGenre ? String(input.primaryGenre) : null;
+  const secondaryGenre = input && input.secondaryGenre ? String(input.secondaryGenre) : null;
+  const topic = input && input.topic ? String(input.topic).trim().toLowerCase() : null;
+  const language = input && input.language ? String(input.language).trim().toLowerCase() : null;
+  const classificationStatus = input && input.classificationStatus ? String(input.classificationStatus) : null;
+  const reviewStatus = input && input.reviewStatus ? String(input.reviewStatus) : null;
+  items = items.filter((item) => {
+    const row = classificationByContent.get(String(item.content._id));
+    if (primaryGenre) {
+      if (!row || row.primaryGenre !== primaryGenre) return false;
+    }
+    if (secondaryGenre) {
+      if (!row || !(row.secondaryGenres || []).includes(secondaryGenre)) return false;
+    }
+    if (topic) {
+      if (!row || !(row.topics || []).some((value) => String(value).toLowerCase().includes(topic))) return false;
+    }
+    if (language) {
+      const languages = row
+        ? (Array.isArray(row.languages) && row.languages.length
+          ? row.languages
+          : (row.language ? [row.language] : []))
+        : [];
+      if (!languages.some((value) => String(value).toLowerCase() === language || String(value).toLowerCase().includes(language))) {
+        return false;
+      }
+    }
+    if (classificationStatus) {
+      if (classificationStatus === 'not_classified') {
+        if (row) return false;
+      } else if (!row || row.status !== classificationStatus) {
+        return false;
+      }
+    }
+    if (reviewStatus) {
+      if (!row || row.reviewStatus !== reviewStatus) return false;
+    }
+    return true;
+  });
   const listing = contentListing(items, query);
   const creatorById = new Map(creators.map((row) => [String(row._id), row]));
   const accountById = new Map(activeAccounts.map((account) => [String(account._id), account]));
@@ -354,6 +479,12 @@ async function readContentLibrary(input) {
     const latest = latestByAccount.get(String(account._id)) || null;
     const rates = engagementReport([item], latest, account.platform);
     const handle = latest && latest.handle ? latest.handle : { value: account.handle || null, availability: account.handle ? 'present' : 'missing' };
+    const classification = classificationByContent.get(card.contentId) || null;
+    const languages = classification
+      ? (Array.isArray(classification.languages) && classification.languages.length
+        ? classification.languages
+        : (classification.language ? [classification.language] : []))
+      : [];
     return {
       ...card,
       creator: { id: String(account.creatorId), displayName: owner ? owner.displayName : null },
@@ -365,12 +496,37 @@ async function readContentLibrary(input) {
           viewBased: rates.viewBased,
           subscriberBased: rates.subscriberBased,
         },
+      classification: classification
+        ? {
+          availability: 'present',
+          status: classification.status,
+          reviewStatus: classification.reviewStatus,
+          primaryGenre: classification.primaryGenre,
+          secondaryGenres: classification.secondaryGenres || [],
+          detailedGenre: classification.detailedGenre || null,
+          contentTitle: classification.contentTitle || null,
+          contentIntent: classification.contentIntent || null,
+          topics: classification.topics || [],
+          language: classification.language || (languages[0] || null),
+          languages,
+          contentFormat: classification.contentFormat || null,
+        }
+        : { availability: 'unavailable', reason: 'not_classified' },
     };
   });
   return {
     ok: true,
     contractVersion: CONTRACT_VERSION,
     content: listing,
+    filters: {
+      primaryGenre,
+      secondaryGenre,
+      topic,
+      language,
+      classificationStatus,
+      reviewStatus,
+      q: needleText || null,
+    },
     truncated: Boolean(bundle.truncated || accountCapReached),
     sampleLimit: query.sampleLimit,
   };

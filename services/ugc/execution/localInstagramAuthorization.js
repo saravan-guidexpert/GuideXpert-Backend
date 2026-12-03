@@ -27,6 +27,29 @@ const PHASE_6D = Object.freeze({
   expiresInMs: 86400000,
 });
 
+function replacementAuthorizationInput(now = new Date()) {
+  return {
+    authorizationKey: 'phase-6d-local-ui-replacement-01',
+    accountId: PHASE_6D.accountId,
+    provider: PHASE_6D.provider,
+    platform: PHASE_6D.platform,
+    operations: [...PHASE_6D.operations],
+    maxContentItems: PHASE_6D.maxContentItems,
+    maxProfileExecutions: PHASE_6D.maxProfileExecutions,
+    maxContentExecutions: PHASE_6D.maxContentExecutions,
+    maxExposureUsd: PHASE_6D.maxExposureUsd,
+    profileCapUsd: PHASE_6D.profileCapUsd,
+    contentCapUsd: PHASE_6D.contentCapUsd,
+    historicalExposure: {
+      executionIds: ['6b0d9c7f6485dc04190f76d1', '6b0d9c7f6485dc04190f76d5'],
+      amountUsd: PHASE_6D.priorExposureUsd,
+    },
+    expiresAt: new Date(now.getTime() + PHASE_6D.expiresInMs),
+    scope: PHASE_6D.scope,
+    intervalMs: null,
+  };
+}
+
 function planLocalAuthorization() {
   return {
     ok: true,
@@ -40,5 +63,6 @@ function planLocalAuthorization() {
 
 module.exports = {
   PHASE_6D,
+  replacementAuthorizationInput,
   planLocalAuthorization,
 };

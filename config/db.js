@@ -78,11 +78,21 @@ function isWhitelistError(error) {
 async function connectOnce(uri) {
   const isAtlas = uri.includes('mongodb.net');
   const options = { ...MONGO_DRIVER_OPTIONS };
+  // Isolated UGC validation selects ugc_validation explicitly. Never infer it
+  // from a cluster URI that defaults to the production application database.
+  const forceValidationDb = process.env.UGC_VALIDATION_DATABASE === 'ugc_validation';
+  if (forceValidationDb) {
+    options.dbName = 'ugc_validation';
+  }
   try {
     console.log('Attempting to connect to MongoDB...');
     await mongoose.connect(uri, options);
     console.log(`✓ MongoDB Connected: ${mongoose.connection.host}`);
     console.log(`✓ Database: ${mongoose.connection.name}`);
+    if (forceValidationDb && mongoose.connection.name !== 'ugc_validation') {
+      await mongoose.connection.close().catch(() => {});
+      throw new Error(`Refusing unexpected database ${mongoose.connection.name}`);
+    }
     return mongoose.connection;
   } catch (error) {
     if (isAtlas && isWhitelistError(error)) {
@@ -90,6 +100,11 @@ async function connectOnce(uri) {
       console.error(ATLAS_WHITELIST_MSG);
     } else {
       console.error('MongoDB connection error:', redactSensitiveText(error?.message || error));
+    }
+
+    // Isolated UGC validation must not silently fall back onto another database.
+    if (forceValidationDb) {
+      throw error;
     }
 
     const fallbackUri = process.env.MONGODB_URI_FALLBACK;

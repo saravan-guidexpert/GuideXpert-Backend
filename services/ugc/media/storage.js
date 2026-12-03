@@ -1,0 +1,149 @@
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { LIMITS } = require('./limits');
+
+const ROOT_NAME = 'guidexpert-ugc';
+const JOB_PATTERN = /^job-[a-f0-9]{32}$/;
+
+function managedRoot() {
+  return path.join(os.tmpdir(), ROOT_NAME);
+}
+
+function ensureRoot() {
+  const root = managedRoot();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  return root;
+}
+
+function real(file) {
+  return fs.realpathSync(file);
+}
+
+function insideManaged(candidate) {
+  const root = real(ensureRoot());
+  const resolved = real(candidate);
+  return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+}
+
+function createJob() {
+  const root = ensureRoot();
+  const id = crypto.randomBytes(16).toString('hex');
+  const directory = path.join(root, `job-${id}`);
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const record = {
+    id,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    active: true,
+  };
+  fs.writeFileSync(path.join(directory, 'job.json'), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  return { id, directory };
+}
+
+function assertJobDirectory(directory) {
+  if (!directory || !insideManaged(directory)) {
+    throw Object.assign(new Error('The temporary directory is outside the managed media root.'), { code: 'path_escape' });
+  }
+  const base = path.basename(real(directory));
+  if (!JOB_PATTERN.test(base)) {
+    throw Object.assign(new Error('The temporary directory name is not a managed job.'), { code: 'path_escape' });
+  }
+  return real(directory);
+}
+
+function jobFile(directory, name) {
+  const root = assertJobDirectory(directory);
+  const target = path.resolve(root, name);
+  if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
+    throw Object.assign(new Error('The media path leaves the job directory.'), { code: 'path_escape' });
+  }
+  return target;
+}
+
+function jobPath(directory, ...segments) {
+  const root = assertJobDirectory(directory);
+  const target = path.resolve(root, ...segments);
+  if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
+    throw Object.assign(new Error('The media path leaves the job directory.'), { code: 'path_escape' });
+  }
+  return target;
+}
+
+function walkBytes(directory) {
+  let total = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) total += walkBytes(full);
+    else if (entry.isFile()) total += fs.statSync(full).size;
+  }
+  return total;
+}
+
+function directoryBytes(directory) {
+  return walkBytes(assertJobDirectory(directory));
+}
+
+function removeJob(directory) {
+  const resolved = assertJobDirectory(directory);
+  fs.rmSync(resolved, { recursive: true, force: true });
+  return { removed: !fs.existsSync(resolved), directory: path.basename(resolved) };
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function recoverAbandoned(options = {}) {
+  const root = ensureRoot();
+  const now = options.now || new Date();
+  const staleMs = options.staleMs || LIMITS.staleDirectoryMs;
+  const removed = [];
+  const kept = [];
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !JOB_PATTERN.test(entry.name)) continue;
+    const directory = path.join(root, entry.name);
+    let record = null;
+    try {
+      record = JSON.parse(fs.readFileSync(path.join(directory, 'job.json'), 'utf8'));
+    } catch {
+      record = null;
+    }
+    const stamp = record && record.startedAt ? new Date(record.startedAt).getTime() : fs.statSync(directory).mtimeMs;
+    const age = now.getTime() - stamp;
+    const active = Boolean(record && record.active === true && pidAlive(record.pid) && age < staleMs);
+    if (active) {
+      kept.push(entry.name);
+      continue;
+    }
+    if (age < staleMs && record && record.active === true) {
+      kept.push(entry.name);
+      continue;
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+    removed.push(entry.name);
+  }
+  return { removed, kept, remaining: fs.readdirSync(root).filter((name) => JOB_PATTERN.test(name)).length };
+}
+
+module.exports = {
+  managedRoot,
+  createJob,
+  assertJobDirectory,
+  jobFile,
+  jobPath,
+  directoryBytes,
+  removeJob,
+  recoverAbandoned,
+  pidAlive,
+};

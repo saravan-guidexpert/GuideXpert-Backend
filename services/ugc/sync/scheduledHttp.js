@@ -1,0 +1,200 @@
+'use strict';
+
+const mongoose = require('mongoose');
+const { dispatchDurableOperations } = require('./dispatcher');
+const { connectionIdentity, decideScheduledMode } = require('./productionScheduleGate');
+const { reserveDueOccurrences } = require('./scheduledOccurrence');
+const { getUgcConnection } = require('../db/connection');
+const { createLiveExecutionEngine } = require('../execution/live');
+
+let simulation = null;
+
+function setScheduledSimulation(value) {
+  if (process.env.VERCEL || process.env.VERCEL_ENV) {
+    throw new Error('simulation_refused');
+  }
+  simulation = value || null;
+}
+
+function readScheduledSimulation() {
+  return simulation;
+}
+
+function disabled(code) {
+  return {
+    status: 403,
+    body: { success: false, code, executed: false, providerRequests: 0 },
+  };
+}
+
+function activationCode(kind, env) {
+  if (kind === 'schedule' && (!env || env.UGC_SCHEDULER_ENABLED !== 'true')) return 'scheduler_not_activated';
+  if (kind === 'dispatch' && (!env || env.UGC_DISPATCHER_ENABLED !== 'true')) return 'dispatcher_not_activated';
+  return null;
+}
+
+async function trustedFinancial(mode, env, readPreflight) {
+  if (mode === 'simulation') {
+    const fixture = readScheduledSimulation();
+    if (!fixture || !fixture.financial) return null;
+    return fixture.financial;
+  }
+  if (mode !== 'production' || !env || env.UGC_SCHEDULED_PRODUCTION_LIVE !== 'true') return null;
+  const reader = readPreflight || module.exports.readProductionPreflight;
+  const result = await reader();
+  if (!result || result.ok === false || !result.snapshot) return null;
+  return {
+    preflight: result.snapshot,
+    expectedAccountId: result.expectedAccountId || result.snapshot.userId,
+    concurrentReservedUsd: result.concurrentReservedUsd,
+    concurrentExecutions: result.concurrentExecutions,
+  };
+}
+
+async function readProductionPreflight() {
+  const token = process.env.APIFY_API_TOKEN;
+  if (!token) return { ok: false, code: 'preflight_failed' };
+  const { readApifyPreflight } = require('../execution/providerPreflight');
+  const preflight = await readApifyPreflight(fetch, token);
+  if (!preflight.ok || !preflight.snapshot) return { ok: false, code: 'preflight_failed' };
+  return { ok: true, snapshot: preflight.snapshot, expectedAccountId: preflight.snapshot.userId };
+}
+
+function ugcIdentity(input = {}) {
+  if (input.identity) return input.identity;
+  try {
+    return connectionIdentity(getUgcConnection(input.env || process.env) || mongoose.connection);
+  } catch {
+    return connectionIdentity(mongoose.connection);
+  }
+}
+
+async function handleScheduleRequest(input = {}) {
+  const env = input.env || process.env;
+  const inactive = activationCode('schedule', env);
+  if (inactive) return disabled(inactive);
+  const identity = ugcIdentity(input);
+  const mode = decideScheduledMode(env, identity);
+  if (!mode.ok) return disabled(mode.code);
+  const started = Date.now();
+  const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
+  if (!financial || !financial.preflight) return disabled('preflight_failed');
+  const reserved = await reserveDueOccurrences({
+    now: input.now || (readScheduledSimulation() && readScheduledSimulation().now ? readScheduledSimulation().now() : new Date()),
+    preflight: financial.preflight,
+    expectedAccountId: financial.expectedAccountId,
+    concurrentReservedUsd: financial.concurrentReservedUsd,
+    concurrentExecutions: financial.concurrentExecutions,
+    batchSize: 5,
+  });
+  return {
+    status: 200,
+    body: {
+      success: reserved.ok,
+      code: reserved.created > 0 ? 'scheduled' : 'no_work',
+      executed: false,
+      providerRequests: 0,
+      considered: reserved.considered,
+      created: reserved.created,
+      elapsedMs: Date.now() - started,
+      results: (reserved.results || []).map((result) => ({
+        ok: result.ok === true,
+        code: result.code || null,
+        accountId: result.accountId ? String(result.accountId) : null,
+        created: result.created === true,
+        duplicate: result.duplicate === true,
+      })),
+    },
+  };
+}
+
+async function handleDispatchRequest(input = {}) {
+  const env = input.env || process.env;
+  const inactive = activationCode('dispatch', env);
+  if (inactive) return disabled(inactive);
+  const identity = ugcIdentity(input);
+  const mode = decideScheduledMode(env, identity);
+  if (!mode.ok) return disabled(mode.code);
+  const started = Date.now();
+  const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
+  if (!financial || !financial.preflight) return disabled('preflight_failed');
+  const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
+  let engine = input.engine || (fixture && fixture.engine) || null;
+  if (!engine && mode.mode === 'production') {
+    try {
+      engine = createLiveExecutionEngine(env);
+    } catch (err) {
+      return disabled((err && err.code) || 'provider_execution_disabled');
+    }
+  }
+  if (!engine || engine.live === true) return disabled('provider_execution_disabled');
+  const now = input.now || (fixture && fixture.now ? fixture.now() : new Date());
+  const budgetMs = Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : 20000;
+  const advanced = await dispatchDurableOperations({
+    engine,
+    now: () => now,
+    invocationBudgetMs: budgetMs,
+    batchSize: 1,
+    workerId: 'ugc-dispatch',
+    rereadPreflight: async () => ({ ok: true, snapshot: financial.preflight }),
+    live: false,
+  });
+  const remainingMs = budgetMs - (Date.now() - started);
+  let recovered = null;
+  if (remainingMs > 0) {
+    recovered = await reserveDueOccurrences({
+      now,
+      preflight: financial.preflight,
+      expectedAccountId: financial.expectedAccountId,
+      concurrentReservedUsd: financial.concurrentReservedUsd,
+      concurrentExecutions: financial.concurrentExecutions,
+      batchSize: 1,
+    });
+  }
+  let classification = null;
+  if (remainingMs > 2000 && env.UGC_CLASSIFICATION_ENABLED === 'true') {
+    try {
+      const { runClassificationPass } = require('../classification/lifecycle');
+      classification = await runClassificationPass({
+        limit: 1,
+        owner: 'ugc-dispatch-classification',
+        env,
+        now,
+      });
+    } catch (err) {
+      classification = { ok: false, code: (err && err.code) || 'classification_pass_failed' };
+    }
+  }
+  const advancedCode = advanced.results && advanced.results.length
+    ? (advanced.results[0].code || advanced.results[0].status || 'advanced')
+    : null;
+  const recoveredCreated = recovered && recovered.created > 0;
+  return {
+    status: 200,
+    body: {
+      success: advanced.results && advanced.results.length ? advanced.ok === true : (recovered ? recovered.ok === true : true),
+      code: advancedCode || (recoveredCreated ? 'scheduled' : 'no_work'),
+      executed: advanced.executed === true,
+      providerRequests: 0,
+      elapsedMs: Date.now() - started,
+      results: advanced.results || [],
+      recovered: recoveredCreated ? 1 : 0,
+      classification: classification
+        ? {
+          ok: classification.ok === true,
+          processed: classification.processed || 0,
+          liveSubmission: classification.liveSubmission || 'disabled',
+          code: classification.code || null,
+        }
+        : null,
+    },
+  };
+}
+
+module.exports = {
+  setScheduledSimulation,
+  readScheduledSimulation,
+  readProductionPreflight,
+  handleScheduleRequest,
+  handleDispatchRequest,
+};

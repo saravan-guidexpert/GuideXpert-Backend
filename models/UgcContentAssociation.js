@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 const { PLATFORMS, RELATIONSHIPS } = require('../services/ugc/persistence/schema');
 
 const ugcContentAssociationSchema = new mongoose.Schema({
@@ -34,5 +35,9 @@ ugcContentAssociationSchema.index(
   { accountId: 1, publishedAt: -1 },
   { name: 'ugc_content_association_account_published' }
 );
+ugcContentAssociationSchema.index(
+  { accountId: 1, firstObservedAt: -1 },
+  { name: 'ugc_content_association_first_observed' }
+);
 
-module.exports = mongoose.model('UgcContentAssociation', ugcContentAssociationSchema);
+module.exports = bindUgcModel('UgcContentAssociation', ugcContentAssociationSchema);

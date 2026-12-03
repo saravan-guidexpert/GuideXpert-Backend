@@ -94,8 +94,8 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     });
   }
 
-  function instagramProfile() {
-    return presentInstagramItem({
+  async function instagramProfile() {
+    return (await presentInstagramItem({
       id: INSTAGRAM_ID,
       username: '___venkat.__.32',
       fullName: 'ᴠᴇɴᴋᴀᴛ :⁠^⁠)',
@@ -105,11 +105,11 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       biography: 'astrophile....',
       private: false,
       verified: false,
-    }, 'instagram-data-api/instagram-scraper', OBSERVED, { runId: 'profile-run' }).profile;
+    }, 'instagram-data-api/instagram-scraper', OBSERVED, { runId: 'profile-run' })).profile;
   }
 
-  function instagramContent(raw) {
-    const presented = presentInstagramItem(raw, 'instagram-data-api/instagram-scraper', OBSERVED, { runId: 'content-run' });
+  async function instagramContent(raw) {
+    const presented = await presentInstagramItem(raw, 'instagram-data-api/instagram-scraper', OBSERVED, { runId: 'content-run' });
     assert.equal(presented.ok, true);
     return presented.content;
   }
@@ -118,8 +118,8 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'venkat');
     const profileExecution = await succeeded(account, 'instagram_profile');
     const contentExecution = await succeeded(account, 'instagram_content');
-    const profile = instagramProfile();
-    const carousel = instagramContent({
+    const profile = await instagramProfile();
+    const carousel = await instagramContent({
       id: '3941108712640382891',
       type: 'Sidecar',
       ownerId: INSTAGRAM_ID,
@@ -191,13 +191,13 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       accountId: account._id,
       sourceExecutionId: firstExecution._id,
       observedAt: '2026-11-30T16:00:00.000Z',
-      profile: instagramProfile(),
+      profile: await instagramProfile(),
     });
-    const sparse = presentInstagramItem({
+    const sparse = (await presentInstagramItem({
       id: INSTAGRAM_ID,
       username: '___venkat.__.32',
       biography: 'astrophile....',
-    }, 'instagram-data-api/instagram-scraper', '2026-12-01T00:00:00.000Z', { runId: 'sparse' }).profile;
+    }, 'instagram-data-api/instagram-scraper', '2026-12-01T00:00:00.000Z', { runId: 'sparse' })).profile;
     const second = await persistAccountMetrics({
       accountId: account._id,
       sourceExecutionId: secondExecution._id,
@@ -218,7 +218,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     const other = await verifiedAccount('instagram', '111', 'other');
     const ownerExecution = await succeeded(owner, 'instagram_content', { key: 'owner-content' });
     const otherExecution = await succeeded(other, 'instagram_content', { key: 'other-content' });
-    const reel = instagramContent({
+    const reel = await instagramContent({
       id: '3930219418973018757',
       type: 'Video',
       productType: 'clips',
@@ -253,7 +253,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     assert.equal(ownedAttempt.snapshot.viewCount.value, 14879);
     assert.equal(ownedAttempt.snapshot.playCount.availability, 'missing');
     assert.notEqual(ownedAttempt.snapshot.viewCount.value, ownedAttempt.snapshot.likeCount.value);
-    const conflict = instagramContent({
+    const conflict = await instagramContent({
       id: '3930219418973018757',
       type: 'Video',
       productType: 'clips',
@@ -362,7 +362,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
   test('rejects a mismatched identity, an unverified account, and a failed execution', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'locked');
     const execution = await succeeded(account, 'instagram_profile');
-    const mismatched = instagramProfile();
+    const mismatched = await instagramProfile();
     mismatched.platformAccountId = { value: 'other', availability: 'present' };
     const rejected = await persistAccountMetrics({
       accountId: account._id,
@@ -376,7 +376,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       accountId: pending._id,
       sourceExecutionId: execution._id,
       observedAt: OBSERVED,
-      profile: instagramProfile(),
+      profile: await instagramProfile(),
     });
     assert.equal(unverified.code, 'identity_unverified');
     await UgcCreatorAccount.updateOne({ _id: account._id }, { identityStatus: 'verified', platformAccountId: INSTAGRAM_ID });
@@ -385,7 +385,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       accountId: account._id,
       sourceExecutionId: failed._id,
       observedAt: OBSERVED,
-      profile: instagramProfile(),
+      profile: await instagramProfile(),
     });
     assert.equal(blocked.code, 'execution_not_succeeded');
     assert.equal(await UgcAccountMetricSnapshot.countDocuments(), 0);
@@ -394,7 +394,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
   test('an interrupted write resumes on replay without a second content row', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'resume');
     const execution = await succeeded(account, 'instagram_content');
-    const carousel = instagramContent({
+    const carousel = await instagramContent({
       id: '3884461590116686563',
       type: 'Sidecar',
       ownerId: INSTAGRAM_ID,
@@ -431,7 +431,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
   test('concurrent ingestion of one execution stores one snapshot', async () => {
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'concurrent');
     const execution = await succeeded(account, 'instagram_content');
-    const carousel = instagramContent({
+    const carousel = await instagramContent({
       id: '3852770523017738323',
       type: 'Sidecar',
       ownerId: INSTAGRAM_ID,
@@ -454,7 +454,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     const account = await verifiedAccount('instagram', INSTAGRAM_ID, 'order');
     const laterExecution = await succeeded(account, 'instagram_content', { key: 'later' });
     const earlierExecution = await succeeded(account, 'instagram_content', { key: 'earlier' });
-    const later = instagramContent({
+    const later = await instagramContent({
       id: '100',
       type: 'Image',
       ownerId: INSTAGRAM_ID,
@@ -462,7 +462,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       caption: 'newer caption',
       likes: 5,
     });
-    const earlier = instagramContent({
+    const earlier = await instagramContent({
       id: '100',
       type: 'Image',
       ownerId: INSTAGRAM_ID,
@@ -520,7 +520,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       unsettledExecutionIds: [unresolved._id],
       spendingRestricted: false,
     });
-    const carousel = instagramContent({
+    const carousel = await instagramContent({
       id: '200',
       type: 'Sidecar',
       ownerId: INSTAGRAM_ID,

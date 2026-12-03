@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcCreatorSchema = new mongoose.Schema({
   displayName: {
@@ -57,5 +58,5 @@ ugcCreatorSchema.index(
   { name: 'ugc_creators_status_name' }
 );
 
-const UgcCreator = mongoose.model('UgcCreator', ugcCreatorSchema);
+const UgcCreator = bindUgcModel('UgcCreator', ugcCreatorSchema);
 module.exports = UgcCreator;

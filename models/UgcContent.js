@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 const { AVAILABILITY, PLATFORMS, SCHEMA_VERSION } = require('../services/ugc/persistence/schema');
 
 const metricSchema = new mongoose.Schema({
@@ -47,4 +48,4 @@ ugcContentSchema.index(
   { name: 'ugc_content_published' }
 );
 
-module.exports = mongoose.model('UgcContent', ugcContentSchema);
+module.exports = bindUgcModel('UgcContent', ugcContentSchema);

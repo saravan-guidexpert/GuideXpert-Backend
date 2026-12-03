@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const INGESTION_STATUSES = ['pending', 'processing', 'completed', 'partially_completed', 'failed', 'skipped'];
 
@@ -51,6 +52,6 @@ ugcIngestionSchema.index(
   { name: 'ugc_ingestions_claim' }
 );
 
-const UgcIngestion = mongoose.model('UgcIngestion', ugcIngestionSchema);
+const UgcIngestion = bindUgcModel('UgcIngestion', ugcIngestionSchema);
 module.exports = UgcIngestion;
 module.exports.INGESTION_STATUSES = INGESTION_STATUSES;

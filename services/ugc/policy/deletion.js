@@ -10,7 +10,8 @@ function failure(code, message) {
 }
 
 function persistentDatabase() {
-  return mongoose.connection && mongoose.connection.name === 'ugc_validation';
+  const { ugcDatabaseName } = require('../db/connection');
+  return ugcDatabaseName() === 'ugc_validation';
 }
 
 function publicRequest(request, now = new Date()) {

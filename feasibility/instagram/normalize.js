@@ -109,6 +109,14 @@ function isProfile(raw) {
   );
 }
 
+function parseSignedExpiry(parsed) {
+  const oe = parsed.searchParams.get('oe');
+  if (!oe || !/^[0-9a-fA-F]+$/.test(oe)) return null;
+  const seconds = Number.parseInt(oe, 16);
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  return new Date(seconds * 1000).toISOString();
+}
+
 function inspectMediaUrl(url) {
   if (isBlank(url)) {
     return {
@@ -120,6 +128,7 @@ function inspectMediaUrl(url) {
     };
   }
   let signedOrTemporary = 'unknown';
+  let expiry = null;
   try {
     const parsed = new URL(String(url));
     const host = parsed.hostname.toLowerCase();
@@ -130,6 +139,7 @@ function inspectMediaUrl(url) {
     if (host.includes('cdninstagram.com') || hasSignatureHint) {
       signedOrTemporary = hasSignatureHint ? 'appears_signed' : 'cdn_host_expiry_unknown';
     }
+    expiry = parseSignedExpiry(parsed);
   } catch {
     signedOrTemporary = 'unparseable';
   }
@@ -137,7 +147,7 @@ function inspectMediaUrl(url) {
     value: String(url),
     availability: 'present',
     signedOrTemporary,
-    expiry: null,
+    expiry,
     geminiCompatibility: 'not_tested',
   };
 }

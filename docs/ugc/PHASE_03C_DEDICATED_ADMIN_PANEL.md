@@ -183,7 +183,7 @@ Frontend Vitest for the UGC admin, creator management, analytics, and workspace 
 
 ## 17. Local startup and access instructions
 
-The validation database must already be listening on `127.0.0.1:27018`. Do not point the preview at another URI.
+The isolated API must select Atlas database `ugc_validation` through `MONGODB_URI`. Do not point the preview at the production `test` database.
 
 From `GuideXpert-Backend-ugc`:
 

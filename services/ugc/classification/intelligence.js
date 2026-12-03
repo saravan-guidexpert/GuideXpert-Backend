@@ -1,0 +1,596 @@
+'use strict';
+
+const mongoose = require('mongoose');
+const UgcContent = require('../../../models/UgcContent');
+const UgcContentAssociation = require('../../../models/UgcContentAssociation');
+const UgcContentClassification = require('../../../models/UgcContentClassification');
+const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
+const UgcCreator = require('../../../models/UgcCreator');
+const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
+const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
+const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
+const { readGenreAnalytics, postingFrequency } = require('./analytics');
+const { publicClassificationState } = require('./lifecycle');
+const { GENRES, UNCLASSIFIED, genreById } = require('./taxonomy');
+const { engagement } = require('../analytics/metrics');
+
+function unavailable(reason) {
+  return {
+    availability: 'unavailable',
+    reason,
+    liveInference: 'disabled',
+    fabricated: false,
+    sampleNote: 'Collected content is a sample, not the whole library.',
+  };
+}
+
+function taxonomyList() {
+  return [...GENRES.map((genre) => ({ id: genre.id, name: genre.name })), { id: UNCLASSIFIED.id, name: UNCLASSIFIED.name }];
+}
+
+async function latestSnapshots(contentIds) {
+  if (!contentIds.length) return new Map();
+  const rows = await UgcContentMetricSnapshot.find({ contentId: { $in: contentIds } })
+    .sort({ observedAt: -1, _id: -1 })
+    .limit(500)
+    .select('contentId likeCount commentCount viewCount observedAt')
+    .lean();
+  const latest = new Map();
+  for (const row of rows) {
+    const key = String(row.contentId);
+    if (!latest.has(key)) latest.set(key, row);
+  }
+  return latest;
+}
+
+async function coverageFor(contentIds, associations = [], audience = null, platform = null) {
+  const ids = [...new Set((contentIds || []).map(String))];
+  const objectIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const [rows, attempts, snapshots] = await Promise.all([
+    objectIds.length ? UgcContentClassification.find({ contentId: { $in: objectIds }, active: true }).lean() : [],
+    objectIds.length ? UgcClassificationAttempt.find({ contentId: { $in: objectIds } }).select('contentId status reviewRequired').lean() : [],
+    latestSnapshots(objectIds),
+  ]);
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  const published = new Map((associations || []).map((row) => [String(row.contentId), row.publishedAt || null]));
+  const items = ids.map((contentId) => ({
+    contentId,
+    publishedAt: published.get(contentId) || null,
+    snapshot: snapshots.get(contentId) || null,
+    classification: byContent.get(contentId) || null,
+  }));
+  const report = readGenreAnalytics({ items });
+  const pending = attempts.filter((row) => ['pending', 'awaiting_evidence', 'processing'].includes(row.status)).length;
+  const reviewRequired = rows.filter((row) => row.reviewRequired || row.status === 'review_required' || row.reviewStatus === 'rejected').length;
+  const sample = {
+    content: ids.length,
+    classified: report.coverage.classified,
+    unclassified: report.coverage.unclassified,
+    pending,
+    reviewRequired,
+  };
+  const performance = (report.genres || []).map((row) => ({
+    genre: row.genre,
+    name: (genreById(row.genre) || {}).name || row.genre,
+    content: row.content,
+    likes: row.performance.likes,
+    comments: row.performance.comments,
+    views: row.performance.views,
+    viewBasedEngagement: row.performance.engagement,
+    followerBasedEngagement: audience
+      ? engagement(
+        items.filter((item) => item.classification && item.classification.primaryGenre === row.genre && item.classification.status === 'classified'),
+        audience,
+        platform === 'youtube' ? 'subscriber_based' : 'follower_based',
+      )
+      : { status: 'insufficient_data', reason: 'account_denominator_not_attached' },
+    posting: row.posting,
+    postingFrequency: postingFrequency(row.posting),
+    historicalPerformance: { status: 'insufficient_data', reason: 'one_snapshot_per_item' },
+  }));
+  const base = rows.length === 0 ? unavailable('no_stored_classification') : {
+    availability: 'present',
+    reason: null,
+    liveInference: 'disabled',
+    fabricated: false,
+    sampleNote: 'Collected content is a sample, not the whole library.',
+  };
+  const topicCounts = new Map();
+  const intentCounts = new Map();
+  const formatCounts = new Map();
+  const languageCounts = new Map();
+  for (const row of rows) {
+    for (const topic of row.topics || []) {
+      topicCounts.set(topic, (topicCounts.get(topic) || 0) + 1);
+    }
+    if (row.contentIntent) intentCounts.set(row.contentIntent, (intentCounts.get(row.contentIntent) || 0) + 1);
+    if (row.contentFormat) formatCounts.set(row.contentFormat, (formatCounts.get(row.contentFormat) || 0) + 1);
+    const languages = Array.isArray(row.languages) && row.languages.length
+      ? row.languages
+      : (row.language ? [row.language] : []);
+    for (const language of languages) {
+      languageCounts.set(language, (languageCounts.get(language) || 0) + 1);
+    }
+  }
+  const ranked = (map) => [...map.entries()]
+    .map(([id, count]) => ({ id, count }))
+    .sort((left, right) => right.count - left.count || String(left.id).localeCompare(String(right.id)))
+    .slice(0, 12);
+  const contentIntelligence = {
+    availability: rows.length ? 'present' : 'unavailable',
+    reason: rows.length ? null : 'no_stored_classification',
+    sampleSize: rows.length,
+    nicheClaimAllowed: rows.length >= 5,
+    nicheNote: rows.length < 5
+      ? 'Sample size is below 5 classified posts; niche claims are not warranted.'
+      : 'Aggregates reflect the collected sample only, not the whole library.',
+    topics: ranked(topicCounts),
+    contentIntents: ranked(intentCounts),
+    contentFormats: ranked(formatCounts),
+    languages: ranked(languageCounts),
+  };
+  return {
+    ...base,
+    sample,
+    pending,
+    reviewRequired,
+    dominant: report.dominant,
+    secondary: report.secondaryDistribution.items,
+    distribution: report.primaryDistribution.map((row) => ({ ...row, name: (genreById(row.genre) || {}).name || row.genre })),
+    performance,
+    contentIntelligence,
+    report,
+  };
+}
+
+async function readAccountGenreCoverage(accountId) {
+  if (!mongoose.Types.ObjectId.isValid(accountId)) return unavailable('invalid_account');
+  const [account, associations, follower] = await Promise.all([
+    UgcCreatorAccount.findById(accountId).select('platform').lean(),
+    UgcContentAssociation.find({ accountId }).select('contentId publishedAt').lean(),
+    UgcAccountMetricSnapshot.findOne({ accountId }).sort({ observedAt: -1 }).select('followerCount subscriberCount').lean(),
+  ]);
+  const audience = account && account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
+  return coverageFor(associations.map((row) => row.contentId), associations, audience, account && account.platform);
+}
+
+async function readCreatorGenreCoverage(creatorId) {
+  if (!mongoose.Types.ObjectId.isValid(creatorId)) return unavailable('invalid_creator');
+  const associations = await UgcContentAssociation.find({ creatorId }).select('contentId publishedAt').lean();
+  const unique = new Map();
+  for (const row of associations) {
+    if (!unique.has(String(row.contentId))) unique.set(String(row.contentId), row);
+  }
+  return coverageFor([...unique.keys()], [...unique.values()]);
+}
+
+async function readContentIntelligence(contentId) {
+  if (!mongoose.Types.ObjectId.isValid(contentId)) {
+    return { availability: 'unavailable', reason: 'invalid_content', state: 'not_classified', liveInference: 'disabled', fabricated: false };
+  }
+  const [row, attempt] = await Promise.all([
+    UgcContentClassification.findOne({ contentId, active: true }).lean(),
+    UgcClassificationAttempt.findOne({ contentId }).sort({ createdAt: -1 }).lean(),
+  ]);
+  const state = publicClassificationState(attempt, row);
+  if (!row) {
+    return { availability: 'unavailable', reason: state === 'not_classified' ? 'not_classified' : state, state, liveInference: 'disabled', fabricated: false };
+  }
+  const languages = Array.isArray(row.languages) && row.languages.length
+    ? row.languages
+    : (row.language ? [row.language] : []);
+  return {
+    availability: 'present',
+    reason: null,
+    liveInference: 'disabled',
+    fabricated: false,
+    state,
+    contentId: String(row.contentId),
+    primaryGenre: row.primaryGenre,
+    secondaryGenres: row.secondaryGenres || [],
+    detailedGenre: row.detailedGenre || null,
+    contentTitle: row.contentTitle || null,
+    contentSummary: row.contentSummary || null,
+    contentIntent: row.contentIntent || null,
+    topics: row.topics || [],
+    contentFormat: row.contentFormat || null,
+    language: row.language || (languages[0] || null),
+    languages,
+    keywords: row.keywords || [],
+    keyTakeaways: row.keyTakeaways || [],
+    evidenceLevel: row.evidenceMode,
+    evidenceTypes: row.evidenceTypes || [],
+    evidenceCoverage: row.evidenceCoverage || null,
+    confidenceIndicator: row.confidenceIndicator || null,
+    confidenceMeaning: row.confidenceMeaning,
+    explanation: row.explanation,
+    reviewStatus: row.reviewStatus,
+    reviewRequired: row.reviewRequired === true || row.status === 'review_required',
+    status: row.status,
+    version: row.version,
+    modelId: row.modelId,
+    promptVersion: row.promptVersion,
+    taxonomyVersion: row.taxonomyVersion,
+    classifiedAt: row.classifiedAt,
+    missingEvidence: row.missingEvidence || [],
+  };
+}
+
+function withinRange(value, from, to) {
+  if (!value) return !from && !to;
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return false;
+  if (from && time < new Date(from).getTime()) return false;
+  if (to && time > new Date(to).getTime()) return false;
+  return true;
+}
+
+async function readGenreWorkspace(filters = {}) {
+  const contentQuery = {};
+  if (filters.platform === 'instagram' || filters.platform === 'youtube') contentQuery.platform = filters.platform;
+  const content = await UgcContent.find(contentQuery).select('_id platform platformContentId contentType publishedAt title caption').limit(500).lean();
+  let ids = content.map((row) => row._id);
+  const associations = ids.length
+    ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId accountId creatorId publishedAt').lean()
+    : [];
+  if (filters.creatorId && mongoose.Types.ObjectId.isValid(filters.creatorId)) {
+    const allowed = new Set(associations.filter((row) => String(row.creatorId) === String(filters.creatorId)).map((row) => String(row.contentId)));
+    ids = ids.filter((id) => allowed.has(String(id)));
+  }
+  const dated = new Map(content.map((row) => [String(row._id), row.publishedAt]));
+  ids = ids.filter((id) => withinRange(dated.get(String(id)), filters.publishedFrom, filters.publishedTo));
+  const eligible = ids.length;
+  const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  if (filters.evidenceLevel) {
+    ids = ids.filter((id) => {
+      const row = byContent.get(String(id));
+      return row && row.evidenceMode === filters.evidenceLevel;
+    });
+  }
+  if (filters.genre) {
+    ids = ids.filter((id) => {
+      const row = byContent.get(String(id));
+      if (!row) return false;
+      return row.primaryGenre === filters.genre || (row.secondaryGenres || []).includes(filters.genre);
+    });
+  }
+  const associationByContent = new Map();
+  for (const row of associations) {
+    if (!associationByContent.has(String(row.contentId))) associationByContent.set(String(row.contentId), row);
+  }
+  const coverage = await coverageFor(ids, ids.map((id) => associationByContent.get(String(id)) || { contentId: id }));
+  const creatorIds = [...new Set(ids.flatMap((id) => associations.filter((row) => String(row.contentId) === String(id)).map((row) => String(row.creatorId))))];
+  const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
+  const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
+  const contentById = new Map(content.map((row) => [String(row._id), row]));
+  return {
+    ok: true,
+    ...coverage,
+    eligible,
+    taxonomy: taxonomyList(),
+    filters: {
+      platform: filters.platform || null,
+      creatorId: filters.creatorId || null,
+      genre: filters.genre || null,
+      publishedFrom: filters.publishedFrom || null,
+      publishedTo: filters.publishedTo || null,
+      evidenceLevel: filters.evidenceLevel || null,
+    },
+    influencers: creatorIds.map((id) => ({ id, label: creatorName.get(id) || id })),
+    content: ids.slice(0, 25).map((id) => {
+      const row = contentById.get(String(id));
+      const classification = byContent.get(String(id));
+      const title = row && row.title && row.title.availability === 'present' ? row.title.value : null;
+      const caption = row && row.caption && row.caption.availability === 'present' ? row.caption.value : null;
+      return {
+        id: String(id),
+        label: title || caption || (row && row.platformContentId) || String(id),
+        platform: row ? row.platform : null,
+        primaryGenre: classification ? classification.primaryGenre : null,
+      };
+    }),
+  };
+}
+
+async function readClassificationQueue() {
+  const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(50).lean();
+  const ids = attempts.map((row) => row.contentId);
+  const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
+  const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability').lean() : [];
+  const associations = ids.length ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId creatorId').lean() : [];
+  const creatorIds = [...new Set(associations.map((row) => String(row.creatorId)))];
+  const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  const contentById = new Map(content.map((row) => [String(row._id), row]));
+  const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
+  const namesByContent = new Map();
+  for (const row of associations) {
+    const name = creatorName.get(String(row.creatorId));
+    if (!name) continue;
+    const key = String(row.contentId);
+    const names = namesByContent.get(key) || [];
+    if (!names.includes(name)) names.push(name);
+    namesByContent.set(key, names);
+  }
+  return {
+    ok: true,
+    liveInference: 'disabled',
+    openaiEnabled: false,
+    geminiEnabled: false,
+    confidenceReviewThreshold: 0.85,
+    items: attempts.map((attempt) => {
+      const classification = byContent.get(String(attempt.contentId)) || null;
+      const source = contentById.get(String(attempt.contentId));
+      const caption = source && source.caption && source.caption.availability === 'present' ? source.caption.value : null;
+      const permalink = source && source.permalink && source.permalink.availability === 'present' ? source.permalink.value : null;
+      return {
+        attemptId: String(attempt._id),
+        contentId: String(attempt.contentId),
+        platform: attempt.platform,
+        platformContentId: source ? source.platformContentId : attempt.platformContentId,
+        contentType: source && source.contentTypeAvailability === 'present' ? source.contentType : null,
+        permalink,
+        state: publicClassificationState(attempt, classification),
+        attemptStatus: attempt.status,
+        classificationId: classification ? String(classification._id) : null,
+        reviewStatus: classification ? classification.reviewStatus : null,
+        primaryGenre: classification ? classification.primaryGenre : null,
+        secondaryGenres: classification ? classification.secondaryGenres : [],
+        detailedGenre: classification ? classification.detailedGenre || null : null,
+        contentTitle: classification ? classification.contentTitle || null : null,
+        contentSummary: classification ? classification.contentSummary || null : null,
+        contentIntent: classification ? classification.contentIntent || null : null,
+        topics: classification ? classification.topics || [] : [],
+        contentFormat: classification ? classification.contentFormat || null : null,
+        language: classification ? classification.language || null : null,
+        languages: classification
+          ? (classification.languages && classification.languages.length
+            ? classification.languages
+            : (classification.language ? [classification.language] : []))
+          : [],
+        keyTakeaways: classification ? classification.keyTakeaways || [] : [],
+        confidenceIndicator: classification ? classification.confidenceIndicator : null,
+        missingEvidence: classification ? classification.missingEvidence || [] : [],
+        modelConfidence: classification ? classification.modelConfidence : null,
+        evidenceMode: classification ? classification.evidenceMode : null,
+        evidenceCoverage: classification ? classification.evidenceCoverage || null : null,
+        explanation: classification ? classification.explanation : null,
+        reviewReason: attempt.error && attempt.error.message ? attempt.error.message : (classification && classification.reviewRequired ? 'The stored result needs a person to confirm it.' : null),
+        caption,
+        influencers: namesByContent.get(String(attempt.contentId)) || [],
+        locked: classification ? classification.locked === true : false,
+      };
+    }),
+  };
+}
+
+function numericFilter(value) {
+  if (value == null || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function needle(value) {
+  return value == null || value === '' ? null : String(value).trim().toLowerCase();
+}
+
+function classificationMatchesDiscovery(row, filters, reasons) {
+  let matched = true;
+  const topic = needle(filters.topic);
+  const keyword = needle(filters.keyword);
+  const language = needle(filters.language);
+  const format = needle(filters.contentFormat);
+  const intent = needle(filters.contentIntent);
+  const detailed = needle(filters.detailedGenre);
+  if (topic) {
+    const topics = (row.topics || []).map((item) => String(item).toLowerCase());
+    const title = String(row.contentTitle || '').toLowerCase();
+    const summary = String(row.contentSummary || '').toLowerCase();
+    const hit = topics.some((item) => item.includes(topic)) || title.includes(topic) || summary.includes(topic);
+    if (hit) reasons.push({ kind: 'topic', value: filters.topic });
+    else matched = false;
+  }
+  if (keyword) {
+    const keywords = (row.keywords || []).map((item) => String(item).toLowerCase());
+    const takeaways = (row.keyTakeaways || []).map((item) => String(item).toLowerCase());
+    const summary = String(row.contentSummary || '').toLowerCase();
+    const hit = keywords.some((item) => item.includes(keyword))
+      || takeaways.some((item) => item.includes(keyword))
+      || summary.includes(keyword);
+    if (hit) reasons.push({ kind: 'keyword', value: filters.keyword });
+    else matched = false;
+  }
+  if (language) {
+    const languages = (Array.isArray(row.languages) && row.languages.length
+      ? row.languages
+      : (row.language ? [row.language] : [])).map((item) => String(item).toLowerCase());
+    const hit = languages.some((item) => item === language || item.includes(language));
+    if (hit) reasons.push({ kind: 'language', value: filters.language });
+    else matched = false;
+  }
+  if (format) {
+    const hit = String(row.contentFormat || '').toLowerCase() === format;
+    if (hit) reasons.push({ kind: 'contentFormat', value: filters.contentFormat });
+    else matched = false;
+  }
+  if (intent) {
+    const hit = String(row.contentIntent || '').toLowerCase() === intent;
+    if (hit) reasons.push({ kind: 'contentIntent', value: filters.contentIntent });
+    else matched = false;
+  }
+  if (detailed) {
+    const hit = String(row.detailedGenre || '').toLowerCase().includes(detailed);
+    if (hit) reasons.push({ kind: 'detailedGenre', value: filters.detailedGenre });
+    else matched = false;
+  }
+  return matched;
+}
+
+async function discoverInfluencers(filters = {}) {
+  const accountQuery = { status: 'active' };
+  if (filters.platform === 'instagram' || filters.platform === 'youtube') accountQuery.platform = filters.platform;
+  const accounts = await UgcCreatorAccount.find(accountQuery).limit(50).lean();
+  const creatorIds = [...new Set(accounts.map((row) => String(row.creatorId)))];
+  const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds }, status: 'active' }).select('displayName').lean() : [];
+  const activeCreators = new Set(creators.map((row) => String(row._id)));
+  const names = new Map(creators.map((row) => [String(row._id), row.displayName]));
+  const followerMin = numericFilter(filters.followerMin);
+  const followerMax = numericFilter(filters.followerMax);
+  const engagementMin = numericFilter(filters.engagementMin);
+  const coverageMin = numericFilter(filters.coverageMin);
+  const freshnessHours = numericFilter(filters.freshnessHours);
+  const hasContentFilters = Boolean(
+    needle(filters.topic)
+    || needle(filters.keyword)
+    || needle(filters.language)
+    || needle(filters.contentFormat)
+    || needle(filters.contentIntent)
+    || needle(filters.detailedGenre),
+  );
+  const avgViewsMin = numericFilter(filters.avgViewsMin);
+  const avgViewsMax = numericFilter(filters.avgViewsMax);
+  const postsPerDayMin = numericFilter(filters.postsPerDayMin);
+  const now = filters.now ? new Date(filters.now) : new Date();
+  const results = [];
+  for (const account of accounts) {
+    if (!activeCreators.has(String(account.creatorId))) continue;
+    const coverage = await readAccountGenreCoverage(account._id);
+    const follower = await UgcAccountMetricSnapshot.findOne({ accountId: account._id }).sort({ observedAt: -1 }).select('observedAt followerCount subscriberCount').lean();
+    const audience = account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
+    const associations = await UgcContentAssociation.find({ accountId: account._id }).select('contentId').lean();
+    const contentIds = associations.map((row) => row.contentId);
+    const classifications = contentIds.length
+      ? await UgcContentClassification.find({ contentId: { $in: contentIds }, active: true }).lean()
+      : [];
+    const matchReasons = [];
+    const matchedContent = [];
+    let matchedPosts = 0;
+    if (hasContentFilters) {
+      for (const row of classifications) {
+        const reasons = [];
+        if (classificationMatchesDiscovery(row, filters, reasons)) {
+          matchedPosts += 1;
+          if (matchedContent.length < 5) {
+            matchedContent.push({ contentId: String(row.contentId), reasons: reasons.slice(0, 6) });
+          }
+          for (const reason of reasons) {
+            if (!matchReasons.some((item) => item.kind === reason.kind && item.value === reason.value)) {
+              matchReasons.push(reason);
+            }
+          }
+        }
+      }
+    }
+    const snapshots = await latestSnapshots(contentIds);
+    const items = contentIds.map((id) => ({ snapshot: snapshots.get(String(id)) || null }));
+    const rate = engagement(items, audience, account.platform === 'youtube' ? 'subscriber_based' : 'follower_based');
+    const viewValues = items
+      .map((item) => item.snapshot && item.snapshot.viewCount)
+      .filter((metric) => metric && (metric.availability === 'present' || metric.availability === 'zero') && Number.isFinite(metric.value))
+      .map((metric) => metric.value);
+    const averageViews = viewValues.length
+      ? viewValues.reduce((sum, value) => sum + value, 0) / viewValues.length
+      : null;
+    const published = contentIds.length
+      ? await UgcContent.find({ _id: { $in: contentIds }, publishedAt: { $ne: null } }).select('publishedAt').lean()
+      : [];
+    const publishedAtValues = published.map((row) => row.publishedAt).filter(Boolean).sort((a, b) => new Date(a) - new Date(b));
+    const frequency = postingFrequency({
+      count: publishedAtValues.length,
+      earliest: publishedAtValues[0] || null,
+      latest: publishedAtValues[publishedAtValues.length - 1] || null,
+    });
+    const observedAt = follower ? follower.observedAt : null;
+    const ageHours = observedAt ? (now.getTime() - new Date(observedAt).getTime()) / 3600000 : null;
+    let fit = { fit: 'insufficient_data', strong: false, reason: 'no_stored_classification' };
+    const classified = coverage.sample ? coverage.sample.classified : 0;
+    const dominant = coverage.dominant && coverage.dominant.genre;
+    const secondary = new Set((coverage.secondary || []).map((item) => item.genre));
+    if (classified === 0) fit = { fit: 'insufficient_data', strong: false, reason: 'no_stored_classification' };
+    else if (classified < 5) fit = { fit: 'insufficient_data', strong: false, reason: classified === 1 ? 'one_post_is_not_a_strong_fit' : 'sample_below_minimum' };
+    else if (!coverage.dominant || coverage.dominant.status !== 'present') fit = { fit: 'insufficient_data', strong: false, reason: 'insufficient_sample' };
+    else fit = { fit: 'match', strong: true, reason: null };
+    if (filters.dominantGenre && dominant !== filters.dominantGenre && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'dominant_genre' };
+    if (filters.secondaryGenre && !secondary.has(filters.secondaryGenre) && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'secondary_genre' };
+    if (hasContentFilters) {
+      if (matchedPosts === 0) {
+        if (fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'content_filters' };
+        else if (fit.fit === 'insufficient_data') fit = { fit: 'not_a_match', strong: false, reason: 'content_filters' };
+      } else if (fit.fit === 'match') {
+        matchReasons.push({ kind: 'matched_posts', value: matchedPosts });
+      }
+    }
+    if ((followerMin != null || followerMax != null) && (!audience || (audience.availability !== 'present' && audience.availability !== 'zero'))) {
+      fit = { fit: 'insufficient_data', strong: false, reason: 'follower_data_missing' };
+    } else if (audience && (audience.availability === 'present' || audience.availability === 'zero')) {
+      if (followerMin != null && audience.value < followerMin) fit = { fit: 'not_a_match', strong: false, reason: 'follower_range' };
+      if (followerMax != null && audience.value > followerMax) fit = { fit: 'not_a_match', strong: false, reason: 'follower_range' };
+    }
+    if (engagementMin != null) {
+      const value = rate && rate.meanOfIndividualRates && rate.meanOfIndividualRates.status === 'present' ? rate.meanOfIndividualRates.value : null;
+      if (value == null) fit = { fit: 'insufficient_data', strong: false, reason: 'engagement_data_missing' };
+      else if (value < engagementMin && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'engagement' };
+    }
+    if (coverageMin != null && coverage.sample && coverage.sample.content > 0) {
+      const ratio = coverage.sample.classified / coverage.sample.content;
+      if (ratio < coverageMin && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'coverage' };
+    }
+    if (freshnessHours != null) {
+      if (ageHours == null) fit = { fit: 'insufficient_data', strong: false, reason: 'freshness_unknown' };
+      else if (ageHours > freshnessHours && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'stale' };
+    }
+    if (avgViewsMin != null || avgViewsMax != null) {
+      if (averageViews == null) fit = { fit: 'insufficient_data', strong: false, reason: 'avg_views_missing' };
+      else {
+        if (avgViewsMin != null && averageViews < avgViewsMin) fit = { fit: 'not_a_match', strong: false, reason: 'avg_views_range' };
+        if (avgViewsMax != null && averageViews > avgViewsMax) fit = { fit: 'not_a_match', strong: false, reason: 'avg_views_range' };
+      }
+    }
+    if (postsPerDayMin != null) {
+      const postsPerWeek = frequency && frequency.status === 'present' && Number.isFinite(frequency.postsPerWeek)
+        ? frequency.postsPerWeek
+        : null;
+      const postsPerDay = postsPerWeek == null ? null : postsPerWeek / 7;
+      if (postsPerDay == null) fit = { fit: 'insufficient_data', strong: false, reason: 'posting_frequency_missing' };
+      else if (postsPerDay < postsPerDayMin && fit.fit === 'match') fit = { fit: 'not_a_match', strong: false, reason: 'posting_frequency' };
+    }
+    results.push({
+      creatorId: String(account.creatorId),
+      accountId: String(account._id),
+      displayName: names.get(String(account.creatorId)) || null,
+      platform: account.platform,
+      followers: audience || { availability: 'missing', value: null },
+      engagement: rate,
+      averageViews: averageViews == null ? { availability: 'missing', value: null } : { availability: 'present', value: averageViews, sampleSize: viewValues.length },
+      postingFrequency: frequency,
+      observedAt,
+      coverage: coverage.sample,
+      dominant: coverage.dominant || null,
+      secondary: coverage.secondary || [],
+      matchedPosts: hasContentFilters ? matchedPosts : null,
+      matchedContent: hasContentFilters ? matchedContent : [],
+      matchReasons: hasContentFilters ? matchReasons : [],
+      matchingMode: 'keyword_exact',
+      matchingNote: 'Deterministic keyword/exact field matching over stored classifications. Not semantic search.',
+      ...fit,
+      liveInference: 'disabled',
+    });
+  }
+  return {
+    ok: true,
+    liveInference: 'disabled',
+    matchingMode: 'keyword_exact',
+    matchingNote: 'Deterministic keyword/exact field matching over stored classifications. Not semantic search.',
+    influencers: results,
+  };
+}
+
+module.exports = {
+  readAccountGenreCoverage,
+  readCreatorGenreCoverage,
+  readContentIntelligence,
+  readGenreWorkspace,
+  readClassificationQueue,
+  discoverInfluencers,
+};

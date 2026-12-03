@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const ugcSyncAuthorizationSchema = new mongoose.Schema({
   authorizationKey: { type: String, required: true, maxlength: 80 },
@@ -41,4 +42,4 @@ ugcSyncAuthorizationSchema.index(
   { unique: true, name: 'ugc_sync_authorization_key' }
 );
 
-module.exports = mongoose.model('UgcSyncAuthorization', ugcSyncAuthorizationSchema);
+module.exports = bindUgcModel('UgcSyncAuthorization', ugcSyncAuthorizationSchema);

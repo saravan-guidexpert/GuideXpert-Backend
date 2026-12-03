@@ -4,6 +4,7 @@ const { fingerprintResult } = require('../ingestion/fingerprint');
 const { CONTENT_FORMATS, EVIDENCE_MODES } = require('./taxonomy');
 
 const PROCESSING_VERSION = 'ugc-evidence-1';
+const METRIC_INPUTS = ['likeCount', 'commentCount', 'viewCount', 'playCount', 'followerCount', 'subscriberCount', 'collectedAt', 'observedAt', 'lastObservedAt', 'firstDiscoveredAt'];
 const TEXT_KINDS = ['title', 'caption', 'description', 'hashtag', 'on_screen_text'];
 const AUDIO_KINDS = ['spoken', 'transcript', 'audio_context'];
 const VISUAL_KINDS = ['image', 'frame', 'scene', 'visual_context'];
@@ -68,6 +69,9 @@ function evidenceMode(items) {
 }
 
 function buildEvidence(input = {}) {
+  const sourceInput = { ...input };
+  for (const key of METRIC_INPUTS) delete sourceInput[key];
+  input = sourceInput;
   const platform = input.platform === 'instagram' || input.platform === 'youtube' ? input.platform : null;
   const platformContentId = textValue(input.platformContentId);
   if (!platform || !platformContentId) {
@@ -117,12 +121,75 @@ function presentIds(evidence) {
   return new Set((evidence.items || []).filter((item) => item.availability === 'present').map((item) => item.id));
 }
 
+function assessEvidence(evidence) {
+  const items = (evidence && evidence.items) || [];
+  const present = (kind) => items.some((item) => item.kind === kind && item.availability === 'present');
+  const missingEvidence = ['transcript', 'image', 'spoken'].filter((kind) => !present(kind));
+  const text = items
+    .filter((item) => item.availability === 'present' && ['title', 'caption', 'description', 'hashtag', 'on_screen_text'].includes(item.kind))
+    .map((item) => item.value)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const visual = evidence && (evidence.mode === 'visual' || evidence.mode === 'multimodal');
+  const audio = evidence && (evidence.mode === 'audio_text' || evidence.mode === 'multimodal');
+  if (!text && !visual && !audio) {
+    return { sufficient: false, uncertain: true, reviewRequired: true, missingEvidence, reason: 'no_present_evidence' };
+  }
+  if (text.length < 12 && !visual && !audio) {
+    return { sufficient: false, uncertain: true, reviewRequired: true, missingEvidence, reason: 'thin_metadata' };
+  }
+  return { sufficient: true, uncertain: false, reviewRequired: false, missingEvidence, reason: (evidence && evidence.mode) || 'metadata_only' };
+}
+
+function prepareMediaAcquisition() {
+  return {
+    available: false,
+    downloads: false,
+    code: 'media_fetch_disabled',
+    message: 'Video and image fetch is not implemented. No media is downloaded.',
+  };
+}
+
+function prepareTranscriptAcquisition() {
+  return {
+    available: false,
+    downloads: false,
+    code: 'transcript_fetch_disabled',
+    message: 'Transcript services are not called.',
+  };
+}
+
+function fieldText(field) {
+  if (!field || field.availability !== 'present' || typeof field.value !== 'string') return null;
+  return field.value;
+}
+
+function evidenceFromStoredContent(content) {
+  if (!content || !content.platform || !content.platformContentId) return { ok: false, code: 'content_required' };
+  const format = content.contentTypeAvailability === 'present' && CONTENT_FORMATS.includes(content.contentType) ? content.contentType : 'unknown';
+  return buildEvidence({
+    platform: content.platform,
+    platformContentId: content.platformContentId,
+    title: fieldText(content.title),
+    caption: fieldText(content.caption),
+    description: fieldText(content.description),
+    contentFormat: format,
+    source: 'stored_content',
+  });
+}
+
 module.exports = {
   PROCESSING_VERSION,
   TEXT_KINDS,
   AUDIO_KINDS,
   VISUAL_KINDS,
+  METRIC_INPUTS,
   buildEvidence,
   evidenceMode,
   presentIds,
+  assessEvidence,
+  prepareMediaAcquisition,
+  prepareTranscriptAcquisition,
+  evidenceFromStoredContent,
 };

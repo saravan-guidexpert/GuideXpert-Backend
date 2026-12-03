@@ -61,7 +61,7 @@ test('valid primary reel keeps views separate from plays', () => {
   assert.equal(record.plays.availability, 'missing');
   assert.equal(record.commentsCount.availability, 'null_from_provider');
   assert.equal(record.videoUrl.signedOrTemporary, 'appears_signed');
-  assert.equal(record.videoUrl.expiry, null);
+  assert.equal(record.videoUrl.expiry, new Date(Number.parseInt('ABCDEF', 16) * 1000).toISOString());
   assert.equal(record.videoUrl.geminiCompatibility, 'not_tested');
   assert.equal(record.publishedAt.value, '2026-10-15T19:00:02.000Z');
 });

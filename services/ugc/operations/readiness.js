@@ -172,10 +172,12 @@ function publicAccount(row) {
       lastSucceededAt: row.policy.lastSucceededAt || null,
       lastAttemptedAt: row.policy.lastAttemptedAt || null,
       maxContentItems: row.policy.maxContentItems,
+      paused: row.policy.paused === true,
+      pauseReason: row.policy.pauseReason || null,
     } : null,
     manualSynchronization: {
-      available: false,
-      reason: 'Live provider execution is disabled.',
+      available: true,
+      reason: 'Manual synchronization is accepted when execution activation and operator grants are satisfied.',
     },
     financialDetails: 'withheld',
     blockers: blockersFor(row),
@@ -183,12 +185,12 @@ function publicAccount(row) {
 }
 
 function blockersFor(row) {
-  const blockers = ['Live execution is disabled.'];
-  if (row.account.status === 'archived') blockers.unshift('This account is archived.');
-  if (row.account.identityStatus !== 'verified') blockers.unshift('Account not verified.');
-  else if (!row.snapshot) blockers.unshift('No analytics collected.');
+  const blockers = [];
+  if (row.account.status === 'archived') blockers.push('This account is archived.');
+  if (row.account.identityStatus !== 'verified') blockers.push('Account not verified.');
+  else if (!row.snapshot) blockers.push('No analytics collected.');
   if (row.synchronization && ACTIVE_SYNC_STATUSES.includes(row.synchronization.status)) {
-    blockers.unshift('Synchronization already running.');
+    blockers.push('Synchronization already running.');
   }
   return blockers;
 }
@@ -197,11 +199,13 @@ async function readOperationsOverview(query, now = new Date()) {
   const filters = parseFilters(query);
   const rows = await loadRows(filters, now);
   const historyCount = await UgcSynchronization.countDocuments();
+  const { executionActivation } = require('./productionActivation');
+  const activation = executionActivation(process.env);
   return {
     ok: true,
     contractVersion: 'ugc-operations-1',
-    liveExecution: 'disabled',
-    scheduler: 'not_activated',
+    liveExecution: activation.ok ? 'enabled' : 'disabled',
+    scheduler: process.env.UGC_SCHEDULER_ENABLED === 'true' ? 'flag_enabled' : 'not_activated',
     recurringAuthorizationRequired: true,
     accounts: rows.map(publicAccount),
     totals: {
@@ -263,16 +267,20 @@ function geminiStatus() {
 
 async function readProviderReadiness(env = process.env) {
   const unknownCharges = await UgcProviderExecution.countDocuments({ chargeState: 'unknown', budgetStatus: { $in: ['reserved', 'unsettled'] } });
+  const { executionActivation } = require('./productionActivation');
+  const activation = executionActivation(env);
   return {
     ok: true,
     contractVersion: 'ugc-operations-1',
     financialDetails: 'withheld',
-    liveExecution: { available: false, reason: 'Phase 6A refuses provider submission, including for a Super Admin and when a live-sync flag is set.' },
+    liveExecution: activation.ok
+      ? { available: true, reason: `Execution activation mode is ${activation.mode}. Feature flags and financial admission still apply.` }
+      : { available: false, reason: activation.message || 'Provider execution remains disabled until activation gates are satisfied.' },
     collectionOptions: COLLECTION_OPTIONS.map(({ estimatedInstagramUsd, ...option }) => option),
     instagram: {
       provider: 'instagram-data-api/instagram-scraper',
-      configured: Boolean(env.APIFY_TOKEN),
-      executionAvailable: false,
+      configured: Boolean(env.APIFY_API_TOKEN),
+      executionAvailable: activation.ok && Boolean(env.APIFY_API_TOKEN),
       freeCreditVerified: false,
       unknownChargeBlocked: unknownCharges > 0,
       unknownChargeCount: unknownCharges,

@@ -3,6 +3,7 @@
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
+const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { providerError } = require('../providers/shared/errors');
 
 const DEFAULTS = Object.freeze({
@@ -28,13 +29,20 @@ async function ensureDisabledPolicy(accountId) {
   if (!account) return { ok: false, code: 'account_unavailable', message: 'The tracked account does not exist.' };
   const existing = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
   if (existing) return { ok: true, created: false, policy: existing };
-  const policy = await UgcSyncPolicy.create({
-    accountId: account._id,
-    creatorId: account.creatorId,
-    platform: account.platform,
-    ...DEFAULTS,
-  });
-  return { ok: true, created: true, policy: policy.toObject() };
+  try {
+    const policy = await UgcSyncPolicy.create({
+      accountId: account._id,
+      creatorId: account.creatorId,
+      platform: account.platform,
+      ...DEFAULTS,
+    });
+    return { ok: true, created: true, policy: policy.toObject() };
+  } catch (err) {
+    if (!isMongoDuplicateKeyError(err)) throw err;
+    const raced = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
+    if (!raced) throw err;
+    return { ok: true, created: false, policy: raced };
+  }
 }
 
 async function authorizePolicy(accountId, patch = {}) {
@@ -52,6 +60,7 @@ async function authorizePolicy(accountId, patch = {}) {
   };
   const playlist = uploadsPlaylistId(patch.uploadsPlaylistId);
   if (playlist) set.uploadsPlaylistId = playlist;
+  if (patch.cadence !== undefined) set.cadence = patch.cadence;
   const updated = await UgcSyncPolicy.findOneAndUpdate(
     { accountId },
     { $set: set },

@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { bindUgcModel } = require('../services/ugc/db/connection');
 
 const STATUSES = [
   'queued',
@@ -126,7 +127,7 @@ ugcProviderExecutionSchema.index(
   }
 );
 
-const UgcProviderExecution = mongoose.model('UgcProviderExecution', ugcProviderExecutionSchema);
+const UgcProviderExecution = bindUgcModel('UgcProviderExecution', ugcProviderExecutionSchema);
 
 module.exports = UgcProviderExecution;
 module.exports.STATUSES = STATUSES;

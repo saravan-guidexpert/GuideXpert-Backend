@@ -141,4 +141,56 @@ function readGenreAnalytics(input = {}) {
   };
 }
 
-module.exports = { readGenreAnalytics, MIN_DOMINANT_SAMPLE };
+function postingFrequency(posting) {
+  if (!posting || posting.count < 2 || !posting.earliest || !posting.latest) {
+    return { status: 'insufficient_data', postsPerWeek: null, sample: posting ? posting.count : 0 };
+  }
+  const span = new Date(posting.latest).getTime() - new Date(posting.earliest).getTime();
+  const weeks = Math.max(span / (7 * 24 * 60 * 60 * 1000), 1 / 7);
+  return { status: 'present', postsPerWeek: posting.count / weeks, sample: posting.count };
+}
+
+function compareGenreCoverage(rows) {
+  const prepared = (rows || []).map((row) => {
+    const report = row.report || row;
+    const genres = (report.primaryDistribution || [])
+      .map((item) => item.genre)
+      .filter((genre) => genre && genre !== UNCLASSIFIED.id);
+    return { subject: row.subject || null, genres, report };
+  });
+  const shared = prepared.reduce((intersection, row, index) => {
+    const set = new Set(row.genres);
+    if (index === 0) return set;
+    return new Set([...intersection].filter((genre) => set.has(genre)));
+  }, new Set());
+  return {
+    sharedGenres: [...shared].sort(),
+    distinctGenres: prepared.map((row) => ({
+      subject: row.subject,
+      genres: row.genres.filter((genre) => !shared.has(genre)).sort(),
+    })),
+    coverage: prepared.map((row) => ({
+      subject: row.subject,
+      content: row.report.coverage ? row.report.coverage.content : 0,
+      classified: row.report.coverage ? row.report.coverage.classified : 0,
+      status: row.report.dominant ? row.report.dominant.status : 'insufficient_sample',
+    })),
+    comparablePerformance: [...shared].sort().map((genre) => ({
+      genre,
+      winner: null,
+      subjects: prepared.map((row) => {
+        const match = (row.report.genres || []).find((item) => item.genre === genre);
+        const content = match ? match.content : 0;
+        return {
+          subject: row.subject,
+          content,
+          sampleStatus: content >= MIN_DOMINANT_SAMPLE ? 'comparable' : 'insufficient_sample',
+        };
+      }),
+    })),
+    overallWinner: null,
+    sampleNote: 'No overall winner is calculated from unequal samples.',
+  };
+}
+
+module.exports = { readGenreAnalytics, MIN_DOMINANT_SAMPLE, postingFrequency, compareGenreCoverage };

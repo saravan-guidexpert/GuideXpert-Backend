@@ -22,7 +22,7 @@ const {
 const UgcCreatorAccount = require('../models/UgcCreatorAccount');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
 
-const URI = 'mongodb://127.0.0.1:27018/ugc_validation';
+const { connectValidationDb } = require('../services/ugc/validation/connectValidationDb');
 const PREVIOUS_ID = '44314487500';
 const SESSION_MS = 180000;
 
@@ -125,11 +125,8 @@ async function main() {
     if (parsed.pathname.includes('/youtube/')) throw new Error('youtube_not_authorized');
     return fetch(url, init);
   };
-  await mongoose.connect(URI, { autoIndex: false, serverSelectionTimeoutMS: 5000 });
+  await connectValidationDb();
   try {
-    if (mongoose.connection.host !== '127.0.0.1' || mongoose.connection.db.databaseName !== 'ugc_validation') {
-      throw new Error('database_mismatch');
-    }
     const indexes = await verifyRequiredIndexes(mongoose.connection.db);
     if (!indexes.ok) {
       process.stdout.write(`${JSON.stringify({ ok: false, stage: 'indexes', indexes, externalRuns: 0 })}\n`);

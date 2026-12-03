@@ -489,16 +489,24 @@ function ugcScheduler(req, res) {
 router.get('/ugc-scheduler', verifyCronSecret, ugcScheduler);
 router.post('/ugc-scheduler', verifyCronSecret, ugcScheduler);
 
-function ugcSchedule(req, res) {
-  const { scheduleHttpResult } = require('../services/ugc/sync/dispatcher');
-  const result = scheduleHttpResult();
-  return res.status(result.status).json(result.body);
+async function ugcSchedule(req, res) {
+  try {
+    const { handleScheduleRequest } = require('../services/ugc/sync/scheduledHttp');
+    const result = await handleScheduleRequest({ env: process.env });
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return failCron(res, error, '[Cron] ugc-schedule:');
+  }
 }
 
-function ugcDispatch(req, res) {
-  const { dispatchHttpResult } = require('../services/ugc/sync/dispatcher');
-  const result = dispatchHttpResult();
-  return res.status(result.status).json(result.body);
+async function ugcDispatch(req, res) {
+  try {
+    const { handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
+    const result = await handleDispatchRequest({ env: process.env });
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return failCron(res, error, '[Cron] ugc-dispatch:');
+  }
 }
 
 router.get('/ugc-schedule', verifyCronSecret, ugcSchedule);

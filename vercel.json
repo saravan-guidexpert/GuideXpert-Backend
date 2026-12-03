@@ -5,7 +5,7 @@
       "src": "server.js",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": "assets/**,data/rankPredictor/**",
+        "includeFiles": "assets/**,data/rankPredictor/**,node_modules/ffmpeg-static/**,node_modules/ffprobe-static/**",
         "maxDuration": 60
       }
     }
@@ -55,6 +55,14 @@
     {
       "path": "/api/cron/support-email-reconcile",
       "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/cron/ugc-schedule",
+      "schedule": "30 0,10 * * *"
+    },
+    {
+      "path": "/api/cron/ugc-dispatch",
+      "schedule": "*/5 * * * *"
     }
   ]
 }

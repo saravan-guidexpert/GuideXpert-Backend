@@ -12,6 +12,7 @@ const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey')
 const { decideOperation } = require('./permissions');
 const { evaluateFinancialReadiness } = require('../execution/financialLimits');
 const { consumeOperationalAuthorization } = require('../execution/operationalAuthorization');
+const { exposureDecision, recordOperationBinding, unresolvedRows } = require('../execution/operationBinding');
 const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
 const { CLOSED_KEYS } = require('../execution/operationalAuthorization');
 
@@ -101,7 +102,19 @@ async function acceptLocalOperation(input = {}) {
     return (await replayIfKnown()) || blocked('cooldown', 'This account is still inside its synchronization cooldown.', 409);
   }
   const active = await UgcSynchronization.findOne({ accountId: account._id, status: { $in: ACTIVE_SYNC_STATUSES } }).lean();
-  if (active) return (await replayIfKnown()) || blocked('duplicate_synchronization', 'This account already has an active synchronization.', 409);
+  if (active) {
+    const code = policy && policy.cadence === 'twice_daily_ist' ? 'synchronization_in_progress' : 'duplicate_synchronization';
+    const message = policy && policy.cadence === 'twice_daily_ist'
+      ? 'A synchronization is already active for this account.'
+      : 'This account already has an active synchronization.';
+    return (await replayIfKnown()) || blocked(code, message, 409);
+  }
+  if (policy && policy.cadence === 'twice_daily_ist' && scope === 'full') {
+    const { recentFullSyncs } = require('../sync/collectionGuard');
+    const { evaluateCollectionStart } = require('../sync/cadence');
+    const decision = evaluateCollectionStart({ now, starts: await recentFullSyncs(account._id), intent: 'manual' });
+    if (!decision.ok) return (await replayIfKnown()) || blocked(decision.code, decision.message, 409);
+  }
   let preflight;
   try {
     preflight = await input.readPreflight();
@@ -123,18 +136,30 @@ async function acceptLocalOperation(input = {}) {
     concurrentExecutions: await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } }),
     limits: { maxOperationUsd: requestedUsd },
   });
-  if (!financial.ok) return (await replayIfKnown()) || { ...financial, status: 403, accepted: false, ignoredClientBudget };
+  if (!financial.ok) {
+    if (policy && policy.cadence === 'twice_daily_ist' && financial.code === 'daily_cap') {
+      return (await replayIfKnown()) || blocked('budget_blocked', 'The daily exposure cap blocks this collection. The twice-daily cadence was not changed.', 403);
+    }
+    return (await replayIfKnown()) || { ...financial, status: 403, accepted: false, ignoredClientBudget };
+  }
   const matches = await UgcOperationalAuthorization.find({ accountId: account._id, status: 'active' }).lean();
-  const authorization = suppliedKey ? matches.find((row) => row.authorizationKey === suppliedKey) : (matches.length === 1 ? matches[0] : null);
+  const manualMatches = matches.filter((row) => row.scope !== 'recurring');
+  const authorization = suppliedKey ? manualMatches.find((row) => row.authorizationKey === suppliedKey) : (manualMatches.length === 1 ? manualMatches[0] : null);
+  if (suppliedKey && matches.some((row) => row.authorizationKey === suppliedKey && row.scope === 'recurring')) {
+    return blocked('recurring_authorization_reserved', 'A recurring authorization can only be consumed by the scheduler.');
+  }
   if (!authorization) {
-    return blocked(matches.length > 1 ? 'authorization_ambiguous' : 'authorization_missing', 'An active execution authorization is required.');
+    return blocked(manualMatches.length > 1 ? 'authorization_ambiguous' : 'authorization_missing', 'An active execution authorization is required.');
   }
   const authorizationKey = authorization.authorizationKey;
   if (authorization.provider !== PRIMARY_ACTOR || authorization.maxContentItems > 5) {
     return blocked('invalid_authorization', 'The stored authorization does not allow this operation.');
   }
+  const exposure = exposureDecision(authorization, await unresolvedRows(account._id));
+  if (!exposure.ok) return (await replayIfKnown()) || blocked(exposure.code, exposure.message);
+  let operationRequest;
   try {
-    await UgcOperationRequest.create({
+    operationRequest = await UgcOperationRequest.create({
       requestKey,
       accountId: account._id,
       operation,
@@ -187,6 +212,19 @@ async function acceptLocalOperation(input = {}) {
         await UgcOperationRequest.updateOne({ requestKey }, { $set: { status: 'failed' } });
         return { ...consumed, status: 403, providerRequests: 0, accepted: false };
       }
+    }
+    const bound = await recordOperationBinding(authorization._id, {
+      operationRequestId: operationRequest._id,
+      synchronizationId: synchronization._id,
+      requestKey,
+      actorId: input.actorId,
+      scope,
+      boundAt: now,
+    });
+    if (!bound.ok) {
+      await UgcSynchronization.updateOne({ _id: synchronization._id, status: 'pending' }, { $set: { status: 'failed', error: { code: bound.code, message: bound.message || '' } } });
+      await UgcOperationRequest.updateOne({ requestKey }, { $set: { status: 'failed' } });
+      return { ...bound, status: 403, providerRequests: 0, accepted: false };
     }
   }
   return {
