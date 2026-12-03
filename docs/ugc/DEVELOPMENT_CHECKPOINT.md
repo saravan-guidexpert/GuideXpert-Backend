@@ -11,14 +11,14 @@ The separate UGC worktrees are retired. The application has two working director
 - `GuideXpert-Backend`
 - `GuideXpert-Frontend`
 
-`GuideXpert-Backend-ugc` and `GuideXpert-Frontend-ugc` were registered `git worktree` checkouts of those two repositories. They are removed with `git worktree remove` once the integration pull requests are merged. The remote branch `feat/ugc-intelligence-platform` stays in both repositories for recovery.
+`GuideXpert-Backend-ugc` and `GuideXpert-Frontend-ugc` were registered `git worktree` checkouts of those two repositories. Both were removed with `git worktree remove` (no force) on 3 December 2026, after the integration pull requests were merged. Their ignored `.env`, `node_modules` and `dist` were moved, not deleted, to `~/GuideXpert-consolidation-backup-2026-12-03/worktree-leftovers/`. The remote branch `feat/ugc-intelligence-platform` stays in both repositories for recovery.
 
-| Repository | Integration branch | Based on | UGC source |
-| --- | --- | --- | --- |
-| Backend | `integrate/ugc-backend` | `origin/main` `fba8fab` | `feat/ugc-intelligence-platform` `2d03ad2` |
-| Frontend | `integrate/ugc-frontend` | `origin/main` `5122d17` | `feat/ugc-intelligence-platform` `8e05039` |
+| Repository | Pull request | Merge commit on `main` | Based on | UGC source |
+| --- | --- | --- | --- | --- |
+| Backend | #86 | `13d6d44` | `fba8fab` | `feat/ugc-intelligence-platform` `2d03ad2` |
+| Frontend | #15 | `5118284` | `5122d17` | `feat/ugc-intelligence-platform` `8e05039` |
 
-Both integration branches are pushed and open as pull requests into `main`. They are not merged. Every merge to `main` deploys to Vercel production, so merge only after the production `UGC_*` variables are confirmed (see Production safety).
+The backend integration was applied as a delta, not a merge of the feature history, so `2d03ad2` is not an ancestor of `main`. The frontend merge brought the feature history in. Every merge to `main` deploys to Vercel production. The UGC flags fail closed, so production keeps UGC disabled unless a `UGC_*` variable is set to exactly `true` (see Production safety).
 
 What differs from the feature branches:
 
