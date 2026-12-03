@@ -106,8 +106,9 @@ function admitMultimedia(input = {}, env = process.env) {
     configuredMaxExposureUsd: maxExposure,
     multimediaQuota: Number.isFinite(quota) ? quota : null,
     message: admitted
-      ? 'Multimedia classification is admitted for one approved request under the configured ceiling.'
+      ? 'Multimedia env admission is open under the configured ceiling. Live execution still requires an active production-bound Mongo multimedia authorization.'
       : 'Multimedia classification and transcription stay closed until UGC_MULTIMEDIA_APPROVAL=owner-approved, download/classification flags, UGC_OPENAI_API_KEY, and the ceiling are satisfied.',
+    boundAuthorizationRequired: true,
   };
 }
 

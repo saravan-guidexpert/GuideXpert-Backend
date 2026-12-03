@@ -151,8 +151,24 @@ async function handleDispatchRequest(input = {}) {
       batchSize: 1,
     });
   }
+  let multimedia = null;
+  const multimediaRemaining = budgetMs - (Date.now() - started);
+  if (multimediaRemaining > 8000 && env.UGC_CLASSIFICATION_ENABLED === 'true' && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true') {
+    try {
+      const { processDeferredMultimedia } = require('../media/deferred');
+      multimedia = await processDeferredMultimedia({
+        limit: 1,
+        env,
+        now,
+        remainingMs: multimediaRemaining,
+      });
+    } catch (err) {
+      multimedia = { ok: false, code: (err && err.code) || 'deferred_multimedia_failed', processed: 0 };
+    }
+  }
   let classification = null;
-  if (remainingMs > 2000 && env.UGC_CLASSIFICATION_ENABLED === 'true') {
+  const classificationRemaining = budgetMs - (Date.now() - started);
+  if (classificationRemaining > 2000 && env.UGC_CLASSIFICATION_ENABLED === 'true') {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
       classification = await runClassificationPass({
@@ -179,6 +195,13 @@ async function handleDispatchRequest(input = {}) {
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,
+      multimedia: multimedia
+        ? {
+          ok: multimedia.ok === true,
+          processed: multimedia.processed || 0,
+          code: multimedia.code || null,
+        }
+        : null,
       classification: classification
         ? {
           ok: classification.ok === true,

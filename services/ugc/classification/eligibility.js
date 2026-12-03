@@ -5,6 +5,8 @@ const { enqueueClassification } = require('./lifecycle');
 const { peekMediaHandoff } = require('../media/handoff');
 const { classificationWritesBlocked } = require('./writeGate');
 const { admitMultimedia } = require('../media/cost');
+const { assertMultimediaExecutionAuthorized } = require('../media/multimediaAuthorization');
+const { mayRunSameInvocation } = require('../media/budgetMs');
 
 const VISUAL_CONTENT_TYPES = new Set(['reel', 'video', 'carousel', 'image']);
 
@@ -29,10 +31,21 @@ async function noteIngestedContent(content, options = {}) {
 
   // Reels, carousels, and images must not burn the permanent classification slot on caption-only evidence.
   if (contentNeedsVisualEvidence(content)) {
-    const handoff = peekMediaHandoff('instagram', content.platformContentId);
+    const handoff = await peekMediaHandoff('instagram', content.platformContentId, { env });
     if (handoff && handoff.readyCount > 0) {
       const multimedia = admitMultimedia({}, env);
-      if (multimedia.admitted && options.sameInvocation !== false) {
+      const bound = await assertMultimediaExecutionAuthorized({ env });
+      const budget = mayRunSameInvocation({
+        remainingMs: options.remainingMs,
+        itemCount: handoff.readyCount,
+        frames: 4,
+      });
+      if (
+        multimedia.admitted
+        && bound.ok
+        && options.sameInvocation !== false
+        && (budget.ok === true || !Number.isFinite(Number(options.remainingMs)))
+      ) {
         const { processSameInvocationMultimedia } = require('../media/sameInvocation');
         const processed = await processSameInvocationMultimedia(content, { ...options, env });
         if (processed.ok) {
@@ -48,6 +61,25 @@ async function noteIngestedContent(content, options = {}) {
             mediaHandoff: handoff,
           };
         }
+        if (processed.deferred === true || processed.code === 'invocation_budget_insufficient') {
+          return {
+            ok: true,
+            eligible: false,
+            recorded: false,
+            reason: 'awaiting_multimedia_evidence',
+            state: 'waiting_for_evidence',
+            temporary: true,
+            deferred: true,
+            liveSubmission: 'disabled',
+            mediaHandoff: {
+              readyCount: handoff.readyCount,
+              earliestExpiry: handoff.earliestExpiry,
+              expiresAt: handoff.expiresAt,
+              durable: handoff.durable === true,
+              temporary: true,
+            },
+          };
+        }
       }
       return {
         ok: true,
@@ -61,8 +93,11 @@ async function noteIngestedContent(content, options = {}) {
           readyCount: handoff.readyCount,
           earliestExpiry: handoff.earliestExpiry,
           expiresAt: handoff.expiresAt,
+          durable: handoff.durable === true,
           temporary: true,
         },
+        authorization: bound.ok ? { executable: true } : { executable: false, code: bound.code },
+        budget: Number.isFinite(Number(options.remainingMs)) ? budget : undefined,
       };
     }
     return {

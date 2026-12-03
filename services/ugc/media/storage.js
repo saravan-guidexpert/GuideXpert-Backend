@@ -133,7 +133,33 @@ function recoverAbandoned(options = {}) {
     fs.rmSync(directory, { recursive: true, force: true });
     removed.push(entry.name);
   }
-  return { removed, kept, remaining: fs.readdirSync(root).filter((name) => JOB_PATTERN.test(name)).length };
+
+  // Local handoff JSON files are instance-local backups; prune expired / corrupt copies.
+  const handoffsDir = path.join(root, 'handoffs');
+  const removedHandoffs = [];
+  if (fs.existsSync(handoffsDir)) {
+    for (const name of fs.readdirSync(handoffsDir)) {
+      if (!name.endsWith('.json')) continue;
+      const file = path.join(handoffsDir, name);
+      try {
+        const entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!entry || !entry.expiresAtMs || entry.expiresAtMs <= now.getTime()) {
+          fs.rmSync(file, { force: true });
+          removedHandoffs.push(name);
+        }
+      } catch {
+        fs.rmSync(file, { force: true });
+        removedHandoffs.push(name);
+      }
+    }
+  }
+
+  return {
+    removed,
+    kept,
+    removedHandoffs,
+    remaining: fs.readdirSync(root).filter((name) => JOB_PATTERN.test(name)).length,
+  };
 }
 
 module.exports = {

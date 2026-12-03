@@ -475,6 +475,21 @@ async function readProviderReadiness(env = process.env) {
       ffmpegVersion,
       runtime: process.platform,
       vercel: Boolean(env.VERCEL || env.VERCEL_ENV),
+      durableHandoffs: true,
+      multimediaAuthorization: await (async () => {
+        try {
+          const { readMultimediaAuthorizationStatus } = require('../media/multimediaAuthorization');
+          const status = await readMultimediaAuthorizationStatus({ env });
+          return {
+            code: status.productionCode,
+            status: status.status,
+            executable: status.executable === true,
+            reservationUsd: status.reservationUsd,
+          };
+        } catch {
+          return { status: 'unreadable', executable: false };
+        }
+      })(),
     },
     gemini: geminiStatus(),
     gates: {

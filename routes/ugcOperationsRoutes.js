@@ -298,6 +298,24 @@ function buildOperationsRouter(options = {}) {
     sendRead(res, await readProviderReadiness());
   }));
 
+  // Protected non-provider synthetic multimedia diagnostic (FFmpeg/tmp/cleanup only).
+  router.post('/multimedia-runtime-diagnostic', gate, handle(async (req, res) => {
+    const { runMultimediaRuntimeDiagnostic } = require('../services/ugc/media/runtimeDiagnostic');
+    const { prepareProductionMultimediaAuthorization } = require('../services/ugc/media/multimediaAuthorization');
+    await prepareProductionMultimediaAuthorization({ retireLocal: true, actorId: req.admin && req.admin._id });
+    const result = await runMultimediaRuntimeDiagnostic({ env });
+    sendRead(res, result);
+  }));
+
+  router.get('/multimedia-authorization', gate, handle(async (req, res) => {
+    const {
+      prepareProductionMultimediaAuthorization,
+      readMultimediaAuthorizationStatus,
+    } = require('../services/ugc/media/multimediaAuthorization');
+    await prepareProductionMultimediaAuthorization({ retireLocal: true, actorId: req.admin && req.admin._id });
+    sendRead(res, await readMultimediaAuthorizationStatus({ env }));
+  }));
+
   router.get('/requests/:requestKey', gate, handle(async (req, res) => {
     const admin = await attachOperatorGrants(req.admin);
     const result = await readOperationProgress(req.params.requestKey, admin);

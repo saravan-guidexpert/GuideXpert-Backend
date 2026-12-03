@@ -213,7 +213,7 @@ function receiptFromEntry(entry) {
   };
 }
 
-function storeEphemeralItems(identity, items, options = {}) {
+async function storeEphemeralItems(identity, items, options = {}) {
   pruneExpired();
   const platform = identity.platform || 'instagram';
   const platformContentId = String(identity.platformContentId || '').trim();
@@ -222,6 +222,10 @@ function storeEphemeralItems(identity, items, options = {}) {
   if (!ready.length) {
     ephemeralStore.delete(handoffKey(platform, platformContentId));
     deleteHandoffFile(platform, platformContentId);
+    try {
+      const { discardDurableHandoff } = require('./durableHandoff');
+      await discardDurableHandoff(platform, platformContentId);
+    } catch { /* ignore */ }
     return {
       ok: false,
       code: 'media_reference_missing',
@@ -246,6 +250,7 @@ function storeEphemeralItems(identity, items, options = {}) {
     platform,
     platformContentId,
     contentType: identity.contentType || null,
+    contentId: identity.contentId || null,
     createdAtMs: Date.now(),
     expiresAtMs: Date.now() + ttlMs,
     items: ready.map((item) => ({
@@ -257,7 +262,22 @@ function storeEphemeralItems(identity, items, options = {}) {
   };
   ephemeralStore.set(handoffKey(platform, platformContentId), entry);
   writeHandoffFile(entry);
-  return { ok: true, code: 'ephemeral_media_captured', receipt: receiptFromEntry(entry) };
+  let durable = { ok: false, durable: false };
+  try {
+    const { persistDurableHandoff } = require('./durableHandoff');
+    durable = await persistDurableHandoff(entry, options);
+  } catch (error) {
+    durable = { ok: false, durable: false, code: error.code || 'durable_persist_failed' };
+  }
+  const receipt = receiptFromEntry(entry);
+  receipt.durable = durable.ok === true;
+  receipt.durableCode = durable.code || null;
+  return {
+    ok: true,
+    code: durable.ok ? 'ephemeral_and_durable_media_captured' : 'ephemeral_media_captured',
+    receipt,
+    durable,
+  };
 }
 
 async function captureMediaHandoffFromRaw(raw = {}, identity = {}, options = {}) {
@@ -276,10 +296,11 @@ async function captureMediaHandoffFromRaw(raw = {}, identity = {}, options = {})
     if (!validation.ok) continue;
     usable.push(candidate);
   }
-  const stored = storeEphemeralItems({
+  const stored = await storeEphemeralItems({
     platform: identity.platform || 'instagram',
     platformContentId,
     contentType: identity.contentType || null,
+    contentId: identity.contentId || null,
     actorSupplied: candidates.length > 0,
   }, usable, options);
   if (stored.receipt) {
@@ -306,52 +327,91 @@ function loadHandoffEntry(platform, platformContentId) {
   return disk;
 }
 
-function peekMediaHandoff(platform, platformContentId) {
+async function peekMediaHandoff(platform, platformContentId, options = {}) {
   pruneExpired();
-  return receiptFromEntry(loadHandoffEntry(platform, platformContentId));
+  const local = receiptFromEntry(loadHandoffEntry(platform, platformContentId));
+  if (local && local.readyCount > 0) {
+    local.durable = false;
+    return local;
+  }
+  try {
+    const { peekDurableHandoff } = require('./durableHandoff');
+    return await peekDurableHandoff(platform, platformContentId, options);
+  } catch {
+    return null;
+  }
 }
 
-function claimMediaHandoff(platform, platformContentId, options = {}) {
+async function claimMediaHandoff(platform, platformContentId, options = {}) {
   pruneExpired();
   const key = handoffKey(platform, platformContentId);
   const entry = loadHandoffEntry(platform, platformContentId);
-  if (!entry) return { ok: false, code: 'media_handoff_missing', acquire: false, items: [] };
-  if (options.consume !== false) {
-    ephemeralStore.delete(key);
-    deleteHandoffFile(platform, platformContentId);
+  if (entry) {
+    if (options.consume !== false) {
+      ephemeralStore.delete(key);
+      deleteHandoffFile(platform, platformContentId);
+    }
+    let durableClaim = null;
+    if (options.consume !== false) {
+      try {
+        const { claimDurableHandoff } = require('./durableHandoff');
+        durableClaim = await claimDurableHandoff(platform, platformContentId, options);
+      } catch { /* local claim still usable */ }
+    }
+    return {
+      ok: true,
+      code: durableClaim && durableClaim.ok ? 'ephemeral_and_durable_media_claimed' : 'ephemeral_media_claimed',
+      acquire: false,
+      downloads: false,
+      durable: Boolean(durableClaim && durableClaim.ok),
+      claimToken: durableClaim && durableClaim.claimToken ? durableClaim.claimToken : null,
+      handoffId: entry.handoffId,
+      platform: entry.platform,
+      platformContentId: entry.platformContentId,
+      contentType: entry.contentType,
+      // Claimed URLs stay in-process only for the authorized download job. Do not log.
+      items: entry.items.map((item) => ({
+        role: item.role,
+        url: item.url,
+        expiry: item.expiry,
+        redacted: item.redacted,
+      })),
+      receipt: receiptFromEntry(entry),
+    };
   }
-  return {
-    ok: true,
-    code: 'ephemeral_media_claimed',
-    acquire: false,
-    downloads: false,
-    handoffId: entry.handoffId,
-    platform: entry.platform,
-    platformContentId: entry.platformContentId,
-    contentType: entry.contentType,
-    // Claimed URLs stay in-process only for the authorized download job. Do not log.
-    items: entry.items.map((item) => ({
-      role: item.role,
-      url: item.url,
-      expiry: item.expiry,
-      redacted: item.redacted,
-    })),
-    receipt: receiptFromEntry(entry),
-  };
+
+  try {
+    const { claimDurableHandoff } = require('./durableHandoff');
+    return await claimDurableHandoff(platform, platformContentId, options);
+  } catch (error) {
+    return { ok: false, code: error.code || 'media_handoff_missing', acquire: false, items: [] };
+  }
 }
 
-function discardMediaHandoff(platform, platformContentId) {
+async function discardMediaHandoff(platform, platformContentId) {
   ephemeralStore.delete(handoffKey(platform, platformContentId));
   deleteHandoffFile(platform, platformContentId);
+  try {
+    const { discardDurableHandoff } = require('./durableHandoff');
+    await discardDurableHandoff(platform, platformContentId);
+  } catch { /* ignore */ }
   return true;
 }
 
-function resetMediaHandoffsForTests() {
+function clearLocalMediaHandoffsForTests() {
   ephemeralStore.clear();
   const directory = handoffDirectory();
   for (const name of fs.readdirSync(directory)) {
     if (name.endsWith('.json')) fs.rmSync(path.join(directory, name), { force: true });
   }
+}
+
+async function resetMediaHandoffsForTests() {
+  clearLocalMediaHandoffsForTests();
+  try {
+    const { resetDurableHandoffsForTests } = require('./durableHandoff');
+    await resetDurableHandoffsForTests();
+  } catch { /* ignore */ }
 }
 
 async function planMediaHandoff(input = {}, options = {}) {
@@ -384,7 +444,7 @@ async function planMediaHandoff(input = {}, options = {}) {
         missingCapability: 'raw_provider_item_lacks_usable_media_reference',
       };
     }
-    const claimed = claimMediaHandoff(
+    const claimed = await claimMediaHandoff(
       captured.receipt.platform,
       captured.receipt.platformContentId,
       { consume: false }
@@ -456,7 +516,7 @@ async function planMediaHandoff(input = {}, options = {}) {
   }
   const ready = usable.filter((item) => item.ok);
   if (ready.length && references.platformContentId) {
-    storeEphemeralItems({
+    await storeEphemeralItems({
       platform: 'instagram',
       platformContentId: references.platformContentId,
       contentType: references.contentType,
@@ -495,6 +555,7 @@ module.exports = {
   peekMediaHandoff,
   claimMediaHandoff,
   discardMediaHandoff,
+  clearLocalMediaHandoffsForTests,
   resetMediaHandoffsForTests,
   planMediaHandoff,
 };
