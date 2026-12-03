@@ -69,6 +69,25 @@ async function acceptLocalOperation(input = {}) {
   }
   const account = await UgcCreatorAccount.findById(input.accountId).lean();
   if (!account) return blocked('account_unavailable', 'The account does not exist.', 404);
+  // A repeated request key replays the original answer. Without this, the second of two
+  // concurrent clicks can see the first click's pending synchronization and be refused.
+  const replayIfKnown = async () => {
+    const existing = await UgcOperationRequest.findOne({ requestKey, accountId: account._id, operation }).lean();
+    if (!existing) return null;
+    return {
+      ok: true,
+      accepted: true,
+      duplicate: true,
+      status: existing.status,
+      requestKey,
+      synchronizationId: existing.synchronizationId || null,
+      executionId: null,
+      providerRequests: 0,
+      ignoredClientBudget,
+    };
+  };
+  const known = await replayIfKnown();
+  if (known) return known;
   if (account.platform === 'youtube') return blocked('youtube_operational_restricted', 'YouTube synchronization remains restricted.');
   if (operation === 'verify' && account.identityStatus === 'verified' && account.platformAccountId) {
     return { ok: true, accepted: false, status: 'verified', providerRequests: 0, ignoredClientBudget };
@@ -79,10 +98,10 @@ async function acceptLocalOperation(input = {}) {
   const now = input.now ? input.now() : new Date();
   const policy = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
   if (policy && policy.lastAttemptedAt && now.getTime() < new Date(policy.lastAttemptedAt).getTime() + Number(policy.cooldownMs || 0)) {
-    return blocked('cooldown', 'This account is still inside its synchronization cooldown.', 409);
+    return (await replayIfKnown()) || blocked('cooldown', 'This account is still inside its synchronization cooldown.', 409);
   }
   const active = await UgcSynchronization.findOne({ accountId: account._id, status: { $in: ACTIVE_SYNC_STATUSES } }).lean();
-  if (active) return blocked('duplicate_synchronization', 'This account already has an active synchronization.', 409);
+  if (active) return (await replayIfKnown()) || blocked('duplicate_synchronization', 'This account already has an active synchronization.', 409);
   let preflight;
   try {
     preflight = await input.readPreflight();
@@ -104,7 +123,7 @@ async function acceptLocalOperation(input = {}) {
     concurrentExecutions: await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } }),
     limits: { maxOperationUsd: requestedUsd },
   });
-  if (!financial.ok) return { ...financial, status: 403, accepted: false, ignoredClientBudget };
+  if (!financial.ok) return (await replayIfKnown()) || { ...financial, status: 403, accepted: false, ignoredClientBudget };
   const matches = await UgcOperationalAuthorization.find({ accountId: account._id, status: 'active' }).lean();
   const authorization = suppliedKey ? matches.find((row) => row.authorizationKey === suppliedKey) : (matches.length === 1 ? matches[0] : null);
   if (!authorization) {
