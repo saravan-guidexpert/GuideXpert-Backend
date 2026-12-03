@@ -7,6 +7,21 @@ function connectionIdentity(connection) {
   return { host: connection.host || null, name: connection.name || null };
 }
 
+function atlasClusterKey(host) {
+  if (!host) return null;
+  const match = String(host).match(/\.([a-z0-9]+)\.mongodb(?:-dev)?\.net$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function hostsMatch(actual, expected) {
+  if (!actual || !expected) return false;
+  if (actual === expected) return true;
+  if (String(actual).endsWith(String(expected)) || String(expected).endsWith(String(actual))) return true;
+  const a = atlasClusterKey(actual);
+  const e = atlasClusterKey(expected);
+  return Boolean(a && e && a === e);
+}
+
 function disposableDatabase(identity) {
   if (!identity || !identity.name || identity.name === 'ugc_validation' || identity.name === 'test') return false;
   if (identity.host && ATLAS_HOST.test(identity.host)) return false;
@@ -25,7 +40,7 @@ function evaluateScheduledProductionGate(env = {}, identity = {}) {
   if (env.UGC_PROVIDER_EXECUTION_ENABLED !== 'true') return { ok: false, code: 'provider_execution_disabled' };
   if (env.UGC_PROVIDER_FALLBACK_ENABLED === 'true') return { ok: false, code: 'fallback_disabled' };
   if (!env.UGC_PRODUCTION_DB_HOST || !env.UGC_PRODUCTION_DB_NAME) return { ok: false, code: 'production_database_mismatch' };
-  if (!identity || identity.host !== env.UGC_PRODUCTION_DB_HOST || identity.name !== env.UGC_PRODUCTION_DB_NAME) {
+  if (!identity || !hostsMatch(identity.host, env.UGC_PRODUCTION_DB_HOST) || identity.name !== env.UGC_PRODUCTION_DB_NAME) {
     return { ok: false, code: 'production_database_mismatch' };
   }
   if (env.UGC_PRODUCTION_DB_NAME !== 'ugc_validation') {
