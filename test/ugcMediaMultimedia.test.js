@@ -212,7 +212,8 @@ describe('UGC multimedia preparation', () => {
     const abandoned = createJob();
     const recordPath = path.join(abandoned.directory, 'job.json');
     const record = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
-    record.pid = 1;
+    // Use a non-existent PID so reclaim treats the workspace as abandoned.
+    record.pid = 2147483646;
     record.startedAt = new Date(Date.now() - LIMITS.staleDirectoryMs - 1000).toISOString();
     fs.writeFileSync(recordPath, `${JSON.stringify(record)}\n`);
     const recovery = recoverAbandoned({ now: new Date(), staleMs: LIMITS.staleDirectoryMs });

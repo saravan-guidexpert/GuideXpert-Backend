@@ -8,6 +8,8 @@ const { LIMITS } = require('./limits');
 
 const ROOT_NAME = 'guidexpert-ugc';
 const JOB_PATTERN = /^job-[a-f0-9]{32}$/;
+const DIAG_PATTERN = /^diag-[a-f0-9]{32}$/;
+const MANAGED_DIR_PATTERN = /^(?:job|diag)-[a-f0-9]{32}$/;
 
 function managedRoot() {
   return path.join(os.tmpdir(), ROOT_NAME);
@@ -29,19 +31,28 @@ function insideManaged(candidate) {
   return resolved === root || resolved.startsWith(`${root}${path.sep}`);
 }
 
-function createJob() {
+function createManagedDirectory(prefix) {
   const root = ensureRoot();
   const id = crypto.randomBytes(16).toString('hex');
-  const directory = path.join(root, `job-${id}`);
+  const directory = path.join(root, `${prefix}-${id}`);
   fs.mkdirSync(directory, { mode: 0o700 });
   const record = {
     id,
+    kind: prefix,
     pid: process.pid,
     startedAt: new Date().toISOString(),
     active: true,
   };
   fs.writeFileSync(path.join(directory, 'job.json'), `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  return { id, directory };
+  return { id, directory, kind: prefix };
+}
+
+function createJob() {
+  return createManagedDirectory('job');
+}
+
+function createDiagnosticJob() {
+  return createManagedDirectory('diag');
 }
 
 function assertJobDirectory(directory) {
@@ -49,7 +60,7 @@ function assertJobDirectory(directory) {
     throw Object.assign(new Error('The temporary directory is outside the managed media root.'), { code: 'path_escape' });
   }
   const base = path.basename(real(directory));
-  if (!JOB_PATTERN.test(base)) {
+  if (!MANAGED_DIR_PATTERN.test(base)) {
     throw Object.assign(new Error('The temporary directory name is not a managed job.'), { code: 'path_escape' });
   }
   return real(directory);
@@ -110,6 +121,7 @@ function recoverAbandoned(options = {}) {
   const staleMs = options.staleMs || LIMITS.staleDirectoryMs;
   const removed = [];
   const kept = [];
+  // Only reclaim abandoned multimedia job-* directories. Never touch diag-* workspaces.
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !JOB_PATTERN.test(entry.name)) continue;
     const directory = path.join(root, entry.name);
@@ -121,8 +133,8 @@ function recoverAbandoned(options = {}) {
     }
     const stamp = record && record.startedAt ? new Date(record.startedAt).getTime() : fs.statSync(directory).mtimeMs;
     const age = now.getTime() - stamp;
-    const active = Boolean(record && record.active === true && pidAlive(record.pid) && age < staleMs);
-    if (active) {
+    // Live PID jobs are always preserved, even when callers pass a tiny staleMs.
+    if (record && record.active === true && pidAlive(record.pid)) {
       kept.push(entry.name);
       continue;
     }
@@ -165,6 +177,7 @@ function recoverAbandoned(options = {}) {
 module.exports = {
   managedRoot,
   createJob,
+  createDiagnosticJob,
   assertJobDirectory,
   jobFile,
   jobPath,
@@ -172,4 +185,6 @@ module.exports = {
   removeJob,
   recoverAbandoned,
   pidAlive,
+  JOB_PATTERN,
+  DIAG_PATTERN,
 };

@@ -10,6 +10,7 @@ const ugcMultimediaAuthorizationSchema = new mongoose.Schema({
     enum: [
       'prepared_inactive',
       'active',
+      'reserved',
       'consumed',
       'revoked',
       'retired_superseded',
@@ -20,6 +21,10 @@ const ugcMultimediaAuthorizationSchema = new mongoose.Schema({
   reservationUsd: { type: Number, required: true, min: 0, max: 1 },
   remainingQuota: { type: Number, required: true, min: 0, max: 1 },
   maxQuota: { type: Number, required: true, min: 1, max: 1 },
+  reservationToken: { type: String, default: null, maxlength: 64 },
+  reservedAt: { type: Date, default: null },
+  reservedContentId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  reservedPlatformContentId: { type: String, default: null, maxlength: 120 },
   platform: { type: String, enum: ['instagram'], required: true, default: 'instagram' },
   contentType: { type: String, required: true, default: 'reel', maxlength: 40 },
   maxDurationSeconds: { type: Number, required: true, min: 1, max: 180 },
