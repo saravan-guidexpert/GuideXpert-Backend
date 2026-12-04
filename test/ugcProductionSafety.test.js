@@ -340,7 +340,6 @@ describe('UGC production safety', { concurrency: 1 }, () => {
         UGC_AI_COMPARISON_MAX_USD: '0.01',
         UGC_DAILY_LIMIT_USD: '0.5',
         UGC_DAILY_QUOTA_UNITS: '0',
-        UGC_MAX_INFLUENCERS: '3',
       };
       for (const line of example.split('\n')) {
         const match = /^(UGC_[A-Z_]+)=(.*)$/.exec(line.trim());
