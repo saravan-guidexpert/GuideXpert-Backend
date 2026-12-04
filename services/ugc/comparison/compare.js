@@ -166,7 +166,10 @@ function accountBlock(report) {
     topContent: top ? {
       contentId: top.contentId,
       platformContentId: top.platformContentId,
+      platform: top.platform,
       format: top.format,
+      permalink: top.permalink,
+      thumbnail: top.thumbnail,
       publishedAt: top.publishedAt,
       likes: top.likes,
       comments: top.comments,

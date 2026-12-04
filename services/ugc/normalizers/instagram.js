@@ -58,6 +58,9 @@ function toContent(record, source) {
     platformAccountId: ownerId,
     ownerHandle: publicField(record.creatorUsername),
     contentUrl: publicField(record.sourceUrl),
+    // The public shortcode is only used to verify or rebuild the permanent
+    // link. It is not a media reference and never grants media access.
+    shortCode: publicField(record.shortCode),
     contentType: publicField(record.contentType),
     title: { value: null, availability: 'unsupported' },
     caption: publicField(record.caption),

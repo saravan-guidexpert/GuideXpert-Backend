@@ -691,6 +691,18 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
       assert.equal(grant.result.promoted, true);
       assert.equal(grant.result.classificationVersion, 3);
       assert.equal(grant.result.transcriptState, 'received_text');
+      // priorPreserved describes the retained v2 row, not whether it is still the active classification.
+      assert.equal(grant.result.priorPreserved, true);
+      assert.equal(grant.result.priorVersion, 2);
+      assert.equal(grant.result.priorStillAuthoritative, false);
+      // A result stored before the correction said false: the read view recomputes it, and the stored record is untouched.
+      await UgcHistoricalUpgradeGrant.updateOne({ code: GRANT_CODE }, { $set: { 'result.priorPreserved': false }, $unset: { 'result.priorStillAuthoritative': '', 'result.priorVersion': '' } });
+      const legacy = await upgrade.readHistoricalUpgradeStatus();
+      assert.equal(legacy.grant.result.priorPreserved, true);
+      assert.equal(legacy.grant.result.priorPreservedStored, false);
+      assert.equal(legacy.grant.result.priorStillAuthoritative, false);
+      assert.equal(legacy.grant.result.priorPreservedCorrection, 'recomputed_at_read_from_retained_version');
+      assert.equal((await UgcHistoricalUpgradeGrant.findOne({ code: GRANT_CODE }).lean()).result.priorPreserved, false, 'the audit record is not rewritten');
       assert.equal(JSON.stringify(grant).includes('afternoon'), false, 'no transcript text on the grant');
       const auth = await UgcMultimediaAuthorization.findOne({ code: AUTHORIZATION_CODE }).lean();
       assert.equal(auth.status, 'consumed');

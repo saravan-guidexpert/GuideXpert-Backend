@@ -274,6 +274,8 @@ async function handleDispatchRequest(input = {}) {
           ok: multimedia.ok === true,
           processed: multimedia.processed || 0,
           code: multimedia.code || null,
+          authority: multimedia.authorityKind || null,
+          cleanup: multimedia.cleanup || null,
         }
         : null,
       classification: classification

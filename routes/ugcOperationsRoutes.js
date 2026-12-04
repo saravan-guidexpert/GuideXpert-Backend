@@ -387,6 +387,55 @@ function buildOperationsRouter(options = {}) {
     });
   }));
 
+  // Read-only automatic classification status: policy, capacity, pipeline counts, audio evidence, attempts.
+  // Amounts are returned only to an administrator holding the view_financials grant. Never executes anything.
+  router.get('/classification-status', gate, handle(async (req, res) => {
+    const { readClassificationStatus } = require('../services/ugc/operations/classificationStatus');
+    const admin = await attachOperatorGrants(req.admin);
+    const includeFinancials = decideOperation(admin, 'view_financials').allowed === true;
+    sendRead(res, { ...(await readClassificationStatus({ env, includeFinancials })), financialsIncluded: includeFinancials });
+  }));
+
+  // Read-only comparison of multimedia expenditure with the ugc_budget_days ledger.
+  router.get('/multimedia-expenditure', gate, handle(async (req, res) => {
+    const admin = await attachOperatorGrants(req.admin);
+    const decision = decideOperation(admin, 'view_financials');
+    if (!decision.allowed) {
+      return res.status(decision.status).json({ success: false, code: decision.code, message: decision.message, providerRequests: 0 });
+    }
+    const { verifyMultimediaExpenditure } = require('../services/ugc/media/expenditureVerification');
+    sendRead(res, await verifyMultimediaExpenditure());
+  }));
+
+  // Emergency pause and revocation of the recurring classification policy. Both only STOP spending.
+  // Activation and resume are owner-only scripts and are intentionally not available here.
+  async function policyControl(req, res, action) {
+    const token = tokenFrom(req);
+    if (isPreviewToken(token)) return refuseExecution(req, res);
+    const admin = await attachOperatorGrants(req.admin);
+    const decision = decideOperation(admin, 'manage_classification_policy').allowed
+      ? decideOperation(admin, 'manage_classification_policy')
+      : decideOperation(admin, 'approve_multimedia_upgrade');
+    if (!decision.allowed) {
+      return res.status(decision.status).json({ success: false, code: decision.code, message: decision.message, providerRequests: 0 });
+    }
+    const body = req.body || {};
+    if (body.confirm !== true) {
+      return res.status(400).json({ success: false, code: 'explicit_confirmation_required', providerRequests: 0 });
+    }
+    const policyService = require('../services/ugc/media/recurringPolicy');
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 200) : '';
+    const result = action === 'pause'
+      ? await policyService.pausePolicy({ actorId: req.admin._id, reason: reason || 'Paused by an administrator.' })
+      : await policyService.revokePolicy({ actorId: req.admin._id, reason: reason || 'Revoked by an administrator.' });
+    if (!result.ok) {
+      return res.status(409).json({ success: false, code: result.code, message: 'The policy state did not change.', providerRequests: 0 });
+    }
+    return res.status(200).json({ success: true, code: result.code, status: result.policy.status, providerRequests: 0, openaiRequests: 0, apifyActorRuns: 0 });
+  }
+  router.post('/classification-policy/pause', gate, handle((req, res) => policyControl(req, res, 'pause')));
+  router.post('/classification-policy/revoke', gate, handle((req, res) => policyControl(req, res, 'revoke')));
+
   router.get('/requests/:requestKey', gate, handle(async (req, res) => {
     const admin = await attachOperatorGrants(req.admin);
     const result = await readOperationProgress(req.params.requestKey, admin);

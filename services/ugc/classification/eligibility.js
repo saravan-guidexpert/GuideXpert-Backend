@@ -5,7 +5,8 @@ const { enqueueClassification } = require('./lifecycle');
 const { peekMediaHandoff } = require('../media/handoff');
 const { classificationWritesBlocked } = require('./writeGate');
 const { admitMultimedia } = require('../media/cost');
-const { assertMultimediaExecutionAuthorized } = require('../media/multimediaAuthorization');
+const { resolveClassificationAuthority } = require('../media/classificationAuthority');
+const { assessAutomaticEligibility } = require('./automaticEligibility');
 const { mayRunSameInvocation } = require('../media/budgetMs');
 
 const VISUAL_CONTENT_TYPES = new Set(['reel', 'video', 'carousel', 'image']);
@@ -31,10 +32,29 @@ async function noteIngestedContent(content, options = {}) {
 
   // Reels, carousels, and images must not burn the permanent classification slot on caption-only evidence.
   if (contentNeedsVisualEvidence(content)) {
+    // Existing classifications and attempts are permanently closed to automatic paid work. A re-synchronized
+    // item (changed likes, comments, views or caption) is recognized here, before any handoff is read or any
+    // reservation is taken.
+    const existing = await assessAutomaticEligibility(content);
+    if (!existing.ok) {
+      return {
+        ok: true,
+        eligible: false,
+        recorded: existing.code !== 'unsupported_content_type',
+        duplicate: existing.code !== 'unsupported_content_type',
+        processed: false,
+        reason: existing.code,
+        state: existing.state || null,
+        temporary: false,
+        liveSubmission: 'disabled',
+      };
+    }
     const handoff = await peekMediaHandoff('instagram', content.platformContentId, { env });
     if (handoff && handoff.readyCount > 0) {
       const multimedia = admitMultimedia({}, env);
-      const bound = await assertMultimediaExecutionAuthorized({ env });
+      const authority = await resolveClassificationAuthority({ env });
+      const bound = authority.ok ? authority.bound : (authority.bound || { ok: false, code: authority.code });
+      let budgetBlocked = false;
       const budget = mayRunSameInvocation({
         remainingMs: options.remainingMs,
         itemCount: handoff.readyCount,
@@ -42,12 +62,13 @@ async function noteIngestedContent(content, options = {}) {
       });
       if (
         multimedia.admitted
-        && bound.ok
+        && authority.ok
         && options.sameInvocation !== false
         && (budget.ok === true || !Number.isFinite(Number(options.remainingMs)))
       ) {
         const { processSameInvocationMultimedia } = require('../media/sameInvocation');
-        const processed = await processSameInvocationMultimedia(content, { ...options, env });
+        const processed = await processSameInvocationMultimedia(content, { ...options, env, authority });
+        budgetBlocked = processed.budgetBlocked === true;
         // processed.processed with ok:false is a paid but schema-invalid response; it is recorded, not re-attempted.
         if (processed.ok || processed.processed === true) {
           return {
@@ -97,7 +118,8 @@ async function noteIngestedContent(content, options = {}) {
           durable: handoff.durable === true,
           temporary: true,
         },
-        authorization: bound.ok ? { executable: true } : { executable: false, code: bound.code },
+        authorization: authority.ok ? { executable: true, kind: authority.kind } : { executable: false, code: authority.code },
+        budgetBlocked,
         budget: Number.isFinite(Number(options.remainingMs)) ? budget : undefined,
       };
     }

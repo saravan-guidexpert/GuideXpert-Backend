@@ -312,10 +312,25 @@ async function readHistoricalUpgradeStatus() {
   const [grant, auth, active] = await Promise.all([
     readGrant(GRANT_CODE),
     UgcMultimediaAuthorization.findOne({ code: AUTHORIZATION_CODE }).lean(),
-    UgcContentClassification.findOne({ contentId: approvedObjectId(), active: true }).select('version evidenceMode locked reviewStatus promptVersion modelId').lean(),
+    UgcContentClassification.findOne({ contentId: approvedObjectId(), active: true }).select('_id version evidenceMode locked reviewStatus promptVersion modelId').lean(),
   ]);
+  const view = publicGrantView(grant);
+  // Results written before the field was corrected carry priorPreserved:false after a successful promotion, which
+  // wrongly implied the prior version was lost. Recompute from the retained row at read time and keep the stored
+  // value visible; the stored audit record itself is never rewritten.
+  if (view && view.result && view.result.priorStillAuthoritative === undefined && grant.priorClassificationId) {
+    const prior = await UgcContentClassification.findById(grant.priorClassificationId).select('_id version').lean();
+    view.result = {
+      ...view.result,
+      priorPreservedStored: view.result.priorPreserved,
+      priorPreserved: Boolean(prior),
+      priorVersion: prior ? prior.version : null,
+      priorStillAuthoritative: Boolean(active && prior && String(active._id) === String(prior._id)),
+      priorPreservedCorrection: 'recomputed_at_read_from_retained_version',
+    };
+  }
   return {
-    grant: publicGrantView(grant),
+    grant: view,
     authorization: auth
       ? {
         code: auth.code,
@@ -456,6 +471,11 @@ async function queueHistoricalUpgrade(input = {}) {
 
 async function sanitizedResult(grant, outcome, startedMs) {
   const active = await UgcContentClassification.findOne({ contentId: approvedObjectId(), active: true }).select('_id version evidenceMode promptVersion modelId locked').lean();
+  // priorPreserved means the superseded version still exists unchanged and is retained for audit. It does not
+  // mean the prior version is still the active one: after a successful promotion it is retained but inactive.
+  const priorRow = grant.priorClassificationId
+    ? await UgcContentClassification.findById(grant.priorClassificationId).select('_id version active locked').lean()
+    : null;
   const settlement = outcome && outcome.settlement ? outcome.settlement : null;
   const attempt = outcome && outcome.attempt ? outcome.attempt : null;
   return {
@@ -483,7 +503,9 @@ async function sanitizedResult(grant, outcome, startedMs) {
     authoritative: active
       ? { id: String(active._id), version: active.version, evidenceMode: active.evidenceMode, promptVersion: active.promptVersion, modelId: active.modelId, locked: active.locked === true }
       : null,
-    priorPreserved: Boolean(active && String(active._id) === String(grant.priorClassificationId)),
+    priorPreserved: Boolean(priorRow),
+    priorVersion: priorRow ? priorRow.version : null,
+    priorStillAuthoritative: Boolean(active && priorRow && String(active._id) === String(priorRow._id)),
     elapsedMs: Date.now() - startedMs,
   };
 }

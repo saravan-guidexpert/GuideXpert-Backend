@@ -2,6 +2,7 @@
 
 const { summarize, engagement, viewEngagement, growth, metricPoints, usable } = require('./metrics');
 const { zonedParts, daysBetween, emptyActivity } = require('./time');
+const { publicPermalink } = require('../permalink');
 
 const INSTAGRAM_FORMATS = ['image', 'carousel', 'video', 'reel'];
 const YOUTUBE_FORMATS = ['video'];
@@ -56,12 +57,21 @@ function pageOf(ranked, page, pageSize) {
   return ranked.slice(start, start + pageSize);
 }
 
-function publicLink(metric) {
-  const base = field(metric);
-  if (base.availability !== 'present' || typeof base.value !== 'string' || !/^https:\/\/\S+$/i.test(base.value)) {
-    return { value: null, availability: base.availability === 'present' ? 'missing' : base.availability };
+/**
+ * The stored canonical permalink, re-validated for this exact item before it
+ * is exposed. Anything that is not the official public page of the same
+ * Instagram or YouTube item is reported as unavailable, never repaired here.
+ */
+function publicLink(metric, content) {
+  return publicPermalink(field(metric), content);
+}
+
+function publicThumbnail(thumbnail) {
+  if (!thumbnail || typeof thumbnail !== 'object') return { url: null, availability: 'missing' };
+  if (thumbnail.availability === 'present' && typeof thumbnail.url === 'string' && thumbnail.url) {
+    return { url: thumbnail.url, availability: 'present' };
   }
-  return { value: base.value, availability: 'present' };
+  return { url: null, availability: thumbnail.availability || 'missing' };
 }
 
 function contentCard(item) {
@@ -72,7 +82,8 @@ function contentCard(item) {
     title: field(item.content.title),
     caption: field(item.content.caption),
     description: field(item.content.description),
-    permalink: publicLink(item.content.permalink),
+    permalink: publicLink(item.content.permalink, item.content),
+    thumbnail: publicThumbnail(item.thumbnail),
     format: formatName(item.content),
     formatAvailability: item.content.contentTypeAvailability || 'missing',
     shortsClassification: field(item.content.shortsClassification),
@@ -410,4 +421,5 @@ module.exports = {
   contentCard,
   contentListing,
   engagementReport,
+  publicLink,
 };

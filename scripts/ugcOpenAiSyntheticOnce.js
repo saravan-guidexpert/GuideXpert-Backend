@@ -84,6 +84,17 @@ function publicError(body) {
 }
 
 async function main() {
+  const approvalIndex = process.argv.indexOf('--approve');
+  if (approvalIndex < 0 || process.argv[approvalIndex + 1] !== SINGLE_USE_APPROVAL) {
+    console.log(JSON.stringify({
+      ok: false,
+      executed: false,
+      providerRequests: 0,
+      code: 'explicit_single_use_approval_required',
+      message: 'This one-shot synthetic check does not run unless --approve is its exact single-use code. It is not recurring classification authority.',
+    }));
+    return;
+  }
   const persisted = persistDedicatedKey();
   require('dotenv').config({ path: ENV_PATH, override: true });
   const key = classificationKey();

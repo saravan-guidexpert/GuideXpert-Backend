@@ -6,6 +6,7 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const { formatName } = require('./present');
 const { isExpired } = require('../policy/retention');
+const { loadThumbnails } = require('../classification/reviewPreview');
 
 const HISTORY_PER_CONTENT = 50;
 const RELATIONSHIPS = {
@@ -112,6 +113,9 @@ async function loadItems(accounts, query) {
     }
     items.push({ content, association, snapshot, snapshots });
   }
+  // Stored thumbnails come from the persisted provider execution. Read only.
+  const thumbnails = await loadThumbnails(items.map((item) => item.content), query.now || new Date());
+  for (const item of items) item.thumbnail = thumbnails.get(String(item.content._id)) || null;
   return { items, truncated, matchedCount, matchedCountByAccount, excludedWithoutObservation, excludedWithoutObservationByAccount };
 }
 

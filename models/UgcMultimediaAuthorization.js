@@ -52,6 +52,8 @@ const ugcMultimediaAuthorizationSchema = new mongoose.Schema({
   boundContentId: { type: mongoose.Schema.Types.ObjectId, default: null },
   boundPlatformContentId: { type: String, default: null, maxlength: 120 },
   historicalUpgrade: { type: Boolean, default: false },
+  // A speech-test grant cannot be activated, or selected as the general authorization, until it is bound to one reel.
+  requiresContentBinding: { type: Boolean, default: false },
   upgradeReason: { type: String, default: null, maxlength: 300 },
   // The append-only historical upgrade grant this financial authorization is paired with.
   upgradeGrantCode: { type: String, default: null, maxlength: 120 },

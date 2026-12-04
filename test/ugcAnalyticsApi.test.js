@@ -129,7 +129,7 @@ describe('UGC analytics API', { timeout: 180000, concurrency: 1 }, () => {
         title: metric('unsupported'),
         caption: metric('present', `caption ${id}`),
         description: metric('unsupported'),
-        permalink: metric('present', `https://www.instagram.com/p/${id}/`),
+        permalink: metric('present', `https://www.instagram.com/p/${id}Qw3rty12/`),
         publishedAt: new Date('2026-01-01T00:00:00.000Z'),
         publishedAtAvailability: 'present',
         durationSeconds: metric('missing'),
@@ -232,7 +232,7 @@ describe('UGC analytics API', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal((await request('/api/admin/ugc/analytics/content/507f1f77bcf86cd799439011', { token: tokenFor(granted) })).status, 404);
     const detail = await request(`/api/admin/ugc/analytics/content/${contentId}`, { token: tokenFor(granted) });
     assert.equal(detail.status, 200);
-    assert.equal(detail.body.content.permalink.value, 'https://www.instagram.com/p/b/');
+    assert.equal(detail.body.content.permalink.value, 'https://www.instagram.com/p/bQw3rty12/');
     assert.equal(detail.body.content.plays.availability, 'unsupported');
     assert.equal(detail.body.dataQuality.historicalSufficiency, 'insufficient_data');
     assert.equal(detail.text.includes('sourceExecutionId'), false);

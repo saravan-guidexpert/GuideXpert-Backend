@@ -10,7 +10,8 @@ const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapsh
 const { CONTRACT_VERSION, MAX_PAGE_SIZE, MAX_SAMPLE, DEFAULT_TIMEZONE, engagement, viewEngagement } = require('./metrics');
 const { validTimeZone } = require('./time');
 const { HISTORY_PER_CONTENT, loadBundle } = require('./load');
-const { buildReport, contentCard, contentListing, engagementReport } = require('./present');
+const { buildReport, contentCard, contentListing, engagementReport, publicLink } = require('./present');
+const { loadThumbnails } = require('../classification/reviewPreview');
 const { resolveCapabilities, publicPolicy } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
 const { restrictLibraryItem, restrictYouTubeIdentity, restrictYouTubeReport } = require('../policy/enforce');
@@ -234,7 +235,8 @@ async function readContentAnalytics(input) {
     : storedSnapshots;
   if (snapshots.length === 0) return failure('content_unavailable', 'The content is not available.');
   const latest = snapshots[snapshots.length - 1];
-  const item = { content, association: preferred, snapshot: latest, snapshots };
+  const thumbnails = await loadThumbnails([content], normalized.query.now || new Date());
+  const item = { content, association: preferred, snapshot: latest, snapshots, thumbnail: thumbnails.get(String(content._id)) || null };
   const storedAccountSnapshots = await UgcAccountMetricSnapshot.find({
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
@@ -327,7 +329,7 @@ async function relatedContentFor(contentId, platform, limit = 8) {
   const ids = rows.map((row) => row.contentId);
   const contents = ids.length
     ? await UgcContent.find({ _id: { $in: ids }, platform: 'instagram' })
-      .select('_id platformContentId permalink title caption publishedAt')
+      .select('_id platform platformContentId contentType contentTypeAvailability permalink title caption publishedAt')
       .lean()
     : [];
   const byId = new Map(contents.map((row) => [String(row._id), row]));
@@ -336,6 +338,7 @@ async function relatedContentFor(contentId, platform, limit = 8) {
     const content = byId.get(String(row.contentId));
     if (!content) continue;
     const overlap = topics.filter((topic) => (row.topics || []).includes(topic));
+    const related = publicLink(content.permalink, content);
     items.push({
       contentId: String(row.contentId),
       platformContentId: content.platformContentId,
@@ -343,7 +346,10 @@ async function relatedContentFor(contentId, platform, limit = 8) {
       contentTitle: row.contentTitle || null,
       detailedGenre: row.detailedGenre || null,
       overlappingTopics: overlap,
-      permalink: content.permalink && content.permalink.availability === 'present' ? content.permalink.value : null,
+      permalink: related.value,
+      permalinkAvailability: related.availability,
+      platform: content.platform,
+      format: content.contentTypeAvailability === 'present' && content.contentType ? content.contentType : 'unknown',
       publishedAt: content.publishedAt || null,
     });
     if (items.length >= limit) break;

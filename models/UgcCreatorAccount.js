@@ -57,7 +57,7 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
   },
   syncStatus: {
     type: String,
-    enum: ['never_synced'],
+    enum: ['never_synced', 'synced', 'partially_synced', 'sync_failed'],
     default: 'never_synced',
     required: true,
   },

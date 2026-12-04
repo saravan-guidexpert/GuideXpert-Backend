@@ -105,6 +105,27 @@ function removeJob(directory) {
   return { removed: !fs.existsSync(resolved), directory: path.basename(resolved) };
 }
 
+/**
+ * Removes a managed job directory and reports the outcome as sanitized telemetry: a state and a count only,
+ * never a path, a file name or a URL. Safe to persist and to show to administrators.
+ */
+function removeJobObserved(directory) {
+  let state = 'cleanup_failed';
+  let remaining = 1;
+  try {
+    const result = removeJob(directory);
+    remaining = result.removed ? 0 : 1;
+    state = result.removed ? 'cleanup_completed' : 'cleanup_failed';
+  } catch {
+    try {
+      remaining = directory && fs.existsSync(directory) ? 1 : 0;
+    } catch {
+      remaining = 1;
+    }
+  }
+  return { state, remainingEntries: remaining };
+}
+
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -183,6 +204,7 @@ module.exports = {
   jobPath,
   directoryBytes,
   removeJob,
+  removeJobObserved,
   recoverAbandoned,
   pidAlive,
   JOB_PATTERN,

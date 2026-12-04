@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { LIMITS } = require('./limits');
+const { LIMITS, WORST_CASE_STILL, scaledImageDimensions } = require('./limits');
 const { signatureOf } = require('./security');
 const { planMediaDownload } = require('./acquire');
 const { createJob, jobFile, removeJob, directoryBytes } = require('./storage');
@@ -120,7 +120,9 @@ async function prepareMultimedia(input = {}, options = {}) {
       report.bytesAcquired = Math.max(report.bytesAcquired, copied.size);
       probe = await probeMedia(copied.file, options);
       if (!probe.valid || probe.durationSeconds == null) return result({ operationalState: 'human_review_required', reason: 'invalid_media' }, report);
-      if (probe.durationSeconds > LIMITS.maxDurationSeconds) return result({ operationalState: 'human_review_required', reason: 'duration_exceeds_limit' }, report);
+      const durationBound = Math.min(LIMITS.maxDurationSeconds, Number(options.maxDurationSeconds) > 0 ? Number(options.maxDurationSeconds) : Infinity);
+      // The bound applies before frames, audio or transcription are produced, so nothing is bought for media that will not be classified.
+      if (probe.durationSeconds > durationBound) return result({ operationalState: 'human_review_required', reason: 'duration_exceeds_limit', durationSeconds: probe.durationSeconds }, report);
       const extracted = await extractFrames(copied.file, job.directory, probe, options);
       if (!extracted.ok) return result({ operationalState: 'human_review_required', reason: extracted.code }, report);
       frames = extracted.frames;
@@ -153,6 +155,8 @@ async function prepareMultimedia(input = {}, options = {}) {
     if (!storage.ok) return result({ operationalState: 'human_review_required', reason: 'storage_limit' }, report);
     // Bound the full request (including a transcript at its cap) before any paid transcription starts.
     const imageCount = frames.length || slides.length;
+    // The request carries the worker's downscaled images, so exposure uses their size (a still of unknown size is costed as the tallest portrait).
+    const requestDimensions = probe && probe.width && probe.height ? scaledImageDimensions(probe.width, probe.height) : WORST_CASE_STILL;
     let transcriptionBlocked = false;
     if (audio.speechLikely) {
       const probeEvidence = buildEvidencePackage({
@@ -170,8 +174,8 @@ async function prepareMultimedia(input = {}, options = {}) {
       if (probeEvidence.ok) {
         const pre = admitMultimedia({
           images: imageCount,
-          width: probe && probe.width,
-          height: probe && probe.height,
+          width: requestDimensions.width,
+          height: requestDimensions.height,
           textTokens: boundedTextTokens(probeEvidence.evidence, { images: imageCount, reserveTranscript: true }),
           transcriptionUsd: estimateTranscriptionUsd(probe.durationSeconds).maximumUsd,
         }, options.env || process.env);
@@ -207,8 +211,8 @@ async function prepareMultimedia(input = {}, options = {}) {
     });
     const admission = admitMultimedia({
       images: imageCount,
-      width: probe && probe.width,
-      height: probe && probe.height,
+      width: requestDimensions.width,
+      height: requestDimensions.height,
       textTokens: boundedTextTokens(packaged.evidence, { images: imageCount }),
       transcriptionUsd: audio.speechLikely && !transcriptionBlocked ? estimateTranscriptionUsd(probe.durationSeconds).maximumUsd : 0,
     }, options.env || process.env);

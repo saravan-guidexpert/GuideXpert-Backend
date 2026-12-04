@@ -18,6 +18,7 @@ const UgcAccountMetricSnapshot = require('../models/UgcAccountMetricSnapshot');
 const UgcContentMetricSnapshot = require('../models/UgcContentMetricSnapshot');
 const UgcContentClassification = require('../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
+const UgcProviderExecution = require('../models/UgcProviderExecution');
 const Admin = require('../models/Admin');
 const ugcAdminRoutes = require('../routes/ugcAdminRoutes');
 const { readAccountAnalytics, readContentAnalytics, readCreatorAnalytics } = require('../services/ugc/analytics');
@@ -86,6 +87,7 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
       UgcContentMetricSnapshot.deleteMany({}),
       UgcContentClassification.deleteMany({}),
       UgcClassificationAttempt.deleteMany({}),
+      UgcProviderExecution.deleteMany({}),
     ]);
   });
 
@@ -331,7 +333,9 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(stored.version, 1);
     const again = await noteIngestedContent(item);
     assert.equal(again.eligible, false);
-    assert.equal(again.reason, 'media_permanently_unavailable');
+    // A re-synchronized item is recognized as already classified before any handoff or reservation is touched.
+    assert.equal(again.reason, 'already_classified');
+    assert.equal(again.duplicate, true);
     const duplicate = await enqueueStored(item);
     assert.equal(duplicate.duplicate, true);
     await observe(row, item, { likes: metric('present', 80), comments: metric('present', 9), views: metric('present', 400) }, new Date('2026-12-03T18:00:00.000Z'));
@@ -476,10 +480,18 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     const ada = discovery.influencers.find((entry) => entry.accountId === String(row._id));
     assert.equal(ada.strong, false);
     assert.equal(ada.reason, 'one_post_is_not_a_strong_fit');
+    await UgcContent.updateOne({ _id: item._id }, { $set: { permalink: metric('present', 'https://www.instagram.com/reel/DaK8b0FOpqF/?igsh=tracking') } });
     const topicDiscovery = await discoverInfluencers({ topic: 'python', contentIntent: 'educational', now: NOW });
     assert.equal(topicDiscovery.matchingMode, 'keyword_exact');
     const topicAda = topicDiscovery.influencers.find((entry) => entry.accountId === String(row._id));
     assert.equal(topicAda.matchedPosts, 1);
+    assert.deepEqual(topicAda.matchedContent[0].permalink, { value: 'https://www.instagram.com/reel/DaK8b0FOpqF/', availability: 'present' });
+    assert.equal(topicAda.matchedContent[0].platform, 'instagram');
+    assert.equal(topicAda.matchedContent[0].format, 'reel');
+    const linkedWorkspace = await readGenreWorkspace({});
+    const linkedRow = linkedWorkspace.content.find((entry) => entry.id === String(item._id));
+    assert.equal(linkedRow.permalink.value, 'https://www.instagram.com/reel/DaK8b0FOpqF/');
+    assert.equal(linkedWorkspace.content.find((entry) => entry.id !== String(item._id)).permalink.availability, 'missing');
     assert.ok(topicAda.matchReasons.some((row) => row.kind === 'topic'));
   });
 
@@ -658,6 +670,181 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     } finally {
       delete process.env.UGC_ENABLED;
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  test('the review queue returns the stored original for each record and does not call a model', async () => {
+    const future = Math.floor(Date.UTC(2030, 0, 1) / 1000).toString(16);
+    const past = Math.floor(Date.UTC(2020, 0, 1) / 1000).toString(16);
+    const owner = await creator('Ada');
+    const row = await account(owner, 'instagram', 'ada');
+    const channel = await account(owner, 'youtube', 'ada-channel');
+    const execution = await UgcProviderExecution.create({
+      creatorId: owner._id,
+      accountId: row._id,
+      platform: 'instagram',
+      provider: 'instagram-data-api/instagram-scraper',
+      operation: 'instagram_content',
+      idempotencyKey: `preview-${new mongoose.Types.ObjectId().toString()}`,
+      status: 'succeeded',
+      estimatedUsd: 0,
+      reservedUsd: 0,
+      actualUsd: null,
+      maxApprovedUsd: 0,
+      chargeState: 'unknown',
+      estimatedQuotaUnits: 0,
+      request: { profileUrl: row.canonicalProfileUrl, trackedAccountId: row.platformAccountId },
+      result: {
+        content: [
+          {
+            platformContentId: { value: 'decoy', availability: 'present' },
+            thumbnailUrl: { value: `https://scontent.cdninstagram.com/v/t51.decoy.jpg?oe=${future}`, availability: 'present' },
+          },
+          {
+            platformContentId: { value: 'reel-preview', availability: 'present' },
+            thumbnailUrl: { value: `https://scontent.cdninstagram.com/v/t51.reel.jpg?oe=${future}`, availability: 'present' },
+            ownerHandle: { value: 'ada', availability: 'present' },
+            videoUrl: { value: 'https://scontent.cdninstagram.com/v/secret-video.mp4', availability: 'present' },
+            mediaHandoff: { ciphertext: 'cipher-do-not-leak', iv: 'iv', authTag: 'tag', claimToken: 'claim-secret' },
+          },
+          {
+            platformContentId: { value: 'image-preview', availability: 'present' },
+            thumbnailUrl: { value: `https://scontent.cdninstagram.com/v/t51.old.jpg?oe=${past}`, availability: 'present' },
+          },
+          {
+            platformContentId: { value: 'carousel-preview', availability: 'present' },
+            thumbnailUrl: { value: `https://scontent.cdninstagram.com/v/t51.cover.jpg?oe=${future}`, availability: 'present' },
+            carouselSlides: [
+              `https://scontent.cdninstagram.com/v/t51.slide-1.jpg?oe=${future}`,
+              `https://scontent.cdninstagram.com/v/t51.slide-2.jpg?oe=${future}`,
+              `https://scontent.cdninstagram.com/v/secret-video.mp4?oe=${future}`,
+            ],
+          },
+          {
+            platformContentId: { value: 'video-preview', availability: 'present' },
+            thumbnailUrl: { value: 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg', availability: 'present' },
+          },
+        ],
+      },
+      createdBy: adminId,
+      updatedBy: adminId,
+    });
+    async function stored(platform, platformContentId, extra) {
+      return UgcContent.create({
+        platform,
+        platformContentId,
+        ownerPlatformAccountId: platform === 'youtube' ? channel.platformAccountId : row.platformAccountId,
+        contentType: extra.contentType,
+        contentTypeAvailability: 'present',
+        shortsClassification: metric('unsupported'),
+        title: metric('missing'),
+        caption: extra.caption ? metric('present', extra.caption) : metric('missing'),
+        description: metric('missing'),
+        permalink: extra.permalink ? metric('present', extra.permalink) : metric('missing'),
+        publishedAt: NOW,
+        publishedAtAvailability: extra.published === false ? 'missing' : 'present',
+        durationSeconds: extra.duration == null ? metric('missing') : metric('present', extra.duration),
+        firstDiscoveredAt: NOW,
+        lastObservedAt: NOW,
+        provider: platform,
+        firstSourceExecutionId: execution._id,
+        lastSourceExecutionId: execution._id,
+        fieldAvailability: {},
+      });
+    }
+    const reel = await stored('instagram', 'reel-preview', {
+      contentType: 'reel',
+      caption: 'A campus reel #Campus #Friends',
+      permalink: 'https://www.instagram.com/reel/DaK8b0FOpqF/',
+      duration: 42,
+    });
+    const image = await stored('instagram', 'image-preview', { contentType: 'image', caption: 'A still' });
+    const carousel = await stored('instagram', 'carousel-preview', {
+      contentType: 'carousel',
+      caption: 'Slides #Campus',
+      permalink: 'https://www.instagram.com/p/CAROUSEL1/',
+    });
+    const video = await stored('youtube', 'video-preview', {
+      contentType: 'video',
+      caption: 'A lecture',
+      permalink: 'https://www.youtube.com/watch?v=abcdefghijk',
+      duration: 125,
+    });
+    await link(row, reel);
+    await link(row, image);
+    await link(row, carousel);
+    await link(channel, video);
+    await observe(row, reel, { likes: metric('present', 15), comments: metric('zero', 0), views: metric('present', 14893) });
+    await enqueueStored(reel);
+    await enqueueStored(image);
+    await enqueueStored(carousel);
+    await enqueueStored(video);
+    const calls = [];
+    const previous = global.fetch;
+    global.fetch = async () => {
+      calls.push('fetch');
+      throw new Error('network disabled');
+    };
+    try {
+      const queue = await readClassificationQueue();
+      const byId = new Map(queue.items.map((item) => [item.platformContentId, item]));
+      const reelItem = byId.get('reel-preview');
+      assert.equal(reelItem.permalink, 'https://www.instagram.com/reel/DaK8b0FOpqF/');
+      assert.equal(String(reelItem.permalink).includes(String(reel._id)), false);
+      assert.equal(reelItem.durationSeconds, 42);
+      assert.equal(reelItem.publishedAt, NOW.toISOString());
+      assert.deepEqual(reelItem.hashtags, ['#Campus', '#Friends']);
+      assert.deepEqual(reelItem.likes, { value: 15, availability: 'present' });
+      assert.deepEqual(reelItem.comments, { value: 0, availability: 'zero' });
+      assert.deepEqual(reelItem.views, { value: 14893, availability: 'present' });
+      assert.match(reelItem.thumbnail.url, /t51\.reel\.jpg/);
+      assert.equal(reelItem.thumbnail.url.includes('decoy'), false);
+      assert.deepEqual(reelItem.creators, [{ displayName: 'Ada', username: 'ada' }]);
+      assert.equal(byId.get('image-preview').permalink, null);
+      assert.deepEqual(byId.get('image-preview').thumbnail, { url: null, availability: 'expired' });
+      assert.deepEqual(byId.get('carousel-preview').carouselThumbnails, [
+        `https://scontent.cdninstagram.com/v/t51.slide-1.jpg?oe=${future}`,
+        `https://scontent.cdninstagram.com/v/t51.slide-2.jpg?oe=${future}`,
+      ]);
+      assert.equal(byId.get('carousel-preview').permalink, 'https://www.instagram.com/p/CAROUSEL1/');
+      assert.equal(byId.get('video-preview').permalink, 'https://www.youtube.com/watch?v=abcdefghijk');
+      assert.equal(byId.get('video-preview').thumbnail.url, 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg');
+      const serialized = JSON.stringify(queue);
+      assert.equal(serialized.includes('secret-video'), false);
+      assert.equal(serialized.includes('cipher-do-not-leak'), false);
+      assert.equal(serialized.includes('claim-secret'), false);
+      assert.equal(serialized.includes('videoUrl'), false);
+      assert.equal(serialized.includes('mediaHandoff'), false);
+      assert.equal(queue.liveInference, 'disabled');
+      assert.equal(queue.geminiEnabled, false);
+      const classified = await runClassificationPass({
+        limit: 1,
+        provider: 'mock',
+        now: NOW,
+        classify: async (evidence) => {
+          calls.push('classify');
+          return mockClassify(evidence);
+        },
+      });
+      assert.equal(classified.providerCalls, 1);
+      const storedRow = await UgcContentClassification.findOne({ active: true }).sort({ createdAt: 1 });
+      assert.ok(storedRow);
+      const beforeReview = calls.length;
+      const reviewed = await reviewClassification({
+        classificationId: storedRow._id,
+        action: 'approve',
+        reviewerId: String(adminId),
+        note: 'Checked the original reel.',
+        now: NOW,
+      });
+      assert.equal(reviewed.ok, true);
+      assert.equal(reviewed.classification.locked, true);
+      const reread = await readClassificationQueue();
+      assert.equal(calls.length, beforeReview);
+      assert.equal(calls.includes('fetch'), false);
+      assert.equal(reread.items.find((item) => item.platformContentId === 'reel-preview').permalink, 'https://www.instagram.com/reel/DaK8b0FOpqF/');
+    } finally {
+      global.fetch = previous;
     }
   });
 });

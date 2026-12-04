@@ -15,6 +15,7 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { SCHEMA_VERSION } = require('./schema');
 const { validateContent, validateProfile } = require('./validate');
+const { isUsablePermalink, validatePermalink } = require('../permalink');
 
 const PROFILE_OPERATIONS = new Set(['instagram_profile', 'youtube_channel', 'youtube_metadata']);
 const CONTENT_OPERATIONS = new Set(['instagram_content', 'youtube_uploads', 'youtube_metadata']);
@@ -59,6 +60,31 @@ async function insertSnapshot(model, filter, doc) {
   }
 }
 
+/**
+ * A permanent link is only ever replaced by another valid link.
+ *
+ *  - An incoming null, empty or unavailable permalink changes nothing.
+ *  - A usable stored link is kept when the provider omits it, and when the
+ *    incoming link was only rebuilt from an identifier.
+ *  - A provider-supplied link replaces a usable stored link only when it comes
+ *    from the newest observation and differs from it.
+ *  - A stored link that is missing or no longer validates is replaced by any
+ *    valid incoming link.
+ */
+function permalinkUpdate(existing, spec, newest) {
+  const incoming = spec.fields.permalink;
+  if (!incoming || incoming.availability !== 'present' || typeof incoming.value !== 'string' || !incoming.value) return {};
+  const context = { platform: existing.platform, platformContentId: existing.platformContentId };
+  if (!validatePermalink(incoming.value, context).ok) return {};
+  const source = spec.permalinkSource || null;
+  const current = existing.permalink;
+  const currentUsable = isUsablePermalink(current, context);
+  if (!currentUsable) return { permalink: incoming, permalinkSource: source };
+  if (current.value === incoming.value) return existing.permalinkSource || !source ? {} : { permalinkSource: source };
+  if (newest && source === 'provider') return { permalink: incoming, permalinkSource: source };
+  return {};
+}
+
 async function saveContent(spec) {
   const filter = { platform: spec.platform, platformContentId: spec.platformContentId };
   const existing = await UgcContent.findOne(filter);
@@ -86,7 +112,8 @@ async function saveContent(spec) {
     set.lastObservedAt = spec.observedAt;
     set.lastSourceExecutionId = spec.sourceExecutionId;
   }
-  for (const name of ['title', 'caption', 'description', 'permalink', 'durationSeconds']) {
+  Object.assign(set, permalinkUpdate(existing, spec, newest));
+  for (const name of ['title', 'caption', 'description', 'durationSeconds']) {
     const incoming = spec.fields[name];
     const current = existing[name];
     const incomingKnown = incoming.availability === 'present' || incoming.availability === 'zero';
@@ -205,6 +232,7 @@ async function persistContentItem(input) {
     sourceExecutionId: context.execution._id,
     kind: validated.kind,
     fields,
+    permalinkSource: validated.permalinkSource,
     published: validated.published,
     insert: {
       schemaVersion: SCHEMA_VERSION,
@@ -218,6 +246,7 @@ async function persistContentItem(input) {
       caption: validated.caption,
       description: validated.description,
       permalink: validated.permalink,
+      permalinkSource: validated.permalinkSource,
       publishedAt: validated.published.value,
       publishedAtAvailability: validated.published.availability,
       durationSeconds: validated.duration,

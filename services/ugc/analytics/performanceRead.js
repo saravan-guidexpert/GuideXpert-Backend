@@ -8,6 +8,7 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
+const { publicPermalink } = require('../permalink');
 const {
   COMPARISONS,
   selectAccountPair,
@@ -85,6 +86,9 @@ function asItem(content, association, snapshot, history) {
   return {
     contentId: String(content._id),
     platformContentId: content.platformContentId,
+    platform: content.platform || null,
+    format: content.contentTypeAvailability === 'present' && content.contentType ? content.contentType : 'unknown',
+    permalink: publicPermalink(content.permalink, content),
     relationship: association.relationship,
     publishedAt: content.publishedAt,
     likes: snapshot ? snapshot.likeCount : { availability: 'missing', value: null },
@@ -164,7 +168,7 @@ async function buildAccountPerformance(account, input) {
   const contentIds = associations.map((row) => row.contentId);
   const contents = contentIds.length
     ? await UgcContent.find({ _id: { $in: contentIds } })
-      .select('platformContentId publishedAt contentType platform')
+      .select('platformContentId publishedAt contentType contentTypeAvailability platform permalink')
       .lean()
     : [];
   const contentById = new Map(contents.map((row) => [String(row._id), row]));
@@ -353,7 +357,7 @@ async function readAccountContentPerformance(input = {}) {
 async function readContentPerformance(input = {}) {
   if (!objectId(input.contentId)) return failure('invalid_query', 'A content id is required.');
   const content = await UgcContent.findById(input.contentId)
-    .select('platform platformContentId publishedAt contentType')
+    .select('platform platformContentId publishedAt contentType contentTypeAvailability permalink')
     .lean();
   if (!content) return failure('content_unavailable', 'The content is not available.');
   const association = await UgcContentAssociation.findOne({ contentId: content._id, relationship: 'owned' })

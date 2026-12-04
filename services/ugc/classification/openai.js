@@ -355,6 +355,16 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
       actualBilledUsd: null,
     };
   }
+  // Structural guard: a network request is possible only when the caller holds a financial authority that was
+  // reserved for this content (a single-use authorization or the recurring policy). Environment admission,
+  // a flag or a budget number alone can never start paid inference.
+  if (options.financialAuthority !== true) {
+    throw Object.assign(new Error('A reserved financial authority is required before any paid classification request.'), {
+      code: 'financial_authority_required',
+      retryable: false,
+      submission: null,
+    });
+  }
   if (!options.allowLive) throw liveDisabled();
   if (!options.admission || options.admission.admitted !== true) {
     throw Object.assign(new Error('Classification budget admission refused a live call.'), {
