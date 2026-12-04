@@ -146,7 +146,12 @@ async function processSameInvocationMultimedia(content, options = {}) {
 
     if (!prepared.ok || !prepared.evidence) {
       await releaseOrDiscard(content, claimed, prepared.reason || prepared.code || 'multimedia_prepare_failed');
-      await releaseReservation(reservation, 'Released after multimedia prepare failed.');
+      // If a provider submission already happened (including ambiguous/unknown), keep the reservation.
+      if (providerSubmissionAmbiguousOrSpent(prepared)) {
+        await retainReservation(reservation, prepared, content, admission, 'Retained after ambiguous or submitted provider path during prepare failure.');
+      } else {
+        await releaseReservation(reservation, 'Released after multimedia prepare failed without provider submission.');
+      }
       return {
         ok: false,
         code: prepared.reason || prepared.code || 'multimedia_prepare_failed',
@@ -154,6 +159,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
         deferred: true,
         admission,
         prepare: prepared,
+        reservationRetained: providerSubmissionAmbiguousOrSpent(prepared),
       };
     }
 
@@ -169,26 +175,25 @@ async function processSameInvocationMultimedia(content, options = {}) {
       } else {
         await discardMediaHandoff('instagram', content.platformContentId);
       }
-      if (reservation && reservation.reservationToken) {
-        await consumeMultimediaAuthorization({
-          env,
-          reservationToken: reservation.reservationToken,
-          contentId: content._id || content.contentId,
-          platformContentId: content.platformContentId,
-          spentUsd: prepared.transcriptionSubmitted === true ? admission.transcriptionUsd || 0 : 0,
-          note: 'Consumed after reserved multimedia evidence enqueue.',
-        });
-      }
+      await retainReservation(reservation, prepared, content, admission, 'Consumed after reserved multimedia evidence enqueue.');
     } else if (enqueued.duplicate === true) {
       if (claimed.claimToken) {
         await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
       } else {
         await discardMediaHandoff('instagram', content.platformContentId);
       }
-      await releaseReservation(reservation, 'Released after duplicate classification enqueue.');
+      if (providerSubmissionAmbiguousOrSpent(prepared)) {
+        await retainReservation(reservation, prepared, content, admission, 'Retained after duplicate enqueue because provider submission already occurred.');
+      } else {
+        await releaseReservation(reservation, 'Released after duplicate classification enqueue without provider spend.');
+      }
     } else {
       await releaseOrDiscard(content, claimed, enqueued.code || 'enqueue_failed');
-      await releaseReservation(reservation, 'Released after classification enqueue failed.');
+      if (providerSubmissionAmbiguousOrSpent(prepared)) {
+        await retainReservation(reservation, prepared, content, admission, 'Retained after enqueue failure because provider submission already occurred.');
+      } else {
+        await releaseReservation(reservation, 'Released after classification enqueue failed without provider spend.');
+      }
     }
 
     return {
@@ -208,7 +213,17 @@ async function processSameInvocationMultimedia(content, options = {}) {
     };
   } catch (error) {
     await releaseOrDiscard(content, claimed, error.code || 'multimedia_processing_failed');
-    await releaseReservation(reservation, 'Released after multimedia processing exception.');
+    // Exceptions after a possible provider call are treated as ambiguous: retain reservation.
+    if (reservation && reservation.reservationToken) {
+      await consumeMultimediaAuthorization({
+        env,
+        reservationToken: reservation.reservationToken,
+        contentId: content._id || content.contentId,
+        platformContentId: content.platformContentId,
+        spentUsd: 0,
+        note: 'Retained/consumed after ambiguous multimedia processing exception.',
+      });
+    }
     return {
       ok: false,
       code: error.code || 'multimedia_processing_failed',
@@ -216,10 +231,36 @@ async function processSameInvocationMultimedia(content, options = {}) {
       deferred: true,
       message: error.message,
       admission,
+      reservationRetained: true,
     };
   } finally {
     try { removeJob(job.directory); } catch { /* ignore */ }
   }
+}
+
+function providerSubmissionAmbiguousOrSpent(prepared) {
+  if (!prepared) return false;
+  if (prepared.transcriptionSubmitted === true) return true;
+  const transcription = prepared.transcription || {};
+  if (transcription.submitted === true) return true;
+  if (transcription.code === 'submission_unknown' || transcription.code === 'timeout' || transcription.code === 'provider_failure') {
+    return true;
+  }
+  return false;
+}
+
+async function retainReservation(reservation, prepared, content, admission, note) {
+  if (!reservation || !reservation.reservationToken) return;
+  await consumeMultimediaAuthorization({
+    env: process.env,
+    reservationToken: reservation.reservationToken,
+    contentId: content._id || content.contentId,
+    platformContentId: content.platformContentId,
+    spentUsd: prepared && prepared.transcriptionSubmitted === true
+      ? (admission && admission.transcriptionUsd) || 0
+      : 0,
+    note,
+  });
 }
 
 async function releaseReservation(reservation, note) {
