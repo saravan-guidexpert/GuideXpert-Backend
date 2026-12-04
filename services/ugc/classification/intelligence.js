@@ -63,7 +63,7 @@ async function coverageFor(contentIds, associations = [], audience = null, platf
     classification: byContent.get(contentId) || null,
   }));
   const report = readGenreAnalytics({ items });
-  const pending = attempts.filter((row) => ['pending', 'awaiting_evidence', 'processing'].includes(row.status)).length;
+  const pending = attempts.filter((row) => ['pending', 'awaiting_evidence', 'processing', 'budget_blocked'].includes(row.status)).length;
   const reviewRequired = rows.filter((row) => row.reviewRequired || row.status === 'review_required' || row.reviewStatus === 'rejected').length;
   const sample = {
     content: ids.length,
@@ -298,8 +298,10 @@ async function readGenreWorkspace(filters = {}) {
   };
 }
 
+const QUEUE_READ_LIMIT = 200;
+
 async function readClassificationQueue() {
-  const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(50).lean();
+  const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(QUEUE_READ_LIMIT).lean();
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
   const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability publishedAt publishedAtAvailability durationSeconds lastSourceExecutionId').lean() : [];
@@ -312,6 +314,7 @@ async function readClassificationQueue() {
     openaiEnabled: false,
     geminiEnabled: false,
     confidenceReviewThreshold: 0.85,
+    limit: QUEUE_READ_LIMIT,
     items: attempts.map((attempt) => {
       const classification = byContent.get(String(attempt.contentId)) || null;
       const source = contentById.get(String(attempt.contentId));

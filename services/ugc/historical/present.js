@@ -140,8 +140,8 @@ function present(job, options = {}) {
     error: job.error && job.error.code ? { code: job.error.code, message: job.error.message } : null,
     cancelRequested: Boolean(job.cancelRequestedAt),
     classification: {
-      state: 'awaiting_historical_classification',
-      message: 'Historical posts are stored without AI classification. Classifying them needs its own bounded approval.',
+      state: 'queued',
+      message: 'Historical posts are stored first, then queued for video genre classification. The genre screen shows the status. Classification runs under the existing spend caps.',
     },
     createdAt: job.createdAt || null,
     updatedAt: job.updatedAt || null,

@@ -283,6 +283,29 @@ async function handleDispatchRequest(input = {}) {
       classification = { ok: false, code: (err && err.code) || 'classification_pass_failed' };
     }
   }
+  let historicalQueue = null;
+  try {
+    const { backfillHistoricalClassificationQueue, processQueuedHistoricalClassification } = require('../classification/historicalQueue');
+    const backfill = await backfillHistoricalClassificationQueue({ env, limit: 50 });
+    let processed = null;
+    if (!spentOnUpgrade && functionRemaining() > 8000 && multimediaEnabled) {
+      processed = await processQueuedHistoricalClassification({
+        env,
+        now,
+        remainingMs: functionRemaining(),
+        deadlineMs: Math.max(10000, functionRemaining() - 15000),
+        allowLiveProvider: mode.mode === 'production',
+      });
+    }
+    historicalQueue = {
+      ok: true,
+      queued: backfill.queued || 0,
+      processed: processed ? processed.processed || 0 : 0,
+      code: (processed && processed.code) || backfill.code || null,
+    };
+  } catch (err) {
+    historicalQueue = { ok: false, queued: 0, processed: 0, code: (err && err.code) || 'historical_queue_failed' };
+  }
   const advancedCode = advanced.results && advanced.results.length
     ? (advanced.results[0].code || advanced.results[0].status || 'advanced')
     : null;
@@ -331,6 +354,14 @@ async function handleDispatchRequest(input = {}) {
           processed: classification.processed || 0,
           liveSubmission: classification.liveSubmission || 'disabled',
           code: classification.code || null,
+        }
+        : null,
+      historicalQueue: historicalQueue
+        ? {
+          ok: historicalQueue.ok === true,
+          queued: historicalQueue.queued || 0,
+          processed: historicalQueue.processed || 0,
+          code: historicalQueue.code || null,
         }
         : null,
     },

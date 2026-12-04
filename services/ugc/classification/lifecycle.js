@@ -407,6 +407,19 @@ async function enqueueClassification(content, evidence, options = {}) {
     if (existingAttempt) {
       return reopenAttemptForMultimediaUpgrade(identity, evidence, existingAttempt, { ...options, upgradeGrant: gate.grant || null });
     }
+  } else if (options.historicalQueue === true && existingAttempt && !stored) {
+    const reusable = ['awaiting_evidence', 'budget_blocked', 'pending'].includes(existingAttempt.status)
+      && existingAttempt.submissionStarted !== true
+      && existingAttempt.ambiguous !== true;
+    if (reusable) {
+      const updated = await UgcClassificationAttempt.findOneAndUpdate(
+        { _id: existingAttempt._id, submissionStarted: { $ne: true }, status: existingAttempt.status },
+        { $set: { evidenceFingerprint: evidence.fingerprint, status: 'awaiting_evidence', failureReason: 'historical_video_queue' } },
+        { new: true }
+      ).lean();
+      if (updated) return { ok: true, attempt: updated, reused: true };
+    }
+    return { ok: true, duplicate: true, attempt: existingAttempt };
   } else {
     if (stored) {
       return { ok: true, duplicate: true, classification: stored, attempt: existingAttempt };
@@ -465,6 +478,7 @@ async function claimAttempt(options = {}) {
       status: { $in: ['pending', 'budget_blocked', 'provider_unavailable'] },
       ambiguous: { $ne: true },
       submissionStarted: { $ne: true },
+      failureReason: { $ne: 'historical_video_queue' },
       // An attempt reopened by an upgrade grant is only ever processed by that grant's own run.
       'upgrade.grantCode': { $in: [null] },
       ...(options.platform ? { platform: options.platform } : {}),

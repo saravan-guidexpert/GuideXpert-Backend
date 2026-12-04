@@ -361,7 +361,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
   });
 
-  test('collects every post in bounded batches, stores each once, and tags nothing for the classifier', async () => {
+  test('collects every post in bounded batches, stores each once, and queues each post for genre classification', async () => {
     const accountId = await verifiedAccount();
     const { approved } = await prepareAndApprove(accountId);
     assert.equal(approved.ok, true);
@@ -398,7 +398,11 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     const actual = (await UgcProviderExecution.find({}).lean()).reduce((total, row) => total + row.actualUsd, 0);
     assert.ok(Math.abs(stored.budget.spentUsd - actual) < 1e-9);
     assert.ok(stored.budget.spentUsd <= stored.authorization.maxAuthorizedUsd);
-    assert.equal(await UgcClassificationAttempt.countDocuments({}), 0);
+    const attempts = await UgcClassificationAttempt.find({}).lean();
+    assert.equal(attempts.length, 250);
+    assert.ok(attempts.every((row) => row.status === 'awaiting_evidence'));
+    assert.ok(attempts.every((row) => row.failureReason === 'historical_video_queue'));
+    assert.ok(attempts.every((row) => row.submissionStarted !== true && row.modelCalled !== true));
     const reread = await readHistoricalCollection(accountId);
     assert.equal(reread.collection.status, 'completed');
     assert.match(JSON.stringify(reread.collection.coverage), /fewer|matches|exhausted/i);
@@ -415,7 +419,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.ok(Math.abs(spent - (await job()).budget.spentUsd) < 1e-9);
   });
 
-  test('stores historical posts without media capture or classification eligibility, and leaves recurring content eligible', async () => {
+  test('stores historical posts without media capture, queues them for genre classification, and leaves recurring content eligible', async () => {
     const accountId = await verifiedAccount();
     await prepareAndApprove(accountId);
     await runToEnd();
@@ -423,7 +427,9 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.ok(sampleRun.result.content.length > 0);
     assert.ok(sampleRun.result.content.every((item) => item.mediaHandoffStatus === 'not_captured'));
     assert.ok(sampleRun.result.content.every((item) => !item.mediaHandoff || item.mediaHandoff.skipped === true));
-    assert.equal(await UgcClassificationAttempt.countDocuments({}), 0);
+    const queued = await UgcClassificationAttempt.find({}).lean();
+    assert.ok(queued.length > 0);
+    assert.ok(queued.every((row) => row.status === 'awaiting_evidence' && row.submissionStarted !== true && row.modelCalled !== true));
     const account = await UgcCreatorAccount.findById(accountId).lean();
     const normalized = await presentInstagramItem(
       { id: 'live-new-post', type: 'Image', ownerId: account.platformAccountId, ownerUsername: account.handle, caption: 'new', timestamp: new Date().toISOString(), url: 'https://www.instagram.com/p/live-new-post/' },
