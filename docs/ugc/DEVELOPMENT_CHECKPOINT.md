@@ -273,7 +273,7 @@ Code-level blockers for a functional UGC deploy on the existing Vercel productio
 
 **Local watcher handover (before cloud schedule):** stop `ugcLocalPilotWatch` / confirm no armed local process → set `UGC_WATCHER_HANDOVER=released` on Vercel only after local stop → enable schedule/dispatch flags. Local watcher refuses to arm when handover is `released`.
 
-Controlled testing defaults: `UGC_MAX_INFLUENCERS=2`, content limit 5, dispatch batch 1, `UGC_MULTIMEDIA_QUOTA=1`, AI comparison only on explicit user request with separate approval flags.
+Controlled testing defaults: `UGC_MAX_INFLUENCERS=3`, content limit 5, dispatch batch 1, `UGC_MULTIMEDIA_QUOTA=1`, AI comparison only on explicit user request with separate approval flags.
 
 Owner configures final Vercel env, pushes to `main`, and begins controlled functional testing. Do not commit/push from the agent session.
 
