@@ -87,6 +87,8 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
   tags: { type: [String], default: undefined },
   priority: { type: String, enum: ['low', 'normal', 'high'], default: 'normal' },
   managementNotes: { type: String, default: '', maxlength: 2000 },
+  // The operator's choice for the first collection. It is a preference only; it never starts or authorizes one.
+  initialCollectionMode: { type: String, enum: ['latest_five', 'historical', 'register_only'], default: 'latest_five' },
   onboardingStage: {
     type: String,
     enum: [

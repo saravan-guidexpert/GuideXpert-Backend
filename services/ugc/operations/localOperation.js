@@ -127,12 +127,15 @@ async function acceptLocalOperation(input = {}) {
   }
   const requestedUsd = scope === 'content' ? 0.4 : scope === 'full' ? 0.5 : 0.1;
   const day = await UgcBudgetDay.findOne({ dayKey: dayKey(now), provider: PRIMARY_ACTOR }).lean();
+  const { providerExposure } = require('../historical/service');
+  const combinedExposure = await providerExposure(now);
   const financial = evaluateFinancialReadiness({
     preflight: snapshot,
     expectedAccountId: snapshot.userId,
     requestedUsd,
     unresolvedExposureUsd: await unresolvedExposure(account),
     concurrentReservedUsd: day ? Number(day.reservedUsd || 0) : 0,
+    creditReservedUsd: combinedExposure.reservedUsd,
     concurrentExecutions: await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } }),
     limits: { maxOperationUsd: requestedUsd },
   });

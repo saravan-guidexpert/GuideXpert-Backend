@@ -9,6 +9,7 @@ const { attachOperatorGrants, decideOperation } = require('../services/ugc/opera
 const registration = require('../services/ugc/onboarding/registration');
 const execution = require('../services/ugc/onboarding/execute');
 const schedule = require('../services/ugc/onboarding/schedule');
+const historical = require('../services/ugc/historical/service');
 const { planSharedBudget } = require('../services/ugc/onboarding/budget');
 
 function buildOnboardingRouter() {
@@ -113,6 +114,54 @@ function buildOnboardingRouter() {
       enabled: body.enabled === true,
       paused: body.paused === true,
     }));
+  }));
+
+  // Historical collection. Reading and choosing never start a provider run. Approval only records a
+  // server-validated authorization; the dispatcher performs the bounded batches afterwards.
+  const HISTORICAL_STATUS = {
+    historical_collection_not_activated: 403,
+    emergency_disabled: 403,
+    confirmation_required: 400,
+    invalid_authorization: 400,
+    invalid_mode: 400,
+    ignored_client_budget: 400,
+    preflight_failed: 503,
+  };
+
+  function sendHistorical(res, result, status = 200) {
+    if (!result.ok && !result.status && HISTORICAL_STATUS[result.code]) {
+      return send(res, { ...result, status: HISTORICAL_STATUS[result.code] });
+    }
+    return send(res, result, status);
+  }
+
+  router.get('/:accountId/historical', gate, handle(async (req, res) => {
+    await permit(req, 'manage_creators');
+    sendHistorical(res, await historical.readHistoricalCollection(req.params.accountId));
+  }));
+
+  router.post('/:accountId/collection-mode', gate, handle(async (req, res) => {
+    const admin = await permit(req, 'manage_creators');
+    sendHistorical(res, await historical.setInitialCollectionMode(admin._id, req.params.accountId, (req.body || {}).mode));
+  }));
+
+  router.post('/:accountId/historical', gate, handle(async (req, res) => {
+    const admin = await permit(req, 'request_synchronization');
+    const body = req.body || {};
+    if (Object.keys(body).some((key) => key !== 'resume')) {
+      return sendHistorical(res, { ok: false, code: 'ignored_client_budget', message: 'Budget, credit and limits are assigned by the server, not the browser.' });
+    }
+    sendHistorical(res, await historical.prepareHistoricalCollection(admin._id, req.params.accountId, { resume: body.resume !== false }), 201);
+  }));
+
+  router.post('/:accountId/historical/approve', gate, handle(async (req, res) => {
+    const admin = await permit(req, 'request_synchronization');
+    sendHistorical(res, await historical.approveHistoricalCollection(admin._id, req.params.accountId, req.body || {}));
+  }));
+
+  router.post('/:accountId/historical/cancel', gate, handle(async (req, res) => {
+    const admin = await permit(req, 'request_synchronization');
+    sendHistorical(res, await historical.cancelHistoricalCollection(admin._id, req.params.accountId));
   }));
 
   router.get('/budget', gate, handle(async (req, res) => {

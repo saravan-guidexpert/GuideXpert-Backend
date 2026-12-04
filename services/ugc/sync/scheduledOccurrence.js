@@ -136,6 +136,7 @@ async function reserveOne(policy, input, now) {
     requestedUsd: PER_SYNC_USD,
     unresolvedExposureUsd: exposure.amountUsd,
     concurrentReservedUsd: input.concurrentReservedUsd,
+    creditReservedUsd: input.creditReservedUsd,
     concurrentExecutions: input.concurrentExecutions,
     limits: {
       maxOperationUsd: PER_SYNC_USD,
@@ -298,6 +299,7 @@ async function reserveTwiceDaily(policy, authorization, eligible, exposure, inpu
     requestedUsd: PER_SYNC_USD,
     unresolvedExposureUsd: exposure.amountUsd,
     concurrentReservedUsd: input.concurrentReservedUsd,
+    creditReservedUsd: input.creditReservedUsd,
     concurrentExecutions: input.concurrentExecutions,
     limits: dayLimits(authorization),
   });

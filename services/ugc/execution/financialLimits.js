@@ -41,6 +41,12 @@ function evaluateFinancialReadiness(input = {}) {
   }
   const reserved = Number.isFinite(input.concurrentReservedUsd) ? input.concurrentReservedUsd : null;
   if (reserved == null || reserved < 0) return failure('exposure_unverified', 'Concurrent reservations were not supplied.');
+  // Daily caps stay on this ledger. Free credit counts every ledger, so a historical reservation and a
+  // scheduled reservation cannot both spend the same remaining credit.
+  const creditReserved = Number.isFinite(input.creditReservedUsd) ? input.creditReservedUsd : reserved;
+  if (creditReserved < 0 || creditReserved + 1e-9 < reserved) {
+    return failure('exposure_unverified', 'Combined reservations were not supplied.');
+  }
   if (!Number.isInteger(input.concurrentExecutions) || input.concurrentExecutions < 0) {
     return failure('exposure_unverified', 'Concurrent execution count was not supplied.');
   }
@@ -54,7 +60,7 @@ function evaluateFinancialReadiness(input = {}) {
   if (input.concurrentExecutions >= limits.maxConcurrentExecutions) {
     return failure('concurrent_execution_limit', 'Another execution is already reserved.');
   }
-  const needed = money(input.unresolvedExposureUsd + reserved + input.requestedUsd + limits.minimumRemainingCreditUsd);
+  const needed = money(input.unresolvedExposureUsd + creditReserved + input.requestedUsd + limits.minimumRemainingCreditUsd);
   if (snapshot.remainingUsd + 1e-9 < needed) {
     return failure('insufficient_included_credit', 'Included credit does not cover exposure, this charge, and the remaining buffer.');
   }

@@ -98,6 +98,11 @@ async function presentInstagramItem(raw, provider, retrievedAt, source, options 
   const platformContentId = content.platformContentId && content.platformContentId.value
     ? content.platformContentId.value
     : provisionalId;
+  if (options && options.skipMediaHandoff === true) {
+    content.mediaHandoff = { skipped: true, reason: 'historical_collection' };
+    content.mediaHandoffStatus = 'not_captured';
+    return { ok: true, content };
+  }
   const captured = await captureMediaHandoffFromRaw(raw, {
     platform: 'instagram',
     platformContentId,

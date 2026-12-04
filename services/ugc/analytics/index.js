@@ -517,7 +517,12 @@ async function readContentLibrary(input) {
           languages,
           contentFormat: classification.contentFormat || null,
         }
-        : { availability: 'unavailable', reason: 'not_classified' },
+        : {
+          availability: 'unavailable',
+          // A historical import is not rejected or failed; it is waiting for its own bounded approval.
+          reason: item.content.collectionSource === 'historical_backfill' ? 'awaiting_historical_classification' : 'not_classified',
+        },
+      collectionSource: item.content.collectionSource || null,
     };
   });
   return {

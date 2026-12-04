@@ -33,6 +33,9 @@ const ugcContentSchema = new mongoose.Schema({
   firstDiscoveredAt: { type: Date, required: true },
   lastObservedAt: { type: Date, required: true },
   provider: { type: String, required: true, maxlength: 160 },
+  // How the item was first discovered. Only `historical_backfill` is written explicitly; every earlier or
+  // ordinary record keeps null. A historical import is never fed to the recurring classification pipeline.
+  collectionSource: { type: String, enum: ['historical_backfill', null], default: null },
   firstSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
   lastSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
   fieldAvailability: { type: mongoose.Schema.Types.Mixed, required: true },

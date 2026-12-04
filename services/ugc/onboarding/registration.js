@@ -383,12 +383,13 @@ async function readOnboardingStatus(accountId) {
   if (!mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
-  const [creator, policy, authorizations, synchronization, snapshots] = await Promise.all([
+  const [creator, policy, authorizations, synchronization, snapshots, historicalJob] = await Promise.all([
     loadCreator(account.creatorId),
     UgcSyncPolicy.findOne({ accountId: account._id }).lean(),
     UgcOperationalAuthorization.find({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
     UgcSynchronization.findOne({ accountId: account._id }).sort({ updatedAt: -1 }).select('status scope intent startedAt completedAt error').lean(),
     UgcAccountMetricSnapshot.countDocuments({ accountId: account._id }),
+    require('../../../models/UgcHistoricalCollection').findOne({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
   ]);
   const verification = authorizations.find((row) => String(row.authorizationKey || '').startsWith('verify-')) || null;
   const collection = authorizations.find((row) => String(row.authorizationKey || '').startsWith('collect-')) || null;
@@ -413,6 +414,8 @@ async function readOnboardingStatus(accountId) {
       username: account.handle || null,
     },
     baselineAvailable: account.onboardingStage === 'active' && snapshots > 0,
+    initialCollectionMode: account.initialCollectionMode || 'latest_five',
+    historical: historicalJob ? require('../historical/present').present(historicalJob) : null,
     recurringAuthorization: recurring ? { status: recurring.status, expiresAt: recurring.expiresAt } : { status: 'missing' },
     blockers,
   };
