@@ -300,6 +300,14 @@ async function readGenreWorkspace(filters = {}) {
 
 const QUEUE_READ_LIMIT = 200;
 
+function publicAttemptHistory(attempt) {
+  if (!Array.isArray(attempt.attemptHistory)) return [];
+  return attempt.attemptHistory.slice(-8).map((entry) => ({
+    status: entry && typeof entry.status === 'string' ? entry.status.slice(0, 40) : null,
+    at: entry && (entry.snapshotAt || entry.updatedAt || null),
+  })).filter((entry) => entry.status);
+}
+
 async function readClassificationQueue() {
   const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(QUEUE_READ_LIMIT).lean();
   const ids = attempts.map((row) => row.contentId);
@@ -366,6 +374,18 @@ async function readClassificationQueue() {
         caption,
         influencers: preview.influencers,
         locked: classification ? classification.locked === true : false,
+        createdAt: attempt.createdAt ? new Date(attempt.createdAt).toISOString() : null,
+        updatedAt: attempt.updatedAt ? new Date(attempt.updatedAt).toISOString() : null,
+        attemptCount: Number(attempt.attemptCount || 0),
+        failureReason: attempt.failureReason || null,
+        error: attempt.error && (attempt.error.code || attempt.error.message)
+          ? {
+            code: attempt.error.code || null,
+            message: attempt.error.message || null,
+            retryable: attempt.error.retryable === true,
+          }
+          : null,
+        attemptHistory: publicAttemptHistory(attempt),
       };
     }),
   };

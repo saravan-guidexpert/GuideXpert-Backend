@@ -817,6 +817,11 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
       assert.equal(serialized.includes('mediaHandoff'), false);
       assert.equal(queue.liveInference, 'disabled');
       assert.equal(queue.geminiEnabled, false);
+      assert.equal(typeof reelItem.createdAt, 'string');
+      assert.equal(typeof reelItem.updatedAt, 'string');
+      assert.equal(typeof reelItem.attemptCount, 'number');
+      assert.equal(Object.prototype.hasOwnProperty.call(reelItem, 'providerResponse'), false);
+      assert.equal(serialized.includes('providerResponse'), false);
       const classified = await runClassificationPass({
         limit: 1,
         provider: 'mock',
