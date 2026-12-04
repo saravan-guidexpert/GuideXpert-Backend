@@ -14,6 +14,7 @@ const { fingerprintResult } = require('./fingerprint');
 const SUPPORTED = new Set([
   'instagram_profile',
   'instagram_content',
+  'instagram_content_history',
   'youtube_channel',
   'youtube_uploads',
   'youtube_metadata',
@@ -44,6 +45,7 @@ function planFor(execution) {
   const content = Array.isArray(result.content) ? result.content : [];
   if (execution.operation === 'instagram_profile' && !profile) return failure('result_missing', 'The Instagram profile result is missing.');
   if (execution.operation === 'instagram_content' && content.length === 0) return failure('result_missing', 'The Instagram content result is missing.');
+  // A batch past the last post legitimately returns nothing; the collection worker records that as provider exhaustion.
   if (execution.operation === 'youtube_channel' && !profile) return failure('result_missing', 'The YouTube channel result is missing.');
   if (execution.operation === 'youtube_uploads' && content.length === 0) return failure('result_missing', 'The YouTube uploads result is missing.');
   if (execution.operation === 'youtube_metadata' && (!profile || content.length === 0)) {

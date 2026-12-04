@@ -20,6 +20,17 @@ async function noteIngestedContent(content, options = {}) {
   if (classificationWritesBlocked(env, options)) {
     return { ok: true, eligible: false, recorded: false, reason: 'persistent_validation_database', liveSubmission: 'disabled' };
   }
+  // Defense in depth: a historical import is never enrolled by the recurring pipeline, whichever caller reaches here.
+  if (content && content.collectionSource === 'historical_backfill') {
+    return {
+      ok: true,
+      eligible: false,
+      recorded: false,
+      reason: 'historical_import',
+      state: 'awaiting_historical_classification',
+      liveSubmission: 'disabled',
+    };
+  }
   if (!content || content.platform !== 'instagram') {
     return {
       ok: true,

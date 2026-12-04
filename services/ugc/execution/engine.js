@@ -22,10 +22,20 @@ function platformFor(operation) {
   return operation.startsWith('youtube_') ? 'youtube' : 'instagram';
 }
 
+const HISTORY_OPERATION = 'instagram_content_history';
+const HISTORY_LEDGER = `${PRIMARY_ACTOR}#historical`;
+const HISTORY_MAX_ITEMS = 100;
+
 function estimateFor(operation, request) {
   if (operation === 'instagram_profile') return estimateInstagramUsd('profile', 1);
-  if (operation === 'instagram_content') return estimateInstagramUsd('content', request.resultsLimit);
+  if (operation === 'instagram_content' || operation === HISTORY_OPERATION) return estimateInstagramUsd('content', request.resultsLimit);
   return 0;
+}
+
+// The daily ledger row. A historical batch has its own row so it never reserves against, or settles into,
+// the scheduled-synchronization allowance.
+function ledgerProviderOf(execution) {
+  return execution.ledgerProvider || execution.provider;
 }
 
 function quotaFor(operation) {
@@ -40,7 +50,8 @@ function sameIntent(existing, input) {
     && String(existing.accountId) === String(input.accountId)
     && existing.request.profileUrl === input.request.profileUrl
     && existing.maxApprovedUsd === input.maxApprovedUsd
-    && existing.request.resultsLimit === (input.request.resultsLimit || null);
+    && existing.request.resultsLimit === (input.request.resultsLimit || null)
+    && (existing.request.olderThanDate || null) === (input.request.olderThanDate || null);
 }
 
 function createExecutionEngine(options = {}) {
@@ -128,9 +139,39 @@ function createExecutionEngine(options = {}) {
       uploadsPlaylistId: input.uploadsPlaylistId || null,
       pageToken: input.pageToken || null,
       trackedAccountId: input.trackedAccountId || null,
+      olderThanDate: input.olderThanDate || null,
+      historicalCollectionId: input.historicalCollectionId || null,
+      historicalChunkIndex: Number.isInteger(input.historicalChunkIndex) ? input.historicalChunkIndex : null,
     };
     if (operation === 'instagram_content' && (!Number.isInteger(request.resultsLimit) || request.resultsLimit < 1 || request.resultsLimit > 5)) {
       return failure('budget_restriction', 'Content retrieval must request between 1 and 5 items.');
+    }
+    if (operation !== HISTORY_OPERATION && (request.historicalCollectionId || request.olderThanDate)) {
+      return failure('invalid_configuration', 'Only a historical batch may carry a historical checkpoint.');
+    }
+    if (operation === HISTORY_OPERATION) {
+      if (!Number.isInteger(request.resultsLimit) || request.resultsLimit < 1 || request.resultsLimit > HISTORY_MAX_ITEMS) {
+        return failure('budget_restriction', `A historical batch must request between 1 and ${HISTORY_MAX_ITEMS} items.`);
+      }
+      if (request.olderThanDate && !/^\d{4}-\d{2}-\d{2}$/.test(request.olderThanDate)) {
+        return failure('invalid_configuration', 'The historical checkpoint must be a calendar date.');
+      }
+      // A historical batch exists only while its own authorized job holds a matching reservation. This is what
+      // keeps the larger batch size away from every other caller.
+      const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
+      const job = request.historicalCollectionId && request.historicalChunkIndex != null
+        ? await UgcHistoricalCollection.findOne({
+          _id: request.historicalCollectionId,
+          accountId: account._id,
+          status: { $in: ['authorized', 'queued', 'collecting'] },
+          'currentChunk.index': request.historicalChunkIndex,
+        }).lean()
+        : null;
+      if (!job || !job.currentChunk || job.currentChunk.limit !== request.resultsLimit
+        || (job.currentChunk.olderThanDate || null) !== request.olderThanDate
+        || typeof input.maxApprovedUsd !== 'number' || input.maxApprovedUsd - job.currentChunk.capUsd > 1e-9) {
+        return failure('historical_authorization_required', 'A historical batch requires its own authorized collection and reservation.');
+      }
     }
     if ((operation === 'youtube_uploads') && !request.uploadsPlaylistId) {
       return failure('invalid_configuration', 'An uploads playlist id is required.');
@@ -153,6 +194,7 @@ function createExecutionEngine(options = {}) {
       estimatedUsd,
       maxApprovedUsd,
       estimatedQuotaUnits: quotaFor(operation),
+      ledgerProvider: operation === HISTORY_OPERATION ? HISTORY_LEDGER : null,
       request,
       createdBy: input.actorId,
       updatedBy: input.actorId,
@@ -272,13 +314,13 @@ function createExecutionEngine(options = {}) {
   async function ensureReserved(execution) {
     if (execution.budgetStatus === 'reserved') return { ok: true, execution };
     if (execution.budgetStatus !== 'none') return failure('budget_restriction', 'This execution is not waiting for a budget reservation.');
-    const existingHold = await budget.findExistingReservation(execution.provider, execution._id);
+    const existingHold = await budget.findExistingReservation(ledgerProviderOf(execution), execution._id);
     const dayKey = existingHold ? existingHold.dayKey : budget.dayKeyFrom(clock());
     const reserved = existingHold
       ? { ok: true, already: true, day: existingHold }
       : await budget.reserveExecution({
         dayKey,
-        provider: execution.provider,
+        provider: ledgerProviderOf(execution),
         executionId: execution._id,
         usd: execution.maxApprovedUsd,
         quota: execution.estimatedQuotaUnits,
@@ -385,7 +427,7 @@ function createExecutionEngine(options = {}) {
     if (execution.chargeState === 'known' && typeof execution.actualUsd === 'number') {
       const input = {
         dayKey: ledgerDay(execution),
-        provider: execution.provider,
+        provider: ledgerProviderOf(execution),
         executionId: execution._id,
         reservedUsd: execution.reservedUsd,
         actualUsd: execution.actualUsd,
@@ -395,7 +437,7 @@ function createExecutionEngine(options = {}) {
     }
     return budget.markChargeUnsettled({
       dayKey: ledgerDay(execution),
-      provider: execution.provider,
+      provider: ledgerProviderOf(execution),
       executionId: execution._id,
     });
   }
@@ -447,7 +489,7 @@ function createExecutionEngine(options = {}) {
     if (typeof knownUnits !== 'number') return execution;
     const accounted = await budget.accountQuota({
       dayKey: ledgerDay(execution),
-      provider: execution.provider,
+      provider: ledgerProviderOf(execution),
       executionId: execution._id,
       knownUnits,
     });
@@ -467,8 +509,11 @@ function createExecutionEngine(options = {}) {
       return { profile: presented.profile };
     }
     const content = [];
+    // A historical batch never captures temporary media. Without a handoff there is nothing for the
+    // multimedia classifier to pick up, so an import cannot start AI work.
+    const presentOptions = execution.operation === HISTORY_OPERATION ? { skipMediaHandoff: true } : {};
     for (const item of items) {
-      const presented = await presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId });
+      const presented = await presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId }, presentOptions);
       if (!presented.ok || !presented.content) continue;
       const ownerId = presented.content.platformAccountId.value;
       presented.content.collaboratorOwned = Boolean(execution.request.trackedAccountId)
@@ -570,9 +615,10 @@ function createExecutionEngine(options = {}) {
     const startedAt = monotonicNow();
     const bounded = await runBounded(execution, () => adapters.instagram.submitRun({
       profileUrl: execution.request.profileUrl,
-      mode: execution.operation === 'instagram_profile' ? 'profile' : 'content',
+      mode: execution.operation === 'instagram_profile' ? 'profile' : execution.operation === HISTORY_OPERATION ? 'history' : 'content',
       maxTotalChargeUsd: execution.maxApprovedUsd,
       resultsLimit: execution.request.resultsLimit,
+      olderThanDate: execution.request.olderThanDate || undefined,
       executionId: String(execution._id),
     }), startedAt);
     if (!bounded.ok && (bounded.code === 'stale_worker' || bounded.code === 'invocation_budget')) return bounded;
@@ -974,6 +1020,7 @@ function createExecutionEngine(options = {}) {
     markSubmissionIntent,
     submitExecution,
     pollDue,
+    pollExecution: pollOne,
     recoverInterrupted,
     resolveAmbiguous,
     readExecution,

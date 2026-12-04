@@ -20,6 +20,7 @@ const MODELS = [
   'UgcHistoricalUpgradeGrant',
   'UgcChargeRevision',
   'UgcProviderExecution',
+  'UgcHistoricalCollection',
   'UgcOperatorGrant',
   'UgcContent',
   'UgcCreatorAccount',

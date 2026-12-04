@@ -18,6 +18,9 @@ const STATUSES = [
 const OPERATIONS = [
   'instagram_profile',
   'instagram_content',
+  // One bounded batch of a separately authorized historical collection. It never shares the ordinary
+  // five-item content operation, its authorization, or its budget ledger.
+  'instagram_content_history',
   'youtube_channel',
   'youtube_uploads',
   'youtube_metadata',
@@ -56,6 +59,9 @@ const ugcProviderExecutionSchema = new mongoose.Schema({
     default: 'none',
   },
   budgetDayKey: { type: String, default: null, maxlength: 10 },
+  // When set, the daily ledger row is keyed by this value instead of `provider`, so a historical collection
+  // never reserves against or settles into the scheduled-synchronization allowance.
+  ledgerProvider: { type: String, default: null, maxlength: 160 },
   settlementPending: { type: Boolean, default: false },
   pendingStatus: { type: String, default: null, maxlength: 40 },
   leaseToken: { type: String, default: null, maxlength: 80 },
@@ -73,6 +79,9 @@ const ugcProviderExecutionSchema = new mongoose.Schema({
     uploadsPlaylistId: { type: String, default: null, maxlength: 80 },
     pageToken: { type: String, default: null, maxlength: 200 },
     trackedAccountId: { type: String, default: null, maxlength: 128 },
+    olderThanDate: { type: String, default: null, maxlength: 10 },
+    historicalCollectionId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    historicalChunkIndex: { type: Number, default: null },
   },
   result: { type: mongoose.Schema.Types.Mixed, default: null },
   error: {

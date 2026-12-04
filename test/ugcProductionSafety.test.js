@@ -28,6 +28,7 @@ const UGC_FLAGS = [
   'UGC_SCHEDULER_ENABLED',
   'UGC_DISPATCHER_ENABLED',
   'UGC_RETENTION_CLEANUP_ENABLED',
+  'UGC_HISTORICAL_COLLECTION_ENABLED',
   'UGC_LOCAL_EXECUTION',
   'VERCEL',
   'VERCEL_ENV',
@@ -102,6 +103,11 @@ const ROUTES = [
   ['POST', `/influencers/${ID}/verification`],
   ['POST', `/influencers/${ID}/collection`],
   ['POST', `/influencers/${ID}/schedule`],
+  ['GET', `/influencers/${ID}/historical`],
+  ['POST', `/influencers/${ID}/historical`],
+  ['POST', `/influencers/${ID}/historical/approve`],
+  ['POST', `/influencers/${ID}/historical/cancel`],
+  ['POST', `/influencers/${ID}/collection-mode`],
   ['GET', '/influencers/budget'],
 ];
 
@@ -334,7 +340,7 @@ describe('UGC production safety', { concurrency: 1 }, () => {
         UGC_AI_COMPARISON_MAX_USD: '0.01',
         UGC_DAILY_LIMIT_USD: '0.5',
         UGC_DAILY_QUOTA_UNITS: '0',
-        UGC_MAX_INFLUENCERS: '2',
+        UGC_MAX_INFLUENCERS: '3',
       };
       for (const line of example.split('\n')) {
         const match = /^(UGC_[A-Z_]+)=(.*)$/.exec(line.trim());

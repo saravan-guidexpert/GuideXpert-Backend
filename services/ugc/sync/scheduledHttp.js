@@ -48,6 +48,7 @@ async function trustedFinancial(mode, env, readPreflight) {
     preflight: result.snapshot,
     expectedAccountId: result.expectedAccountId || result.snapshot.userId,
     concurrentReservedUsd: result.concurrentReservedUsd,
+    creditReservedUsd: result.creditReservedUsd,
     concurrentExecutions: result.concurrentExecutions,
   };
 }
@@ -92,6 +93,8 @@ async function readProductionPreflight() {
   const dayKey = now.toISOString().slice(0, 10);
   const day = await UgcBudgetDay.findOne({ dayKey, provider: PRIMARY_ACTOR }).lean();
   const concurrentReservedUsd = day ? Number(day.reservedUsd || 0) : 0;
+  const { providerExposure } = require('../historical/service');
+  const exposure = await providerExposure(now);
   const concurrentExecutions = await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } });
 
   return {
@@ -99,6 +102,7 @@ async function readProductionPreflight() {
     snapshot,
     expectedAccountId: snapshot.userId,
     concurrentReservedUsd: Number.isFinite(concurrentReservedUsd) ? concurrentReservedUsd : 0,
+    creditReservedUsd: exposure.reservedUsd,
     concurrentExecutions: Number.isInteger(concurrentExecutions) ? concurrentExecutions : 0,
   };
 }
@@ -127,6 +131,7 @@ async function handleScheduleRequest(input = {}) {
     preflight: financial.preflight,
     expectedAccountId: financial.expectedAccountId,
     concurrentReservedUsd: financial.concurrentReservedUsd,
+    creditReservedUsd: financial.creditReservedUsd,
     concurrentExecutions: financial.concurrentExecutions,
     batchSize: 5,
   });
@@ -190,6 +195,7 @@ async function handleDispatchRequest(input = {}) {
       preflight: financial.preflight,
       expectedAccountId: financial.expectedAccountId,
       concurrentReservedUsd: financial.concurrentReservedUsd,
+      creditReservedUsd: financial.creditReservedUsd,
       concurrentExecutions: financial.concurrentExecutions,
       batchSize: 1,
     });
@@ -200,6 +206,35 @@ async function handleDispatchRequest(input = {}) {
     ? input.functionBudgetMs
     : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
   const functionRemaining = () => functionBudgetMs - (Date.now() - started);
+  // An approved historical collection advances one bounded batch at a time. It is off unless its own flag is
+  // set, runs after scheduled synchronization, and never changes what that synchronization does.
+  let historical = null;
+  const historicalEnabled = env.UGC_HISTORICAL_COLLECTION_ENABLED === 'true';
+  if (historicalEnabled) {
+    const historicalBudget = Math.min(25000, functionRemaining() - 15000);
+    if (historicalBudget >= 8000) {
+      try {
+        let historicalEngine = input.historicalEngine || (fixture && fixture.historicalEngine) || null;
+        if (!historicalEngine && mode.mode === 'production') {
+          const { createHistoricalExecutionEngine } = require('../historical/engine');
+          historicalEngine = createHistoricalExecutionEngine(env);
+        }
+        const { advanceHistoricalCollections } = require('../historical/worker');
+        historical = await advanceHistoricalCollections({
+          engine: historicalEngine || engine,
+          env,
+          now,
+          financial,
+          budgetMs: historicalBudget,
+          workerId: 'ugc-historical-dispatch',
+        });
+      } catch (err) {
+        historical = { ok: false, code: (err && err.code) || 'historical_dispatch_failed', processed: 0, results: [] };
+      }
+    } else {
+      historical = { ok: true, code: 'invocation_budget', processed: 0, results: [] };
+    }
+  }
   let multimedia = null;
   let historicalUpgrade = null;
   const multimediaEnabled = env.UGC_CLASSIFICATION_ENABLED === 'true' && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true';
@@ -262,6 +297,18 @@ async function handleDispatchRequest(input = {}) {
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,
+      ...(historicalEnabled
+        ? {
+          historicalCollection: historical
+            ? {
+              ok: historical.ok === true,
+              processed: historical.processed || 0,
+              code: historical.code || null,
+              results: (historical.results || []).map((row) => ({ outcome: row.outcome || null, status: row.status || null, code: row.code || null })),
+            }
+            : null,
+        }
+        : {}),
       historicalUpgrade: historicalUpgrade
         ? {
           ok: historicalUpgrade.ok === true,

@@ -9,6 +9,10 @@ const START_USD = 0.0005;
 const PROFILE_EVENT_USD = 0.000693;
 const POST_EVENT_USD = 0.000308;
 const MAX_CONTENT_ITEMS = 5;
+// A historical collection is a separately governed mode. The five-item rule above still applies to every
+// ordinary caller; only the historical mode may request a larger bounded batch.
+const MAX_HISTORY_ITEMS = 100;
+const OLDER_THAN_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function actorPathId(actorId) {
   return String(actorId).replace('/', '~');
@@ -41,6 +45,42 @@ function contentInput(profileUrl, resultsLimit) {
     includeNestedComments: false,
     includeRaw: false,
   };
+}
+
+/**
+ * One bounded batch of a historical collection. `onlyPostsOlderThan` is the only documented checkpoint the
+ * provider offers; it is a date, not an opaque cursor, so the caller overlaps by a day and de-duplicates.
+ */
+function historyInput(profileUrl, resultsLimit, olderThanDate) {
+  const input = {
+    directUrls: [profileUrl],
+    resultsType: 'posts',
+    resultsLimit,
+    // The first batch keeps pinned posts so they are collected once. Later batches skip them: a pinned post
+    // can be much older than the feed around it and must not move the date checkpoint.
+    skipPinnedPosts: Boolean(olderThanDate),
+    includeViews: false,
+    includeContacts: false,
+    includeNestedComments: false,
+    includeRaw: false,
+  };
+  if (olderThanDate) input.onlyPostsOlderThan = olderThanDate;
+  return input;
+}
+
+function readHistoryLimit(value) {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_HISTORY_ITEMS) {
+    throw providerError('budget_restriction', `A historical batch must request between 1 and ${MAX_HISTORY_ITEMS} items.`, { retryable: false });
+  }
+  return value;
+}
+
+function readOlderThan(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string' || !OLDER_THAN_DATE.test(value) || Number.isNaN(new Date(`${value}T00:00:00Z`).getTime())) {
+    throw providerError('invalid_input', 'The historical checkpoint must be a calendar date.', { retryable: false });
+  }
+  return value;
 }
 
 function readChargeCap(value) {
@@ -76,7 +116,8 @@ function isTimeout(err) {
 }
 
 function operationName(mode) {
-  return mode === 'profile' ? 'instagram_profile' : 'instagram_content';
+  if (mode === 'profile') return 'instagram_profile';
+  return mode === 'history' ? 'instagram_content_history' : 'instagram_content';
 }
 
 function rejectionError(response, mode) {
@@ -129,10 +170,16 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
     throw providerError('invalid_configuration', 'An Instagram transport is required.', { retryable: false });
   }
 
-  async function submitRun({ profileUrl, mode, maxTotalChargeUsd, resultsLimit, executionId }) {
-    const limit = mode === 'profile' ? 1 : readContentLimit(resultsLimit);
+  async function submitRun({ profileUrl, mode, maxTotalChargeUsd, resultsLimit, executionId, olderThanDate }) {
+    let limit;
+    if (mode === 'profile') limit = 1;
+    else if (mode === 'history') limit = readHistoryLimit(resultsLimit);
+    else limit = readContentLimit(resultsLimit);
     const cap = readChargeCap(maxTotalChargeUsd);
-    const input = mode === 'profile' ? profileInput(profileUrl) : contentInput(profileUrl, limit);
+    let input;
+    if (mode === 'profile') input = profileInput(profileUrl);
+    else if (mode === 'history') input = historyInput(profileUrl, limit, readOlderThan(olderThanDate));
+    else input = contentInput(profileUrl, limit);
     const headers = executionId ? { 'user-agent': `GuideXpertUGC/${executionId}` } : undefined;
     let response;
     try {
@@ -150,7 +197,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
           outcome: 'ambiguous_submission',
           retryable: false,
           runId: null,
-          estimatedUsd: estimateInstagramUsd(mode, limit),
+          estimatedUsd: estimateInstagramUsd(mode === 'history' ? 'content' : mode, limit),
           actualChargedUsd: null,
           submission: 'ambiguous',
         };
@@ -169,7 +216,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
       retryable: false,
       runId: data.id,
       datasetId: data.defaultDatasetId || null,
-      estimatedUsd: estimateInstagramUsd(mode, limit),
+      estimatedUsd: estimateInstagramUsd(mode === 'history' ? 'content' : mode, limit),
       actualChargedUsd: actualCharge(data),
       input,
     };
@@ -308,6 +355,11 @@ module.exports = {
   estimateInstagramUsd,
   profileInput,
   contentInput,
+  historyInput,
+  START_USD,
+  POST_EVENT_USD,
+  MAX_CONTENT_ITEMS,
+  MAX_HISTORY_ITEMS,
   createInstagramAdapter,
   createLiveInstagramAdapter,
 };

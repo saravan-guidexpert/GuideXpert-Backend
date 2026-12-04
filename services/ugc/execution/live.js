@@ -5,7 +5,7 @@ const { assertLiveProviderAllowed } = require('../providers/shared/execution');
 const { createLiveInstagramAdapter } = require('../providers/instagram/adapter');
 const { createExecutionEngine } = require('./engine');
 
-function createLiveExecutionEngine(env = process.env) {
+function createLiveExecutionEngine(env = process.env, overrides = {}) {
   assertLiveProviderAllowed(env);
   if (env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true' || env.UGC_GEMINI_BATCH_ENABLED === 'true') {
     throw providerError('provider_execution_disabled', 'YouTube derived analytics and Gemini stay disabled for this deploy.', {
@@ -21,7 +21,9 @@ function createLiveExecutionEngine(env = process.env) {
   const engine = createExecutionEngine({
     instagram,
     youtube: null,
-    dailyLimitUsd: Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0 ? dailyLimitUsd : 0.5,
+    dailyLimitUsd: Number.isFinite(overrides.dailyLimitUsd) && overrides.dailyLimitUsd > 0
+      ? overrides.dailyLimitUsd
+      : (Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0 ? dailyLimitUsd : 0.5),
     dailyQuotaUnits: Number.isFinite(dailyQuotaUnits) && dailyQuotaUnits >= 0 ? dailyQuotaUnits : 0,
     invocationBudgetMs: 55000,
   });

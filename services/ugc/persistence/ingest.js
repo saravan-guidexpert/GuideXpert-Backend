@@ -18,7 +18,8 @@ const { validateContent, validateProfile } = require('./validate');
 const { isUsablePermalink, validatePermalink } = require('../permalink');
 
 const PROFILE_OPERATIONS = new Set(['instagram_profile', 'youtube_channel', 'youtube_metadata']);
-const CONTENT_OPERATIONS = new Set(['instagram_content', 'youtube_uploads', 'youtube_metadata']);
+const CONTENT_OPERATIONS = new Set(['instagram_content', 'instagram_content_history', 'youtube_uploads', 'youtube_metadata']);
+const HISTORICAL_OPERATION = 'instagram_content_history';
 
 function failure(code, message) {
   return { ok: false, code, message };
@@ -217,6 +218,8 @@ async function persistContentItem(input) {
   if (!context.ok) return context;
   const validated = validateContent(input.content, context.account);
   if (!validated.ok) return validated;
+  // A historical import is tagged on first discovery and never enters the recurring classification pipeline.
+  const historical = context.execution.operation === HISTORICAL_OPERATION;
   const fields = {
     title: validated.title,
     caption: validated.caption,
@@ -253,6 +256,7 @@ async function persistContentItem(input) {
       firstDiscoveredAt: context.observedAt,
       lastObservedAt: context.observedAt,
       provider: input.content.provider,
+      collectionSource: historical ? 'historical_backfill' : null,
       firstSourceExecutionId: context.execution._id,
       lastSourceExecutionId: context.execution._id,
       fieldAvailability: availabilityMap({
@@ -307,11 +311,21 @@ async function persistContentItem(input) {
     ok: true,
     created: snapshot.created,
     replayed: !snapshot.created,
+    contentCreated: saved.created === true,
     content: saved.content,
     association: associated.association,
     snapshot: snapshot.snapshot,
   };
-  if (saved.content && saved.content.platform === 'instagram') {
+  if (historical || (saved.content && saved.content.collectionSource === 'historical_backfill')) {
+    result.classificationEligibility = {
+      ok: true,
+      eligible: false,
+      recorded: false,
+      reason: 'historical_import',
+      state: 'awaiting_historical_classification',
+      liveSubmission: 'disabled',
+    };
+  } else if (saved.content && saved.content.platform === 'instagram') {
     try {
       const { noteIngestedContent } = require('../classification/eligibility');
       result.classificationEligibility = await noteIngestedContent(saved.content);
