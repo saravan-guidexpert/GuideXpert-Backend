@@ -324,6 +324,15 @@ async function persistContentItem(input) {
       } catch (err) {
         result.classificationEligibility = { ok: false, eligible: false, recorded: false, code: 'eligibility_not_recorded', liveSubmission: 'disabled' };
       }
+    } else if (saved.content && saved.content.platform === 'instagram') {
+      // The post was stored before this collection (for example by a latest-posts fetch). Queueing is idempotent on
+      // content id, so a post that already has an attempt keeps it and a post that never got one joins the queue now.
+      try {
+        const { enqueueHistoricalClassification } = require('../classification/historicalQueue');
+        result.classificationEligibility = await enqueueHistoricalClassification(saved.content);
+      } catch (err) {
+        result.classificationEligibility = { ok: false, eligible: false, recorded: false, code: 'eligibility_not_recorded', liveSubmission: 'disabled' };
+      }
     } else {
       result.classificationEligibility = {
         ok: true,
