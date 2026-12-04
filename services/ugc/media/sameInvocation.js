@@ -44,7 +44,22 @@ async function processSameInvocationMultimedia(content, options = {}) {
   const authorizationCode = options.authorizationCode || null;
   // Ordinary synchronization must never start paid work for content that already has a classification or an
   // attempt. The owner-approved historical upgrade is the only path allowed to reopen one, and it carries its own grant.
-  if (options.multimediaUpgrade !== true) {
+  if (options.historicalQueue === true) {
+    const eligibility = await assessAutomaticEligibility(content);
+    const reusable = eligibility.code === 'attempt_already_recorded'
+      && ['awaiting_evidence', 'budget_blocked', 'pending'].includes(eligibility.state);
+    if (!eligibility.ok && !reusable) {
+      return {
+        ok: false,
+        code: eligibility.code,
+        processed: false,
+        skipped: true,
+        duplicate: eligibility.code !== 'unsupported_content_type' && eligibility.code !== 'not_instagram_content',
+        paid: false,
+        providerRequests: 0,
+      };
+    }
+  } else if (options.multimediaUpgrade !== true) {
     const eligibility = await assessAutomaticEligibility(content);
     if (!eligibility.ok) {
       return {
@@ -260,6 +275,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       env,
       approvedValidationWrite: true,
       multimediaUpgrade: options.multimediaUpgrade === true,
+      historicalQueue: options.historicalQueue === true,
       upgradeReason: options.upgradeReason || null,
       authorizationCode: options.authorizationCode || null,
       upgradeGrantCode: options.upgradeGrantCode || null,
@@ -288,7 +304,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       };
     }
 
-    if (enqueued.duplicate === true && options.multimediaUpgrade !== true) {
+    if (enqueued.duplicate === true && options.multimediaUpgrade !== true && enqueued.reused !== true) {
       if (claimed.claimToken) {
         await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
       } else {
@@ -558,7 +574,7 @@ async function claimSpecificAttempt(attempt) {
   return UgcClassificationAttempt.findOneAndUpdate(
     {
       _id: attempt._id,
-      status: { $in: ['pending', 'budget_blocked', 'provider_unavailable'] },
+      status: { $in: ['pending', 'awaiting_evidence', 'budget_blocked', 'provider_unavailable'] },
       ambiguous: { $ne: true },
       submissionStarted: { $ne: true },
     },

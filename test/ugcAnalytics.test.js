@@ -11,6 +11,8 @@ const UgcContent = require('../models/UgcContent');
 const UgcContentAssociation = require('../models/UgcContentAssociation');
 const UgcAccountMetricSnapshot = require('../models/UgcAccountMetricSnapshot');
 const UgcContentMetricSnapshot = require('../models/UgcContentMetricSnapshot');
+const UgcContentClassification = require('../models/UgcContentClassification');
+const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
 const UgcBudgetDay = require('../models/UgcBudgetDay');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
 const { readAccountAnalytics, readAccountContent, readContentAnalytics, readCreatorAnalytics } = require('../services/ugc/analytics');
@@ -173,6 +175,7 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
       ['post-d', 'carousel', null, 120, 7, 'missing', '2026-03-14T16:34:18.000Z'],
       ['reel-a', 'reel', 29.133, 432, 10, 14879, '2026-06-29T13:18:34.000Z'],
     ];
+    let reel = null;
     for (const [id, type, duration, likes, comments, views, publishedAt] of posts) {
       const item = await content('instagram', id, {
         contentType: type,
@@ -182,6 +185,7 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
         durationSeconds: duration == null ? metric('missing') : metric('present', duration),
         caption: 'caption',
       });
+      if (id === 'reel-a') reel = item;
       await link(row, item, id === 'reel-a' ? 'collaborator' : 'owned', id === 'reel-a' ? 'owner_id_differs_from_tracked_account' : 'owner_id_matches_tracked_account');
       await observation(row, item, '2026-11-30T16:14:07.038Z', {
         likes: metric('present', likes),
@@ -189,6 +193,42 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
         views: views === 'missing' ? metric('missing') : metric('present', views),
       });
     }
+    const attempt = await UgcClassificationAttempt.create({
+      idempotencyKey: `content:${reel._id}`,
+      contentId: reel._id,
+      platform: 'instagram',
+      platformContentId: 'reel-a',
+      evidenceFingerprint: 'stored-1',
+      taxonomyVersion: 'ugc-genres-1',
+      promptVersion: 'ugc-genre-prompt-1',
+      modelId: 'stored-model',
+      status: 'classified',
+      maxAttempts: 1,
+    });
+    await UgcContentClassification.create({
+      contentId: reel._id,
+      platform: 'instagram',
+      platformContentId: 'reel-a',
+      version: 1,
+      active: true,
+      locked: false,
+      primaryGenre: 'education_learning',
+      presentationStyle: 'explainer',
+      promotionalIntent: 'none',
+      evidenceMode: 'metadata_only',
+      evidenceFingerprint: 'stored-1',
+      modelId: 'stored-model',
+      taxonomyVersion: 'ugc-genres-1',
+      promptVersion: 'ugc-genre-prompt-1',
+      classifiedAt: NOW,
+      explanation: 'Stored classification.',
+      contentTitle: 'JEE mock test',
+      topics: ['jee'],
+      status: 'classified',
+      reviewStatus: 'unreviewed',
+      modelOutput: { status: 'classified' },
+      sourceAttemptId: attempt._id,
+    });
     const report = await read(row);
     assert.equal(report.ok, true);
     assert.equal(report.contractVersion, 1);
@@ -222,6 +262,11 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(report.posting.label, 'observed_sample');
     assert.equal(report.posting.historyComplete, false);
     assert.equal(report.performance.topPerforming.items[0].platformContentId, 'reel-a');
+    assert.equal(report.performance.topPerforming.items[0].classification.availability, 'present');
+    assert.equal(report.performance.topPerforming.items[0].classification.primaryGenre, 'education_learning');
+    assert.equal(report.performance.topPerforming.items[0].classification.contentTitle, 'JEE mock test');
+    assert.equal(report.content.items.find((item) => item.platformContentId === 'reel-a').classification.status, 'classified');
+    assert.equal(report.content.items.find((item) => item.platformContentId === 'post-a').classification.reason, 'not_classified');
     const owned = await read(row, { ownership: 'owned' });
     assert.equal(owned.performance.likes.sum, 422);
     assert.equal(owned.accountOverview.collected.collaboratorAssociated, 0);

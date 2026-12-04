@@ -218,7 +218,7 @@ async function persistContentItem(input) {
   if (!context.ok) return context;
   const validated = validateContent(input.content, context.account);
   if (!validated.ok) return validated;
-  // A historical import is tagged on first discovery and never enters the recurring classification pipeline.
+  // A historical import is tagged on first discovery. It is queued for video classification and is not caption-classified here.
   const historical = context.execution.operation === HISTORICAL_OPERATION;
   const fields = {
     title: validated.title,
@@ -317,14 +317,23 @@ async function persistContentItem(input) {
     snapshot: snapshot.snapshot,
   };
   if (historical || (saved.content && saved.content.collectionSource === 'historical_backfill')) {
-    result.classificationEligibility = {
-      ok: true,
-      eligible: false,
-      recorded: false,
-      reason: 'historical_import',
-      state: 'awaiting_historical_classification',
-      liveSubmission: 'disabled',
-    };
+    if (saved.created === true && saved.content) {
+      try {
+        const { enqueueHistoricalClassification } = require('../classification/historicalQueue');
+        result.classificationEligibility = await enqueueHistoricalClassification(saved.content);
+      } catch (err) {
+        result.classificationEligibility = { ok: false, eligible: false, recorded: false, code: 'eligibility_not_recorded', liveSubmission: 'disabled' };
+      }
+    } else {
+      result.classificationEligibility = {
+        ok: true,
+        eligible: false,
+        recorded: false,
+        reason: 'historical_video_queue',
+        state: 'queued',
+        liveSubmission: 'disabled',
+      };
+    }
   } else if (saved.content && saved.content.platform === 'instagram') {
     try {
       const { noteIngestedContent } = require('../classification/eligibility');

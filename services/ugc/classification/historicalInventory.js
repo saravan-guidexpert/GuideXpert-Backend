@@ -37,7 +37,7 @@ function categorizeContent({ content, classification, attempt, handoffReady }) {
   else if (flags.humanReviewed) category = 'human_reviewed';
   else if (classification && (classification.status === 'classified' || classification.status === 'review_required')) category = 'classified';
   else if (classification && classification.status === 'insufficient_evidence') category = flags.priorPaidAttempt ? 'paid_insufficient' : 'metadata_only_insufficient';
-  else if (attempt && FAILED_ATTEMPT_STATUSES.has(attempt.status)) category = 'failed';
+  else if (attempt && (attempt.status === 'pending' || attempt.status === 'awaiting_evidence' || attempt.status === 'processing' || attempt.status === 'budget_blocked')) category = 'queued';
   else if (attempt) category = 'failed';
   else category = flags.mediaReady ? 'unclassified_media_ready' : 'unclassified_missing_media';
   // An item may only enter a bounded backfill if it has never been submitted. Anything with a prior paid

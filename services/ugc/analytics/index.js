@@ -20,6 +20,80 @@ function failure(code, message) {
   return { ok: false, code, message };
 }
 
+function classificationView(row, collectionSource, attempt) {
+  if (!row) {
+    if (attempt && (attempt.status === 'pending' || attempt.status === 'awaiting_evidence')) {
+      return { availability: 'unavailable', reason: 'queued', status: 'queued' };
+    }
+    if (attempt && attempt.status === 'processing') {
+      return { availability: 'unavailable', reason: 'classifying', status: 'processing' };
+    }
+    if (attempt && attempt.status === 'budget_blocked') {
+      return { availability: 'unavailable', reason: 'budget_blocked', status: 'budget_blocked' };
+    }
+    return {
+      availability: 'unavailable',
+      // A historical import is not rejected or failed; it is waiting to join the video classification queue.
+      reason: collectionSource === 'historical_backfill' ? 'awaiting_historical_classification' : 'not_classified',
+    };
+  }
+  const languages = Array.isArray(row.languages) && row.languages.length
+    ? row.languages
+    : (row.language ? [row.language] : []);
+  return {
+    availability: 'present',
+    status: row.status,
+    reviewStatus: row.reviewStatus,
+    primaryGenre: row.primaryGenre,
+    secondaryGenres: row.secondaryGenres || [],
+    detailedGenre: row.detailedGenre || null,
+    contentTitle: row.contentTitle || null,
+    contentIntent: row.contentIntent || null,
+    topics: row.topics || [],
+    language: row.language || (languages[0] || null),
+    languages,
+    contentFormat: row.contentFormat || null,
+  };
+}
+
+async function attachStoredClassifications(report, rawItems) {
+  if (!report) return report;
+  const top = report.performance && report.performance.topPerforming && Array.isArray(report.performance.topPerforming.items)
+    ? report.performance.topPerforming.items
+    : [];
+  const listed = report.content && Array.isArray(report.content.items) ? report.content.items : [];
+  const ids = [...new Set([...top, ...listed].map((card) => card && card.contentId).filter(Boolean))];
+  const UgcContentClassification = require('../../../models/UgcContentClassification');
+  const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
+  const [rows, attempts] = await Promise.all([
+    ids.length ? UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [],
+    ids.length ? UgcClassificationAttempt.find({ contentId: { $in: ids } }).select('contentId status').lean() : [],
+  ]);
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  const attemptByContent = new Map(attempts.map((row) => [String(row.contentId), row]));
+  const sourceByContent = new Map((rawItems || []).map((item) => [String(item.content._id), item.content.collectionSource || null]));
+  const stamp = (card) => ({
+    ...card,
+    classification: classificationView(
+      byContent.get(String(card.contentId)) || null,
+      sourceByContent.get(String(card.contentId)),
+      attemptByContent.get(String(card.contentId)) || null
+    ),
+  });
+  return {
+    ...report,
+    performance: report.performance && report.performance.topPerforming && Array.isArray(report.performance.topPerforming.items)
+      ? {
+        ...report.performance,
+        topPerforming: { ...report.performance.topPerforming, items: top.map(stamp) },
+      }
+      : report.performance,
+    content: report.content && Array.isArray(report.content.items)
+      ? { ...report.content, items: listed.map(stamp) }
+      : report.content,
+  };
+}
+
 async function genreAttachment(kind, id) {
   try {
     const intelligence = require('../classification/intelligence');
@@ -111,8 +185,9 @@ async function readAccountAnalytics(input) {
   const built = buildReport(bundle, bundle.items, normalized.query);
   const visible = normalized.query.operational ? restrictYouTubeIdentity(built) : built;
   const report = normalized.query.operational ? restrictYouTubeReport(visible, normalized.query.capabilities) : visible;
+  const stamped = await attachStoredClassifications(report, bundle.items);
   const genres = await genreAttachment('account', account._id);
-  return { ok: true, contractVersion: CONTRACT_VERSION, ...report, genres, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
+  return { ok: true, contractVersion: CONTRACT_VERSION, ...stamped, genres, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
 }
 
 async function readCreatorAnalytics(input) {
@@ -124,7 +199,7 @@ async function readCreatorAnalytics(input) {
   const found = await activeAccounts(creator._id, normalized.query.platform);
   const bundle = await loadBundle(found.accounts, creator, normalized.query);
   const unique = dedupe(bundle.items);
-  const accounts = found.accounts.map((account) => {
+  const accounts = await Promise.all(found.accounts.map(async (account) => {
     const items = bundle.items.filter((item) => String(item.association.accountId) === String(account._id));
     const accountSnapshots = bundle.accountSnapshots.filter((snapshot) => String(snapshot.accountId) === String(account._id));
     const accountKey = String(account._id);
@@ -136,9 +211,11 @@ async function readCreatorAnalytics(input) {
       matchedCount: bundle.matchedCountByAccount[accountKey] || 0,
       excludedWithoutObservation: bundle.excludedWithoutObservationByAccount[accountKey] || 0,
     }, items, normalized.query);
-    if (!normalized.query.operational) return built;
-    return restrictYouTubeReport(restrictYouTubeIdentity(built), normalized.query.capabilities);
-  });
+    const visible = normalized.query.operational
+      ? restrictYouTubeReport(restrictYouTubeIdentity(built), normalized.query.capabilities)
+      : built;
+    return attachStoredClassifications(visible, items);
+  }));
   const creatorGenres = await genreAttachment('creator', creator._id);
   const accountsWithGenres = [];
   for (const built of accounts) {
@@ -424,10 +501,13 @@ async function readContentLibrary(input) {
   let items = preferAssociation(bundle.items).filter((item) => textMatch(item, needleText));
   const contentIds = items.map((item) => item.content._id);
   const UgcContentClassification = require('../../../models/UgcContentClassification');
-  const classifications = contentIds.length
-    ? await UgcContentClassification.find({ contentId: { $in: contentIds }, active: true }).lean()
-    : [];
+  const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
+  const [classifications, attempts] = await Promise.all([
+    contentIds.length ? UgcContentClassification.find({ contentId: { $in: contentIds }, active: true }).lean() : [],
+    contentIds.length ? UgcClassificationAttempt.find({ contentId: { $in: contentIds } }).select('contentId status').lean() : [],
+  ]);
   const classificationByContent = new Map(classifications.map((row) => [String(row.contentId), row]));
+  const attemptByContent = new Map(attempts.map((row) => [String(row.contentId), row]));
   const primaryGenre = input && input.primaryGenre ? String(input.primaryGenre) : null;
   const secondaryGenre = input && input.secondaryGenre ? String(input.secondaryGenre) : null;
   const topic = input && input.topic ? String(input.topic).trim().toLowerCase() : null;
@@ -517,11 +597,7 @@ async function readContentLibrary(input) {
           languages,
           contentFormat: classification.contentFormat || null,
         }
-        : {
-          availability: 'unavailable',
-          // A historical import is not rejected or failed; it is waiting for its own bounded approval.
-          reason: item.content.collectionSource === 'historical_backfill' ? 'awaiting_historical_classification' : 'not_classified',
-        },
+        : classificationView(null, item.content.collectionSource, attemptByContent.get(card.contentId) || null),
       collectionSource: item.content.collectionSource || null,
     };
   });
