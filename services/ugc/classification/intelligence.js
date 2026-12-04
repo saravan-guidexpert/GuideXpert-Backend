@@ -309,7 +309,16 @@ function publicAttemptHistory(attempt) {
 }
 
 async function readClassificationQueue() {
-  const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(QUEUE_READ_LIMIT).lean();
+  // Newest first, so posts queued most recently are never the ones cut off by the read limit.
+  const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: -1, _id: -1 }).limit(QUEUE_READ_LIMIT).lean();
+  const totalAttempts = await UgcClassificationAttempt.countDocuments({});
+  // Stored historical Instagram posts that do not have an attempt yet. The dispatcher queues them in bounded batches.
+  const attemptedContent = await UgcClassificationAttempt.distinct('contentId');
+  const awaitingQueue = await UgcContent.countDocuments({
+    collectionSource: 'historical_backfill',
+    platform: 'instagram',
+    _id: { $nin: attemptedContent },
+  });
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
   const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability publishedAt publishedAtAvailability durationSeconds lastSourceExecutionId').lean() : [];
@@ -323,6 +332,9 @@ async function readClassificationQueue() {
     geminiEnabled: false,
     confidenceReviewThreshold: 0.85,
     limit: QUEUE_READ_LIMIT,
+    total: totalAttempts,
+    truncated: totalAttempts > attempts.length,
+    awaitingQueue,
     items: attempts.map((attempt) => {
       const classification = byContent.get(String(attempt.contentId)) || null;
       const source = contentById.get(String(attempt.contentId));

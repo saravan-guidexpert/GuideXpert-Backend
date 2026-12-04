@@ -690,6 +690,27 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(reread.collection.progress.newlyStored, 0);
   });
 
+  test('a post stored earlier without a queue attempt joins the genre queue when a historical collection finds it again', async () => {
+    const accountId = await verifiedAccount({ posts: 12 });
+    buildEngine(makeFeed(12));
+    await prepareAndApprove(accountId);
+    await runToEnd();
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), 12);
+    // Simulate posts stored by an earlier fetch: stored, tagged as ordinary content, and never queued.
+    await UgcClassificationAttempt.deleteMany({});
+    await UgcContent.updateMany({}, { $set: { collectionSource: null } });
+    await UgcCreatorAccount.updateOne({ _id: accountId }, { $set: { initialCollectionMode: 'historical' } });
+    buildEngine(makeFeed(12));
+    await prepareAndApprove(accountId);
+    await runToEnd();
+    const second = await job();
+    assert.equal(second.progress.newlyStored, 0);
+    assert.equal(second.progress.previouslyExisting, 12);
+    const attempts = await UgcClassificationAttempt.find({}).lean();
+    assert.equal(attempts.length, 12);
+    assert.ok(attempts.every((row) => row.status === 'awaiting_evidence' && row.submissionStarted !== true && row.modelCalled !== true));
+  });
+
   test('keeps every post when several share a day, and stops incomplete when one day holds more than a batch', async () => {
     const shared = makeFeed(8, { sameInstant: true });
     const older = makeFeed(4).map((item, index) => ({ ...item, id: `older-${index}`, timestamp: new Date(START - 10 * DAY).toISOString(), url: `https://www.instagram.com/p/older-${index}/` }));
