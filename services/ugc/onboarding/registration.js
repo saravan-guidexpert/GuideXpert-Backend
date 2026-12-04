@@ -112,13 +112,6 @@ async function registerInfluencer(actorId, input = {}) {
   if (input.priority != null && !PRIORITIES.has(input.priority)) return failure('invalid_request', 'Priority is not valid.');
   const blocked = refuseProtected(parsed.identity.handle);
   if (blocked) return blocked;
-  const maxInfluencers = Number(process.env.UGC_MAX_INFLUENCERS);
-  if (Number.isFinite(maxInfluencers) && maxInfluencers > 0) {
-    const activeCount = await UgcCreatorAccount.countDocuments({ platform: 'instagram', status: 'active' });
-    if (activeCount >= maxInfluencers) {
-      return failure('influencer_cap', `Controlled testing allows at most ${maxInfluencers} active Instagram influencers.`);
-    }
-  }
 
   let creator;
   if (input.creatorId) {

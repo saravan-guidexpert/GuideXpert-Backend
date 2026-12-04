@@ -194,6 +194,13 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(created.providerRequests, 0);
     const duplicate = await registerInfluencer(operator._id, { identity: 'https://instagram.com/new.creator' });
     assert.equal(duplicate.code, 'duplicate_account');
+    const previousCap = process.env.UGC_MAX_INFLUENCERS;
+    process.env.UGC_MAX_INFLUENCERS = '1';
+    const another = await registerInfluencer(operator._id, { identity: 'sripavantejb', displayName: 'TEJA' });
+    if (previousCap == null) delete process.env.UGC_MAX_INFLUENCERS;
+    else process.env.UGC_MAX_INFLUENCERS = previousCap;
+    assert.equal(another.ok, true, another.code);
+    assert.notEqual(another.code, 'influencer_cap');
     const schedule = await configureSchedule(operator._id, created.account.id, { cadence: 'twice_daily_ist', enabled: true });
     assert.equal(schedule.code, 'identity_unverified');
     const preference = await configureSchedule(operator._id, created.account.id, { cadence: 'twice_daily_ist', enabled: false });
