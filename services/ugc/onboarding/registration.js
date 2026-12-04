@@ -412,7 +412,7 @@ async function readOnboardingStatus(accountId) {
       platformAccountId: account.platformAccountId || null,
       username: account.handle || null,
     },
-    baselineAvailable: snapshots > 0,
+    baselineAvailable: account.onboardingStage === 'active' && snapshots > 0,
     recurringAuthorization: recurring ? { status: recurring.status, expiresAt: recurring.expiresAt } : { status: 'missing' },
     blockers,
   };
