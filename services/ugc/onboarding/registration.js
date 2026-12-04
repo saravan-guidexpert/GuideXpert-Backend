@@ -9,6 +9,7 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcOperationalAuthorization = require('../../../models/UgcOperationalAuthorization');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
+const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { describeCollectionAdmission } = require('./budget');
 const { parseInstagramIdentity } = require('./identity');
@@ -84,6 +85,7 @@ function present(account, creator, policy, facts = {}) {
     providerReportedPostsAvailable: providerReportedPosts != null,
     collectedContent: Number.isInteger(facts.collectedContent) ? facts.collectedContent : 0,
     latestCollectionStatus: facts.latestCollectionStatus || (pilotProtected ? 'recurring_pilot' : 'not_started'),
+    historicalCollection: facts.historicalCollection || null,
     automaticSynchronization: policy && policy.enabled === true ? (policy.paused ? 'paused' : 'enabled') : 'disabled',
     cadence: policy ? policy.cadence || null : null,
     lastSuccessfulSynchronization: facts.lastSuccessfulSynchronization || (policy ? policy.lastSucceededAt || null : null),
@@ -282,6 +284,20 @@ async function collectionAdmission(now) {
   });
 }
 
+function historicalSummary(row) {
+  if (!row || typeof row.status !== 'string') return null;
+  const stored = Number.isInteger(row.stored) ? row.stored : 0;
+  const reported = Number.isInteger(row.reported) ? row.reported : null;
+  const message = typeof row.message === 'string' ? row.message.slice(0, 160) : '';
+  return {
+    status: row.status,
+    stored,
+    reported,
+    message,
+    updatedAt: row.updatedAt || null,
+  };
+}
+
 async function listInfluencers(query = {}) {
   const page = query.page == null ? 1 : Number(query.page);
   const limit = query.limit == null ? 20 : Number(query.limit);
@@ -304,7 +320,7 @@ async function listInfluencers(query = {}) {
   const now = new Date();
   const accounts = await UgcCreatorAccount.find({ platform: 'instagram' }).limit(500).lean();
   const ids = accounts.map((row) => row._id);
-  const [creators, policies, snapshots, collectedRows, syncs, admission] = await Promise.all([
+  const [creators, policies, snapshots, collectedRows, syncs, historicalRows, admission] = await Promise.all([
     UgcCreator.find({ _id: { $in: accounts.map((row) => row.creatorId) } }).lean(),
     UgcSyncPolicy.find({ accountId: { $in: ids } }).lean(),
     ids.length ? UgcAccountMetricSnapshot.aggregate([
@@ -321,6 +337,18 @@ async function listInfluencers(query = {}) {
       { $sort: { updatedAt: -1 } },
       { $group: { _id: '$accountId', status: { $first: '$status' }, completedAt: { $first: '$completedAt' } } },
     ]) : [],
+    ids.length ? UgcHistoricalCollection.aggregate([
+      { $match: { accountId: { $in: ids } } },
+      { $sort: { updatedAt: -1 } },
+      { $group: {
+        _id: '$accountId',
+        status: { $first: '$status' },
+        reported: { $first: '$providerReportedPosts' },
+        stored: { $first: '$progress.retrievedUnique' },
+        message: { $first: '$error.message' },
+        updatedAt: { $first: '$updatedAt' },
+      } },
+    ]) : [],
     collectionAdmission(now),
   ]);
   const creatorById = new Map(creators.map((row) => [String(row._id), row]));
@@ -328,6 +356,7 @@ async function listInfluencers(query = {}) {
   const snapshotByAccount = new Map(snapshots.map((row) => [String(row._id), row]));
   const collectedByAccount = new Map(collectedRows.map((row) => [String(row._id), row.count]));
   const syncByAccount = new Map(syncs.map((row) => [String(row._id), row]));
+  const historicalByAccount = new Map(historicalRows.map((row) => [String(row._id), row]));
   const presented = accounts.map((row) => {
     const snapshot = snapshotByAccount.get(String(row._id));
     const sync = syncByAccount.get(String(row._id));
@@ -341,6 +370,7 @@ async function listInfluencers(query = {}) {
       providerReportedPosts: snapshot ? metricValue(snapshot.contentCount) : null,
       collectedContent: collected,
       latestCollectionStatus: collectionStatus(row, sync, collected),
+      historicalCollection: historicalSummary(historicalByAccount.get(String(row._id))),
       lastSuccessfulSynchronization: succeeded,
       nextEligibleSynchronization: policy && policy.nextEligibleAt
         ? policy.nextEligibleAt
