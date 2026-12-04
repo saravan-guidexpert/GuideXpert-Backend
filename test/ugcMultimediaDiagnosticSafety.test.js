@@ -166,6 +166,31 @@ describe('UGC multimedia diagnostic and authorization safety', { timeout: 120000
     assert.equal(status.status, 'consumed');
   });
 
+  test('ambiguous provider submission retains reservation instead of releasing it', async () => {
+    await UgcMultimediaAuthorization.deleteMany({});
+    await prepareProductionMultimediaAuthorization({ retireLocal: false, env: ENV });
+    await activateMultimediaAuthorization({ explicitOwnerApproval: true, note: 'ambiguous-test' });
+    const reserved = await reserveMultimediaAuthorization({ platformContentId: 'ambiguous-reel' });
+    assert.equal(reserved.ok, true);
+
+    // Simulate post-submission failure handling: consume/retain rather than release.
+    const retained = await consumeMultimediaAuthorization({
+      reservationToken: reserved.reservationToken,
+      platformContentId: 'ambiguous-reel',
+      spentUsd: 0,
+      note: 'Retained after ambiguous provider submission.',
+    });
+    assert.equal(retained.ok, true);
+    assert.equal(retained.authorization.status, 'consumed');
+
+    const again = await reserveMultimediaAuthorization({ platformContentId: 'ambiguous-reel-2' });
+    assert.equal(again.ok, false);
+
+    const status = await readMultimediaAuthorizationStatus({ env: ENV });
+    assert.equal(status.status, 'consumed');
+    assert.equal(status.executable, false);
+  });
+
   test('runtime diagnostic succeeds only with processing and cleanup, without auth mutation', async () => {
     await UgcMultimediaAuthorization.deleteMany({});
     await prepareProductionMultimediaAuthorization({ retireLocal: false, env: ENV });

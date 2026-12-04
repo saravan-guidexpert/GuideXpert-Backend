@@ -51,13 +51,55 @@ async function trustedFinancial(mode, env, readPreflight) {
   };
 }
 
+const EXPECTED_APIFY_USER = 'DMESa3klvZdnInBLw';
+const EXPECTED_APIFY_USERNAME = 'vridhio';
+
 async function readProductionPreflight() {
   const token = process.env.APIFY_API_TOKEN;
   if (!token) return { ok: false, code: 'preflight_failed' };
   const { readApifyPreflight } = require('../execution/providerPreflight');
+  const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
+  const UgcBudgetDay = require('../../../models/UgcBudgetDay');
+  const UgcSynchronization = require('../../../models/UgcSynchronization');
+  const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
+
   const preflight = await readApifyPreflight(fetch, token);
   if (!preflight.ok || !preflight.snapshot) return { ok: false, code: 'preflight_failed' };
-  return { ok: true, snapshot: preflight.snapshot, expectedAccountId: preflight.snapshot.userId };
+
+  let pricingModel = null;
+  try {
+    const response = await fetch('https://api.apify.com/v2/acts/instagram-data-api~instagram-scraper', {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+    });
+    const body = await response.json();
+    const pricing = body && body.data && Array.isArray(body.data.pricingInfos) ? body.data.pricingInfos : [];
+    const current = pricing.slice().sort((left, right) => new Date(right.startedAt || 0) - new Date(left.startedAt || 0))[0];
+    pricingModel = current ? current.pricingModel : null;
+    if (response.status !== 200 || pricingModel !== 'PAY_PER_EVENT') {
+      return { ok: false, code: 'preflight_failed' };
+    }
+  } catch {
+    return { ok: false, code: 'preflight_failed' };
+  }
+
+  const snapshot = { ...preflight.snapshot, pricingModel };
+  if (snapshot.userId !== EXPECTED_APIFY_USER || snapshot.username !== EXPECTED_APIFY_USERNAME) {
+    return { ok: false, code: 'preflight_failed' };
+  }
+
+  const now = new Date();
+  const dayKey = now.toISOString().slice(0, 10);
+  const day = await UgcBudgetDay.findOne({ dayKey, provider: PRIMARY_ACTOR }).lean();
+  const concurrentReservedUsd = day ? Number(day.reservedUsd || 0) : 0;
+  const concurrentExecutions = await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } });
+
+  return {
+    ok: true,
+    snapshot,
+    expectedAccountId: snapshot.userId,
+    concurrentReservedUsd: Number.isFinite(concurrentReservedUsd) ? concurrentReservedUsd : 0,
+    concurrentExecutions: Number.isInteger(concurrentExecutions) ? concurrentExecutions : 0,
+  };
 }
 
 function ugcIdentity(input = {}) {
