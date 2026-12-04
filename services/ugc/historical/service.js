@@ -181,6 +181,12 @@ async function readHistoricalCollection(accountId, options = {}) {
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
   let job = await latestJob(account._id);
   if (job && ACTIVE_STATUSES.includes(job.status)) job = await refreshAwaiting(job, account);
+  let classificationMonitor = { available: false, reason: 'unavailable' };
+  try {
+    classificationMonitor = await require('./classificationMonitor').readClassificationMonitor(account._id);
+  } catch {
+    classificationMonitor = { available: false, reason: 'unavailable' };
+  }
   return {
     ok: true,
     providerRequests: 0,
@@ -189,6 +195,7 @@ async function readHistoricalCollection(accountId, options = {}) {
     initialCollectionMode: account.initialCollectionMode || 'latest_five',
     verified: isVerified(account),
     collection: present(job),
+    classificationMonitor,
   };
 }
 
