@@ -31,6 +31,13 @@ const ugcContentClassificationSchema = new mongoose.Schema({
   evidenceMode: { type: String, required: true, maxlength: 40 },
   evidenceFingerprint: { type: String, required: true, maxlength: 80 },
   modelId: { type: String, required: true, maxlength: 80 },
+  // Real attribution of the request that produced this row. provider 'none' means no model was called.
+  provider: { type: String, default: null, maxlength: 20 },
+  modelCalled: { type: Boolean, default: null },
+  failureReason: { type: String, default: null, maxlength: 80 },
+  evidenceSupplied: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Audited metadata corrections that preserve prior values (never overwrites history silently).
+  provenance: { type: [mongoose.Schema.Types.Mixed], default: [] },
   taxonomyVersion: { type: String, required: true, maxlength: 40 },
   promptVersion: { type: String, required: true, maxlength: 40 },
   classifiedAt: { type: Date, required: true },

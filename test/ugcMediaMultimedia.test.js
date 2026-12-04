@@ -33,10 +33,12 @@ const {
   peekMediaHandoff,
   resetMediaHandoffsForTests,
   describeBinaries,
+  markDurableConsumed,
 } = require('../services/ugc/media');
 const { presentInstagramItem } = require('../services/ugc/normalizers/instagram');
 const { noteIngestedContent, contentNeedsVisualEvidence } = require('../services/ugc/classification/eligibility');
 const { buildResponsesRequest, buildMultimodalResponsesRequest } = require('../services/ugc/classification/openai');
+const { PROMPT_VERSION } = require('../services/ugc/classification/prompt');
 const { enqueueClassification } = require('../services/ugc/classification/lifecycle');
 const { reviewClassification } = require('../services/ugc/classification/review');
 const { buildEvidence } = require('../services/ugc/classification/evidence');
@@ -448,7 +450,7 @@ describe('UGC multimedia preparation', () => {
     const raw = {
       schemaVersion: 'ugc-classification-1',
       taxonomyVersion: 'ugc-genres-1',
-      promptVersion: 'ugc-genre-prompt-2',
+      promptVersion: PROMPT_VERSION,
       modelId: 'gpt-6-luna',
       status: 'insufficient_evidence',
       primaryGenre: 'unclassified',
@@ -558,6 +560,18 @@ describe('UGC multimedia preparation', () => {
     const claimed = await claimMediaHandoff('instagram', 'future-reel-1');
     assert.equal(claimed.ok, true);
     assert.equal(claimed.items[0].url.includes('t50.mp4'), true);
+    // A claim never yields the URL twice, whether or not durable Atlas storage is configured.
+    const secondClaim = await claimMediaHandoff('instagram', 'future-reel-1');
+    assert.equal(secondClaim.ok, false);
+    assert.deepEqual(secondClaim.items, []);
+    if (claimed.claimToken) {
+      // With durable storage a claim is a lease: peek reports it as held, and only the holder's token consumes it.
+      const held = await peekMediaHandoff('instagram', 'future-reel-1');
+      assert.equal(held.claimHeld, true);
+      assert.equal(held.status, 'claimed');
+      const consumed = await markDurableConsumed('instagram', 'future-reel-1', claimed.claimToken);
+      assert.equal(consumed.ok, true);
+    }
     assert.equal(await peekMediaHandoff('instagram', 'future-reel-1'), null);
     const pending = await noteIngestedContent({
       _id: '000000000000000000000001',

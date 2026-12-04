@@ -5,11 +5,26 @@ const path = require('path');
 const { randomUUID } = require('crypto');
 const mongoose = require('mongoose');
 const UgcMultimediaAuthorization = require('../../../models/UgcMultimediaAuthorization');
+const { PROMPT_VERSION } = require('../classification/prompt');
 
 const PRODUCTION_CODE = 'ugc-production-multimedia-1';
 const LOCAL_CODE = 'ugc-first-multimodal-reel-1';
 const RESERVATION_USD = 0.0071;
 const LOCAL_AUTH_PATH = path.join(__dirname, '../../../.ugc-validation/proposed-multimodal-authorization.json');
+
+/**
+ * Which authorization a call refers to. An explicit code always wins. Otherwise the general
+ * (unbound) authorization is used: the newest active or reserved one, falling back to the original
+ * production code. A bound historical authorization can never be picked up implicitly.
+ */
+async function resolveCode(options = {}) {
+  if (options.code) return options.code;
+  const general = await UgcMultimediaAuthorization.findOne({
+    boundContentId: null,
+    status: { $in: ['active', 'reserved'] },
+  }).sort({ createdAt: -1 }).select('code').lean();
+  return general ? general.code : PRODUCTION_CODE;
+}
 
 function mongoReady() {
   return mongoose.connection && mongoose.connection.readyState === 1;
@@ -64,7 +79,7 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
   const now = options.now || new Date();
   const env = options.env || process.env;
   let retiredLocal = null;
-  if (options.retireLocal !== false) {
+  if (options.retireLocal !== false && !options.code) {
     retiredLocal = retireLocalAuthorizationFile(now, env);
   }
   if (!mongoReady()) {
@@ -77,7 +92,11 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
     };
   }
 
-  const existing = await UgcMultimediaAuthorization.findOne({ code: PRODUCTION_CODE }).lean();
+  const code = options.code || PRODUCTION_CODE;
+  const reservationUsd = Number.isFinite(Number(options.reservationUsd)) && Number(options.reservationUsd) > 0
+    ? Number(options.reservationUsd)
+    : RESERVATION_USD;
+  const existing = await UgcMultimediaAuthorization.findOne({ code }).lean();
   if (existing && (existing.status === 'active' || existing.status === 'reserved' || existing.status === 'consumed')) {
     return {
       ok: true,
@@ -90,13 +109,24 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
     };
   }
 
+  const bound = options.boundContentId
+    ? {
+      boundContentId: options.boundContentId,
+      boundPlatformContentId: options.boundPlatformContentId || null,
+      historicalUpgrade: true,
+      upgradeGrantCode: options.upgradeGrantCode || null,
+      upgradeReason: options.upgradeReason || null,
+      upgradeBoundAt: now,
+    }
+    : {};
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
-    { code: PRODUCTION_CODE },
+    { code },
     {
       $setOnInsert: {
-        code: PRODUCTION_CODE,
+        code,
+        ...bound,
         status: 'prepared_inactive',
-        reservationUsd: RESERVATION_USD,
+        reservationUsd,
         remainingQuota: 1,
         maxQuota: 1,
         platform: 'instagram',
@@ -104,7 +134,7 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
         maxDurationSeconds: 30,
         maxFrames: 4,
         maxOutputTokens: 1024,
-        promptVersion: 'ugc-genre-prompt-2',
+        promptVersion: PROMPT_VERSION,
         taxonomyVersion: 'ugc-genres-1',
         classificationModel: 'gpt-6-luna',
         transcriptionModel: 'gpt-transcribe',
@@ -116,13 +146,12 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
           action: 'prepared_inactive',
           at: now,
           actorId: options.actorId || null,
-          note: 'Replacement production-bound single-use authorization. Not activated.',
+          note: (options.preparedNote || 'Replacement production-bound single-use authorization. Not activated.').slice(0, 200),
         }],
       },
-      $set: {
-        localAuthorizationRetired: true,
-        supersedesLocalCode: LOCAL_CODE,
-      },
+      ...(code === PRODUCTION_CODE
+        ? { $set: { localAuthorizationRetired: true, supersedesLocalCode: LOCAL_CODE } }
+        : {}),
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   ).lean();
@@ -149,10 +178,11 @@ async function readMultimediaAuthorizationStatus(options = {}) {
       executable: false,
     };
   }
-  const auth = await UgcMultimediaAuthorization.findOne({ code: PRODUCTION_CODE }).lean();
+  const code = await resolveCode(options);
+  const auth = await UgcMultimediaAuthorization.findOne({ code }).lean();
   return {
     ok: true,
-    productionCode: PRODUCTION_CODE,
+    productionCode: code,
     localCode: LOCAL_CODE,
     status: auth ? auth.status : 'missing',
     executable: Boolean(auth && auth.status === 'active' && auth.remainingQuota > 0),
@@ -206,7 +236,7 @@ async function activateMultimediaAuthorization(options = {}) {
   const now = options.now || new Date();
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
-      code: PRODUCTION_CODE,
+      code: options.code || PRODUCTION_CODE,
       status: 'prepared_inactive',
       remainingQuota: { $gt: 0 },
     },
@@ -228,7 +258,7 @@ async function activateMultimediaAuthorization(options = {}) {
     { new: true }
   ).lean();
   if (!doc) {
-    const current = await UgcMultimediaAuthorization.findOne({ code: PRODUCTION_CODE }).lean();
+    const current = await UgcMultimediaAuthorization.findOne({ code: options.code || PRODUCTION_CODE }).lean();
     return {
       ok: false,
       code: current ? `cannot_activate_from_${current.status}` : 'multimedia_authorization_missing',
@@ -245,9 +275,26 @@ async function reserveMultimediaAuthorization(options = {}) {
   if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
   const now = options.now || new Date();
   const reservationToken = randomUUID().replace(/-/g, '');
+  const code = await resolveCode(options);
+  const current = await UgcMultimediaAuthorization.findOne({ code }).lean();
+  if (!current) {
+    return { ok: false, code: 'multimedia_authorization_missing', reservationToken: null, authorization: null };
+  }
+  if (current.boundContentId) {
+    const requested = options.contentId ? String(options.contentId) : null;
+    if (!requested || requested !== String(current.boundContentId)) {
+      return {
+        ok: false,
+        code: 'multimedia_authorization_content_mismatch',
+        reservationToken: null,
+        authorization: current,
+        message: 'Authorization is bound to a specific historical content id and cannot reserve another.',
+      };
+    }
+  }
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
-      code: PRODUCTION_CODE,
+      code,
       status: 'active',
       remainingQuota: { $gte: 1 },
       $or: [{ reservationToken: null }, { reservationToken: { $exists: false } }],
@@ -280,13 +327,77 @@ async function reserveMultimediaAuthorization(options = {}) {
   };
 }
 
+/**
+ * Bind the active single-use authorization to one owner-approved historical content id.
+ * Does not increase quota. Refuses if already bound to a different content or closed.
+ */
+async function bindMultimediaAuthorizationToContent(options = {}) {
+  if (options.explicitOwnerApproval !== true) {
+    return { ok: false, code: 'explicit_owner_approval_required' };
+  }
+  if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
+  if (!options.contentId || !options.platformContentId) {
+    return { ok: false, code: 'content_identity_required' };
+  }
+  const now = options.now || new Date();
+  const contentId = options.contentId;
+  const platformContentId = String(options.platformContentId).trim();
+  const code = await resolveCode(options);
+  const current = await UgcMultimediaAuthorization.findOne({ code }).lean();
+  if (!current) return { ok: false, code: 'multimedia_authorization_missing' };
+  if (current.status !== 'active' || !(current.remainingQuota > 0)) {
+    return { ok: false, code: `cannot_bind_from_${current.status}`, authorization: current };
+  }
+  if (current.boundContentId && String(current.boundContentId) !== String(contentId)) {
+    return {
+      ok: false,
+      code: 'multimedia_authorization_already_bound',
+      authorization: current,
+      message: 'Authorization is already bound to a different content id.',
+    };
+  }
+  if (current.boundContentId && String(current.boundContentId) === String(contentId)) {
+    return { ok: true, code: 'already_bound', authorization: current, created: false };
+  }
+  const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
+    {
+      code,
+      status: 'active',
+      remainingQuota: { $gte: 1 },
+      $or: [{ boundContentId: null }, { boundContentId: { $exists: false } }],
+    },
+    {
+      $set: {
+        boundContentId: contentId,
+        boundPlatformContentId: platformContentId,
+        historicalUpgrade: true,
+        upgradeReason: options.reason || 'Owner-approved historical multimedia upgrade.',
+        upgradeBoundAt: now,
+      },
+      $push: {
+        audit: {
+          action: 'historical_upgrade_bound',
+          at: now,
+          actorId: options.actorId || null,
+          note: options.reason || `Bound single-use multimedia authorization to content ${platformContentId}.`,
+        },
+      },
+    },
+    { new: true }
+  ).lean();
+  if (!doc) {
+    const again = await UgcMultimediaAuthorization.findOne({ code }).lean();
+    return { ok: false, code: 'multimedia_authorization_bind_failed', authorization: again };
+  }
+  return { ok: true, code: 'bound', authorization: doc, created: true };
+}
+
 async function releaseMultimediaAuthorizationReservation(options = {}) {
   if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
   if (!options.reservationToken) return { ok: false, code: 'reservation_token_required' };
   const now = options.now || new Date();
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
-      code: PRODUCTION_CODE,
       status: 'reserved',
       reservationToken: options.reservationToken,
     },
@@ -320,11 +431,9 @@ async function releaseMultimediaAuthorizationReservation(options = {}) {
 async function consumeMultimediaAuthorization(options = {}) {
   if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
   const now = options.now || new Date();
-  const filter = {
-    code: PRODUCTION_CODE,
-    status: 'reserved',
-  };
+  const filter = { status: 'reserved' };
   if (options.reservationToken) filter.reservationToken = options.reservationToken;
+  else filter.code = await resolveCode(options);
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     filter,
     {
@@ -336,6 +445,7 @@ async function consumeMultimediaAuthorization(options = {}) {
         consumedContentId: options.contentId || null,
         consumedPlatformContentId: options.platformContentId || null,
         spentUsd: Number(options.spentUsd) || 0,
+        settlement: options.settlement || null,
       },
       $push: {
         audit: {
@@ -356,6 +466,7 @@ async function consumeMultimediaAuthorization(options = {}) {
 }
 
 module.exports = {
+  resolveCode,
   PRODUCTION_CODE,
   LOCAL_CODE,
   RESERVATION_USD,
@@ -370,4 +481,5 @@ module.exports = {
   reserveMultimediaAuthorization,
   releaseMultimediaAuthorizationReservation,
   consumeMultimediaAuthorization,
+  bindMultimediaAuthorizationToContent,
 };

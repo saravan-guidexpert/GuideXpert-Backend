@@ -9,6 +9,20 @@ const { probeMedia, extractFrames, prepareStill, extractAudio } = require('./pro
 const { transcribeAudio, estimateTranscriptionUsd } = require('./transcribe');
 const { buildEvidencePackage, withinStorageLimit, readImagesForRequest } = require('./packageEvidence');
 const { admitMultimedia } = require('./cost');
+const { boundedTextTokens } = require('../classification/openai');
+
+/**
+ * Distinct, privacy-safe transcript states. Never contains transcript text.
+ * not_applicable | not_required | not_attempted | failed | received_empty | received_text
+ */
+function transcriptState(audio, transcription) {
+  if (!audio || !audio.present) return 'not_applicable';
+  if (!audio.speechLikely) return 'not_required';
+  if (!transcription || transcription.submitted !== true) return 'not_attempted';
+  if (!transcription.ok) return 'failed';
+  const text = typeof transcription.text === 'string' ? transcription.text.replace(/\s+/g, ' ').trim() : '';
+  return text ? 'received_text' : 'received_empty';
+}
 
 const inflight = new Set();
 let slots = 0;
@@ -137,7 +151,34 @@ async function prepareMultimedia(input = {}, options = {}) {
     }
     const storage = withinStorageLimit(job.directory);
     if (!storage.ok) return result({ operationalState: 'human_review_required', reason: 'storage_limit' }, report);
-    const transcription = audio.speechLikely
+    // Bound the full request (including a transcript at its cap) before any paid transcription starts.
+    const imageCount = frames.length || slides.length;
+    let transcriptionBlocked = false;
+    if (audio.speechLikely) {
+      const probeEvidence = buildEvidencePackage({
+        platform: input.platform,
+        platformContentId: input.platformContentId,
+        caption: input.caption,
+        captionText: typeof input.caption === 'string' ? input.caption : input.captionText,
+        contentType,
+        frames,
+        slides,
+        slidesKnown: localSlides.length,
+        transcript: null,
+        audio,
+      });
+      if (probeEvidence.ok) {
+        const pre = admitMultimedia({
+          images: imageCount,
+          width: probe && probe.width,
+          height: probe && probe.height,
+          textTokens: boundedTextTokens(probeEvidence.evidence, { images: imageCount, reserveTranscript: true }),
+          transcriptionUsd: estimateTranscriptionUsd(probe.durationSeconds).maximumUsd,
+        }, options.env || process.env);
+        transcriptionBlocked = pre.maximumUsd > pre.configuredMaxExposureUsd + 1e-9;
+      }
+    }
+    const transcription = audio.speechLikely && !transcriptionBlocked
       ? await transcribeAudio(audio.file, {
         durationSeconds: probe && probe.durationSeconds,
         approvedTranscription: options.approvedTranscription === true
@@ -146,7 +187,11 @@ async function prepareMultimedia(input = {}, options = {}) {
         fetch: options.fetch,
         transcribe: options.transcribe,
       })
-      : { submitted: false, code: audio.present ? 'not_required' : 'audio_stream_missing' };
+      : { submitted: false, code: transcriptionBlocked ? 'exposure_ceiling' : (audio.present ? 'not_required' : 'audio_stream_missing') };
+    const state = transcriptState(audio, transcription);
+    const transcriptText = state === 'received_text'
+      ? transcription.text.replace(/\s+/g, ' ').trim()
+      : null;
     const packaged = buildEvidencePackage({
       platform: input.platform,
       platformContentId: input.platformContentId,
@@ -156,28 +201,38 @@ async function prepareMultimedia(input = {}, options = {}) {
       frames,
       slides,
       slidesKnown: localSlides.length,
-      transcript: transcription && transcription.ok && transcription.text
-        ? transcription.text
-        : null,
+      transcript: transcriptText,
+      transcriptionState: state,
       audio,
     });
     const admission = admitMultimedia({
-      images: frames.length || slides.length,
+      images: imageCount,
       width: probe && probe.width,
       height: probe && probe.height,
-      transcriptionUsd: audio.speechLikely ? estimateTranscriptionUsd(probe.durationSeconds).maximumUsd : 0,
+      textTokens: boundedTextTokens(packaged.evidence, { images: imageCount }),
+      transcriptionUsd: audio.speechLikely && !transcriptionBlocked ? estimateTranscriptionUsd(probe.durationSeconds).maximumUsd : 0,
     }, options.env || process.env);
-    const needsReview = (Boolean(audio.speechLikely) && !(transcription && transcription.ok))
-      || packaged.evidence.missingEvidence.length > 0;
+    // An ok-but-empty transcription means no speech text was returned; it is not a missing transcript.
+    const transcriptFailed = state === 'failed' || state === 'not_attempted';
+    const needsReview = transcriptFailed || packaged.evidence.missingEvidence.length > 0;
     const images = readImagesForRequest([...frames, ...slides]);
     return result({
       operationalState: needsReview ? 'human_review_required' : 'ready_for_classification',
-      reason: audio.speechLikely && !(transcription && transcription.ok) ? 'speech_transcript_required' : null,
+      reason: transcriptFailed ? 'speech_transcript_required' : null,
       evidence: packaged.evidence,
       images,
       probe,
-      audio: { present: audio.present, speechLikely: Boolean(audio.speechLikely), nearSilence: Boolean(audio.nearSilence) },
+      audio: {
+        present: audio.present,
+        speechLikely: Boolean(audio.speechLikely),
+        nearSilence: Boolean(audio.nearSilence),
+        assessment: audio.speechAssessment || null,
+        meanVolume: audio.meanVolume != null ? audio.meanVolume : null,
+        maxVolume: audio.maxVolume != null ? audio.maxVolume : null,
+        nonSilentRatio: audio.nonSilentRatio != null ? audio.nonSilentRatio : null,
+      },
       transcription,
+      transcriptState: state,
       transcriptionSubmitted: Boolean(transcription && transcription.submitted),
       admission,
       storageBytes: directoryBytes(job.directory),
@@ -204,6 +259,7 @@ async function prepareMultimedia(input = {}, options = {}) {
 }
 
 module.exports = {
+  transcriptState,
   bypassReason,
   prepareMultimedia,
 };

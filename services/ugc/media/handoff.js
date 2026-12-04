@@ -354,8 +354,20 @@ async function claimMediaHandoff(platform, platformContentId, options = {}) {
     let durableClaim = null;
     if (options.consume !== false) {
       try {
-        const { claimDurableHandoff } = require('./durableHandoff');
+        const { claimDurableHandoff, durableHandoffState } = require('./durableHandoff');
         durableClaim = await claimDurableHandoff(platform, platformContentId, options);
+        if (!durableClaim.ok && durableClaim.code === 'media_handoff_missing') {
+          // The local copy must not bypass an Atlas claim held by another invocation, or a consumed handoff.
+          const state = await durableHandoffState(platform, platformContentId, options);
+          if (state && (state.status === 'consumed' || (state.status === 'claimed' && state.leaseLive))) {
+            return {
+              ok: false,
+              code: state.status === 'consumed' ? 'media_handoff_already_consumed' : 'media_handoff_claimed_elsewhere',
+              acquire: false,
+              items: [],
+            };
+          }
+        }
       } catch { /* local claim still usable */ }
     }
     return {

@@ -91,11 +91,17 @@ async function persistDurableHandoff(entry, options = {}) {
   }, env);
 
   const handoffId = entry.handoffId || randomUUID().replace(/-/g, '');
-  const doc = await UgcMediaHandoff.findOneAndUpdate(
-    {
-      handoffKey: key,
-      status: { $nin: ['consumed'] },
-    },
+  // A consumed handoff stays consumed (duplicate protection) unless an explicitly authorized
+  // re-arm replaces it, for example the single-use historical upgrade grant.
+  // A live claim is never overwritten: replacing it would reset the lease and allow a second holder.
+  const notLiveClaim = { $nor: [{ status: 'claimed', claimExpiresAt: { $gt: new Date(now) } }] };
+  const replaceFilter = options.rearmConsumed === true
+    ? { handoffKey: key, ...notLiveClaim }
+    : { handoffKey: key, status: { $nin: ['consumed'] }, ...notLiveClaim };
+  let doc;
+  try {
+    doc = await UgcMediaHandoff.findOneAndUpdate(
+    replaceFilter,
     {
       $set: {
         handoffKey: key,
@@ -121,9 +127,33 @@ async function persistDurableHandoff(entry, options = {}) {
       },
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
-  ).lean();
+    ).lean();
+  } catch (error) {
+    if (error && error.code === 11000) {
+      const state = await durableHandoffState(entry.platform, entry.platformContentId, { now: new Date(now) });
+      if (state && state.status === 'claimed' && state.leaseLive) {
+        return { ok: false, durable: false, code: 'handoff_claim_in_progress' };
+      }
+      return { ok: false, durable: false, code: 'handoff_already_consumed' };
+    }
+    throw error;
+  }
 
-  return { ok: true, durable: true, receipt: receiptFromDoc(doc) };
+  return { ok: true, durable: true, receipt: receiptFromDoc(doc), rearmed: options.rearmConsumed === true };
+}
+
+/** Lifecycle state only (never the encrypted payload). Used to refuse duplicate claims. */
+async function durableHandoffState(platform, platformContentId, options = {}) {
+  if (!mongoReady()) return null;
+  const now = options.now || new Date();
+  const doc = await UgcMediaHandoff.findOne({
+    handoffKey: handoffKey(platform, platformContentId),
+  }).select('status claimExpiresAt expiresAt').lean();
+  if (!doc) return null;
+  const leaseLive = doc.status === 'claimed'
+    && doc.claimExpiresAt
+    && new Date(doc.claimExpiresAt).getTime() > now.getTime();
+  return { status: doc.status, leaseLive };
 }
 
 async function peekDurableHandoff(platform, platformContentId, options = {}) {
@@ -309,6 +339,7 @@ module.exports = {
   handoffKey,
   persistDurableHandoff,
   peekDurableHandoff,
+  durableHandoffState,
   claimDurableHandoff,
   releaseDurableClaim,
   markDurableConsumed,

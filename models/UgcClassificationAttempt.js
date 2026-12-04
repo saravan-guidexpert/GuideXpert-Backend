@@ -43,6 +43,22 @@ const ugcClassificationAttemptSchema = new mongoose.Schema({
   },
   classificationId: { type: mongoose.Schema.Types.ObjectId, default: null },
   invalidResponseSummary: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Narrow historical multimedia upgrade provenance (single active attempt per contentId).
+  upgrade: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Append-only full snapshots of earlier attempt states, written before a granted upgrade resets this record.
+  attemptHistory: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  // Provenance and accounting for the request actually made (see classification/lifecycle.js).
+  provider: { type: String, default: null, maxlength: 20 },
+  modelCalled: { type: Boolean, default: null },
+  failureReason: { type: String, default: null, maxlength: 80 },
+  // reported: provider returned usage. unreported: paid submission, no usage returned. not_submitted / not_applicable.
+  usageState: { type: String, default: null, maxlength: 20 },
+  // none | confirmed_usage (provider-reported usage at verified rates, not an invoice) | unknown (unresolved exposure)
+  chargeState: { type: String, default: null, maxlength: 20 },
+  providerResponse: { type: mongoose.Schema.Types.Mixed, default: null },
+  evidenceSupplied: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Audited metadata corrections that preserve the prior values.
+  provenance: { type: [mongoose.Schema.Types.Mixed], default: [] },
   usage: {
     inputTokens: { type: Number, default: null },
     cachedInputTokens: { type: Number, default: null },

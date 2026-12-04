@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { randomUUID } = require('crypto');
 const { claimMediaHandoff, discardMediaHandoff } = require('./handoff');
 const { releaseDurableClaim, markDurableConsumed } = require('./durableHandoff');
 const { acquireApprovedMedia } = require('./acquire');
@@ -11,16 +12,24 @@ const {
   reserveMultimediaAuthorization,
   releaseMultimediaAuthorizationReservation,
   consumeMultimediaAuthorization,
+  RESERVATION_USD,
 } = require('./multimediaAuthorization');
-const { enqueueClassification } = require('../classification/lifecycle');
+const {
+  enqueueClassification,
+  processAttempt,
+} = require('../classification/lifecycle');
+const { admitClassification } = require('../classification/budget');
 const { classificationWritesBlocked } = require('../classification/writeGate');
 const { createJob, jobFile, removeJob, recoverAbandoned } = require('./storage');
 const { mayRunSameInvocation, processTimeoutForBudget } = require('./budgetMs');
+const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
 
 /**
  * Multimedia path for Vercel: claim handoff URLs (local and/or Atlas-encrypted),
- * download into /tmp, prepare evidence, enqueue classification. Does not call
- * OpenAI unless a later classification pass is admitted separately.
+ * download into /tmp, prepare evidence, enqueue classification.
+ * When classifyInProcess is true (historical upgrade / same-invocation vision),
+ * OpenAI is called once with prepared frame bytes before temp cleanup completes
+ * in prepareMultimedia (images remain in-memory).
  * The single-use financial authorization is atomically reserved before any paid
  * submission (including optional transcription) and consumed only after success.
  */
@@ -36,7 +45,8 @@ async function processSameInvocationMultimedia(content, options = {}) {
   if (!admission.admitted) {
     return { ok: false, code: 'multimedia_not_admitted', processed: false, admission };
   }
-  const bound = await assertMultimediaExecutionAuthorized({ env });
+  const authorizationCode = options.authorizationCode || null;
+  const bound = await assertMultimediaExecutionAuthorized({ env, code: authorizationCode || undefined });
   if (!bound.ok) {
     return {
       ok: false,
@@ -46,6 +56,11 @@ async function processSameInvocationMultimedia(content, options = {}) {
       authorization: bound,
     };
   }
+  // The exposure ceiling is the authorization's own reservation, never a looser default.
+  const authorizedUsd = Number(bound.authorization && bound.authorization.reservationUsd) || RESERVATION_USD;
+  const envCeiling = Number(env.UGC_MULTIMEDIA_MAX_USD);
+  const ceilingUsd = Number.isFinite(envCeiling) && envCeiling > 0 ? Math.min(authorizedUsd, envCeiling) : authorizedUsd;
+  const guardEnv = { ...env, UGC_MULTIMEDIA_MAX_USD: String(ceilingUsd) };
 
   const budget = mayRunSameInvocation({
     remainingMs: options.remainingMs,
@@ -70,9 +85,12 @@ async function processSameInvocationMultimedia(content, options = {}) {
   if (options.consumeAuthorization !== false) {
     reservation = await reserveMultimediaAuthorization({
       env,
+      code: bound.authorization ? bound.authorization.code : undefined,
       contentId: content._id || content.contentId,
       platformContentId: content.platformContentId,
-      note: 'Reserved before multimedia download/prepare/transcription path.',
+      note: options.multimediaUpgrade
+        ? 'Reserved before historical multimedia upgrade download/prepare/classification path.'
+        : 'Reserved before multimedia download/prepare/transcription path.',
     });
     if (!reservation.ok) {
       return {
@@ -103,7 +121,12 @@ async function processSameInvocationMultimedia(content, options = {}) {
   const job = createJob();
   const localPaths = [];
   const processTimeoutMs = processTimeoutForBudget(options.remainingMs);
+  const timings = { downloadMs: null, prepareMs: null, classifyMs: null };
+  // Tracks paid work already done so an exception can never hide it from the ledger.
+  const progress = { prepared: null, classificationResult: null, paidRisk: false };
+  let videoBytes = 0;
   try {
+    const downloadStarted = Date.now();
     for (let index = 0; index < claimed.items.length; index += 1) {
       const item = claimed.items[index];
       if (item.expiry && new Date(item.expiry).getTime() <= Date.now()) {
@@ -126,8 +149,14 @@ async function processSameInvocationMultimedia(content, options = {}) {
       const target = jobFile(job.directory, name);
       fs.writeFileSync(target, acquired.body);
       localPaths.push(target);
+      videoBytes += acquired.body.length;
     }
+    timings.downloadMs = Date.now() - downloadStarted;
+
     const contentType = content.contentType || claimed.contentType || 'reel';
+    const prepareStarted = Date.now();
+    // From here a paid provider request may start; any later exception is treated as ambiguous.
+    progress.paidRisk = true;
     const prepared = await prepareMultimedia({
       platform: 'instagram',
       platformContentId: content.platformContentId,
@@ -135,20 +164,21 @@ async function processSameInvocationMultimedia(content, options = {}) {
       caption: content.caption || (content.title && content.title.value) || '',
       localSource: localPaths[0],
       localSlides: contentType === 'carousel' ? localPaths : [],
-      stored: options.stored,
+      stored: options.multimediaUpgrade === true ? null : options.stored,
     }, {
       ...options,
-      env,
+      env: guardEnv,
       approvedDownload: true,
       approvedTranscription: options.allowTranscription === true && env.UGC_TRANSCRIPTION_ENABLED === 'true',
       timeoutMs: processTimeoutMs,
     });
+    timings.prepareMs = Date.now() - prepareStarted;
+    progress.prepared = prepared;
 
     if (!prepared.ok || !prepared.evidence) {
       await releaseOrDiscard(content, claimed, prepared.reason || prepared.code || 'multimedia_prepare_failed');
-      // If a provider submission already happened (including ambiguous/unknown), keep the reservation.
       if (providerSubmissionAmbiguousOrSpent(prepared)) {
-        await retainReservation(reservation, prepared, content, admission, 'Retained after ambiguous or submitted provider path during prepare failure.');
+        await retainReservation(reservation, prepared, content, admission, 0, 'Retained after ambiguous or submitted provider path during prepare failure.');
       } else {
         await releaseReservation(reservation, 'Released after multimedia prepare failed without provider submission.');
       }
@@ -158,71 +188,251 @@ async function processSameInvocationMultimedia(content, options = {}) {
         processed: false,
         deferred: true,
         admission,
-        prepare: prepared,
+        prepare: summarizePrepare(prepared, timings, videoBytes),
         reservationRetained: providerSubmissionAmbiguousOrSpent(prepared),
       };
     }
 
+    // The real request must fit inside the authorized exposure before anything is classified.
+    if (prepared.admission && prepared.admission.maximumUsd > prepared.admission.configuredMaxExposureUsd + 1e-9) {
+      await releaseOrDiscard(content, claimed, 'exposure_ceiling_exceeded');
+      if (providerSubmissionAmbiguousOrSpent(prepared)) {
+        await retainReservation(reservation, prepared, content, admission, transcriptionSpend(prepared, admission), 'Retained after transcription because the classification request exceeded the authorized exposure.', buildSettlement(prepared, null, { admission, modelId: 'gpt-6-luna' }));
+      } else {
+        await releaseReservation(reservation, 'Released because the classification request exceeded the authorized exposure.');
+      }
+      return {
+        ok: false,
+        code: 'exposure_ceiling_exceeded',
+        processed: false,
+        admission,
+        prepare: summarizePrepare(prepared, timings, videoBytes),
+        reservationRetained: providerSubmissionAmbiguousOrSpent(prepared),
+      };
+    }
+
+    const enqueueOptions = {
+      env,
+      approvedValidationWrite: true,
+      multimediaUpgrade: options.multimediaUpgrade === true,
+      upgradeReason: options.upgradeReason || null,
+      authorizationCode: options.authorizationCode || null,
+      upgradeGrantCode: options.upgradeGrantCode || null,
+      upgradeGrantClaimToken: options.upgradeGrantClaimToken || null,
+      modelId: 'gpt-6-luna',
+    };
     const enqueued = await enqueueClassification({
       contentId: content._id || content.contentId,
       platform: 'instagram',
       platformContentId: content.platformContentId,
-    }, prepared.evidence, { env, approvedValidationWrite: true });
+    }, prepared.evidence, enqueueOptions);
 
-    if (enqueued.ok !== false && enqueued.duplicate !== true) {
-      if (claimed.claimToken) {
-        await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
-      } else {
-        await discardMediaHandoff('instagram', content.platformContentId);
-      }
-      await retainReservation(reservation, prepared, content, admission, 'Consumed after reserved multimedia evidence enqueue.');
-    } else if (enqueued.duplicate === true) {
-      if (claimed.claimToken) {
-        await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
-      } else {
-        await discardMediaHandoff('instagram', content.platformContentId);
-      }
-      if (providerSubmissionAmbiguousOrSpent(prepared)) {
-        await retainReservation(reservation, prepared, content, admission, 'Retained after duplicate enqueue because provider submission already occurred.');
-      } else {
-        await releaseReservation(reservation, 'Released after duplicate classification enqueue without provider spend.');
-      }
-    } else {
+    if (enqueued.ok === false) {
       await releaseOrDiscard(content, claimed, enqueued.code || 'enqueue_failed');
       if (providerSubmissionAmbiguousOrSpent(prepared)) {
-        await retainReservation(reservation, prepared, content, admission, 'Retained after enqueue failure because provider submission already occurred.');
+        await retainReservation(reservation, prepared, content, admission, 0, 'Retained after enqueue failure because provider submission already occurred.');
       } else {
         await releaseReservation(reservation, 'Released after classification enqueue failed without provider spend.');
       }
+      return {
+        ok: false,
+        code: enqueued.code || 'enqueue_failed',
+        processed: false,
+        admission,
+        prepare: summarizePrepare(prepared, timings, videoBytes),
+      };
     }
 
+    if (enqueued.duplicate === true && options.multimediaUpgrade !== true) {
+      if (claimed.claimToken) {
+        await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
+      } else {
+        await discardMediaHandoff('instagram', content.platformContentId);
+      }
+      if (providerSubmissionAmbiguousOrSpent(prepared)) {
+        await retainReservation(reservation, prepared, content, admission, 0, 'Retained after duplicate enqueue because provider submission already occurred.');
+      } else {
+        await releaseReservation(reservation, 'Released after duplicate classification enqueue without provider spend.');
+      }
+      return {
+        ok: true,
+        processed: true,
+        code: 'duplicate_classification',
+        duplicate: true,
+        attempt: enqueued.attempt || null,
+        admission,
+        authorization: bound,
+        reservation: reservation ? { ok: reservation.ok, code: reservation.code } : null,
+        budget,
+        prepare: summarizePrepare(prepared, timings, videoBytes),
+      };
+    }
+
+    const shouldClassifyInProcess = options.classifyInProcess === true
+      || options.multimediaUpgrade === true
+      || (Array.isArray(prepared.images) && prepared.images.length > 0);
+
+    let classificationResult = null;
+    let settlement = null;
+    let spentUsd = transcriptionSpend(prepared, admission);
+
+    if (shouldClassifyInProcess) {
+      const classifyStarted = Date.now();
+      const claimedAttempt = await claimSpecificAttempt(enqueued.attempt);
+      if (!claimedAttempt) {
+        await releaseOrDiscard(content, claimed, 'attempt_claim_failed');
+        if (providerSubmissionAmbiguousOrSpent(prepared)) {
+          await retainReservation(reservation, prepared, content, admission, spentUsd, 'Retained after attempt claim failure with prior provider submission.');
+        } else {
+          await releaseReservation(reservation, 'Released after classification attempt claim failed.');
+        }
+        return {
+          ok: false,
+          code: 'attempt_claim_failed',
+          processed: false,
+          admission,
+          prepare: summarizePrepare(prepared, timings, videoBytes),
+        };
+      }
+
+      const classAdmission = {
+        ...admitClassification({}, env),
+        admitted: true,
+        liveSubmission: 'enabled',
+        maxAuthorizedExposureUsd: ceilingUsd,
+        message: `Multimedia same-invocation classification admitted under ${bound.authorization ? bound.authorization.code : 'the active authorization'}.`,
+      };
+      classificationResult = await processAttempt(claimedAttempt, prepared.evidence, {
+        env,
+        provider: 'openai',
+        images: prepared.images || [],
+        admission: classAdmission,
+        allowLive: true,
+        multimediaUpgrade: options.multimediaUpgrade === true,
+        upgradeReason: options.upgradeReason || null,
+        upgradeGrantCode: options.upgradeGrantCode || null,
+        upgradeGrantClaimToken: options.upgradeGrantClaimToken || null,
+        approvedValidationWrite: true,
+        deadlineMs: options.deadlineMs || 45000,
+        fetch: options.fetch,
+        classify: options.classify,
+      });
+      timings.classifyMs = Date.now() - classifyStarted;
+      progress.classificationResult = classificationResult;
+
+      settlement = buildSettlement(prepared, classificationResult, { admission, modelId: 'gpt-6-luna' });
+      spentUsd = settlement.spentUsd;
+
+      const classifiedOk = classificationResult
+        && classificationResult.ok !== false
+        && classificationResult.attempt
+        && ['classified', 'review_required'].includes(classificationResult.attempt.status);
+
+      const invalidResponse = Boolean(classificationResult && classificationResult.invalidResponse === true);
+
+      if (claimed.claimToken) {
+        await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
+      } else {
+        await discardMediaHandoff('instagram', content.platformContentId);
+      }
+
+      if (classifiedOk || paidSubmissionOccurred(prepared, classificationResult)) {
+        await retainReservation(
+          reservation,
+          prepared,
+          content,
+          admission,
+          spentUsd,
+          options.multimediaUpgrade
+            ? 'Consumed after historical multimedia upgrade classification submission.'
+            : 'Consumed after same-invocation multimedia classification submission.',
+          settlement
+        );
+      } else {
+        await releaseReservation(reservation, 'Released after in-process classification failed without provider submission.');
+      }
+
+      return {
+        // A schema-invalid response is stored as an abstention but is never reported as a successful classification.
+        ok: classifiedOk === true && !invalidResponse,
+        processed: classifiedOk === true,
+        code: invalidResponse
+          ? 'invalid_model_response'
+          : classifiedOk ? (options.multimediaUpgrade ? 'historical_multimedia_classified' : 'multimedia_classified') : (classificationResult && classificationResult.code) || 'classification_failed',
+        duplicate: false,
+        attempt: classificationResult && classificationResult.attempt ? classificationResult.attempt : enqueued.attempt,
+        classification: classificationResult && classificationResult.attempt ? classificationResult.attempt.classificationId : null,
+        upgraded: classificationResult && classificationResult.upgraded === true,
+        promoted: classificationResult && classificationResult.promoted === true,
+        classificationVersion: classificationResult && classificationResult.classificationVersion != null ? classificationResult.classificationVersion : null,
+        modelCalled: Boolean(classificationResult && classificationResult.modelCalled === true),
+        chargeState: classificationResult && classificationResult.chargeState ? classificationResult.chargeState : null,
+        transcriptState: prepared.transcriptState || null,
+        authorizationCeilingUsd: ceilingUsd,
+        previousClassificationId: classificationResult && classificationResult.previousClassificationId
+          ? String(classificationResult.previousClassificationId)
+          : null,
+        usage: classificationResult && classificationResult.usage ? classificationResult.usage : null,
+        spentUsd,
+        settlement,
+        admission,
+        authorization: bound,
+        reservation: reservation ? { ok: reservation.ok, code: reservation.code } : null,
+        budget,
+        timings,
+        prepare: summarizePrepare(prepared, timings, videoBytes),
+        tempStorage: {
+          jobId: job.id,
+          cleanedInFinally: true,
+          videoBytes,
+          frameCount: prepared.report ? prepared.report.frames : (prepared.images ? prepared.images.length : 0),
+        },
+      };
+    }
+
+    // Legacy enqueue-only path (no in-process vision call).
+    if (claimed.claimToken) {
+      await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
+    } else {
+      await discardMediaHandoff('instagram', content.platformContentId);
+    }
+    await retainReservation(reservation, prepared, content, admission, spentUsd, 'Consumed after reserved multimedia evidence enqueue.', buildSettlement(prepared, null, { admission }));
+
     return {
-      ok: enqueued.ok !== false,
-      processed: enqueued.ok !== false,
+      ok: true,
+      processed: true,
       code: enqueued.code || null,
-      duplicate: enqueued.duplicate === true,
+      duplicate: false,
       attempt: enqueued.attempt || null,
       admission,
       authorization: bound,
       reservation: reservation ? { ok: reservation.ok, code: reservation.code } : null,
       budget,
-      prepare: {
-        operationalState: prepared.operationalState,
-        transcriptionSubmitted: prepared.transcriptionSubmitted === true,
-      },
+      timings,
+      prepare: summarizePrepare(prepared, timings, videoBytes),
     };
   } catch (error) {
     await releaseOrDiscard(content, claimed, error.code || 'multimedia_processing_failed');
-    // Exceptions after a possible provider call are treated as ambiguous: retain reservation.
     if (reservation && reservation.reservationToken) {
-      await consumeMultimediaAuthorization({
-        env,
-        reservationToken: reservation.reservationToken,
-        contentId: content._id || content.contentId,
-        platformContentId: content.platformContentId,
-        spentUsd: 0,
-        note: 'Retained/consumed after ambiguous multimedia processing exception.',
-      });
+      if (progress.paidRisk) {
+        const ambiguous = buildSettlement(progress.prepared, progress.classificationResult, { admission, modelId: 'gpt-6-luna' });
+        await consumeMultimediaAuthorization({
+          env,
+          reservationToken: reservation.reservationToken,
+          contentId: content._id || content.contentId,
+          platformContentId: content.platformContentId,
+          spentUsd: ambiguous.spentUsd,
+          settlement: {
+            ...ambiguous,
+            exception: String(error.code || 'multimedia_processing_failed').slice(0, 80),
+            // Outcome of any in-flight paid request is unknown: carry the authorization ceiling as unresolved exposure.
+            unresolvedExposureUsd: Number(Math.max(ambiguous.unresolvedExposureUsd, authorizedUsd - ambiguous.spentUsd).toFixed(8)),
+          },
+          note: 'Retained/consumed after ambiguous multimedia processing exception.',
+        });
+      } else {
+        await releaseReservation(reservation, 'Released after an exception before any paid provider path could start.');
+      }
     }
     return {
       ok: false,
@@ -231,11 +441,118 @@ async function processSameInvocationMultimedia(content, options = {}) {
       deferred: true,
       message: error.message,
       admission,
-      reservationRetained: true,
+      reservationRetained: progress.paidRisk,
     };
   } finally {
     try { removeJob(job.directory); } catch { /* ignore */ }
   }
+}
+
+/**
+ * Financial settlement that never invents a number.
+ * transcription: estimated_upper_bound (fixed per-minute ceiling, not an invoice) or none.
+ * classification: confirmed_usage (provider-reported usage at verified rates), unknown
+ * (paid submission without usage; carried as unresolved exposure at its reservation ceiling), or none.
+ */
+function buildSettlement(prepared, classificationResult, options = {}) {
+  const transcriptionSubmitted = Boolean(prepared && prepared.transcriptionSubmitted === true);
+  const transcriptionUsd = transcriptionSubmitted ? transcriptionSpend(prepared, options.admission) : 0;
+  const classificationSubmitted = Boolean(classificationResult && (classificationResult.submitted === true || classificationResult.modelCalled === true));
+  const usage = classificationResult && classificationResult.usage ? classificationResult.usage : null;
+  const confirmed = classificationSubmitted && usage && usage.usageDerivedCostUsd != null;
+  const ceiling = prepared && prepared.admission && prepared.admission.classification
+    ? Number(prepared.admission.classification.maximumReservationUsd) || 0
+    : Number(options.classificationCeilingUsd) || 0;
+  const classificationState = !classificationSubmitted ? 'none' : (confirmed ? 'confirmed_usage' : 'unknown');
+  const confirmedUsd = confirmed ? Number(usage.usageDerivedCostUsd) : 0;
+  const unresolvedExposureUsd = classificationState === 'unknown' ? ceiling : 0;
+  return {
+    transcription: {
+      model: prepared && prepared.transcription && prepared.transcription.model ? prepared.transcription.model : null,
+      submitted: transcriptionSubmitted,
+      state: transcriptionSubmitted ? 'estimated_upper_bound' : 'none',
+      usd: transcriptionUsd,
+      transcriptState: prepared && prepared.transcriptState ? prepared.transcriptState : null,
+      providerUsage: prepared && prepared.transcription && prepared.transcription.providerUsage ? prepared.transcription.providerUsage : null,
+    },
+    classification: {
+      model: options.modelId || null,
+      submitted: classificationSubmitted,
+      state: classificationState,
+      usd: confirmed ? confirmedUsd : null,
+      usage,
+      exposureUpperBoundUsd: classificationState === 'unknown' ? ceiling : null,
+    },
+    confirmedUsd: Number(confirmedUsd.toFixed(8)),
+    estimatedUsd: Number(transcriptionUsd.toFixed(8)),
+    unresolvedExposureUsd: Number(unresolvedExposureUsd.toFixed(8)),
+    // Recorded spend = confirmed + estimated. Unresolved exposure is tracked separately and never counted as spend.
+    spentUsd: Number((confirmedUsd + transcriptionUsd).toFixed(8)),
+  };
+}
+
+/** A paid submission that began (even if its outcome is ambiguous) always keeps the reservation consumed. */
+function paidSubmissionOccurred(prepared, classificationResult) {
+  if (providerSubmissionAmbiguousOrSpent(prepared)) return true;
+  if (!classificationResult) return false;
+  return classificationResult.submitted === true || classificationResult.modelCalled === true;
+}
+
+async function claimSpecificAttempt(attempt) {
+  if (!attempt || !attempt._id) return null;
+  const token = randomUUID();
+  const now = new Date();
+  return UgcClassificationAttempt.findOneAndUpdate(
+    {
+      _id: attempt._id,
+      status: { $in: ['pending', 'budget_blocked', 'provider_unavailable'] },
+      ambiguous: { $ne: true },
+      submissionStarted: { $ne: true },
+    },
+    {
+      $set: {
+        status: 'processing',
+        leaseToken: token,
+        leaseOwner: 'same-invocation-multimedia',
+        leaseExpiresAt: new Date(now.getTime() + 60 * 1000),
+      },
+    },
+    { new: true }
+  ).lean();
+}
+
+function transcriptionSpend(prepared, admission) {
+  if (!(prepared && prepared.transcriptionSubmitted === true)) return 0;
+  if (prepared.transcription && prepared.transcription.estimate && prepared.transcription.estimate.maximumUsd != null) {
+    return Number(prepared.transcription.estimate.maximumUsd) || 0;
+  }
+  return Number(admission && admission.transcriptionUsd) || 0;
+}
+
+function summarizePrepare(prepared, timings, videoBytes) {
+  if (!prepared) return null;
+  return {
+    operationalState: prepared.operationalState,
+    transcriptionSubmitted: prepared.transcriptionSubmitted === true,
+    transcriptionCode: prepared.transcription && prepared.transcription.code ? prepared.transcription.code : null,
+    transcriptState: prepared.transcriptState || null,
+    transcriptionModel: prepared.transcription && prepared.transcription.model ? prepared.transcription.model : null,
+    frameCount: prepared.report ? prepared.report.frames : (prepared.images ? prepared.images.length : null),
+    audio: prepared.audio || null,
+    probe: prepared.probe
+      ? {
+        durationSeconds: prepared.probe.durationSeconds,
+        width: prepared.probe.width,
+        height: prepared.probe.height,
+        hasAudio: prepared.probe.hasAudio,
+      }
+      : null,
+    evidenceMode: prepared.evidence ? prepared.evidence.mode : null,
+    evidenceCoverage: prepared.evidence && prepared.evidence.coverage ? prepared.evidence.coverage : null,
+    storageBytes: prepared.storageBytes != null ? prepared.storageBytes : null,
+    videoBytes,
+    timings,
+  };
 }
 
 function providerSubmissionAmbiguousOrSpent(prepared) {
@@ -249,16 +566,15 @@ function providerSubmissionAmbiguousOrSpent(prepared) {
   return false;
 }
 
-async function retainReservation(reservation, prepared, content, admission, note) {
+async function retainReservation(reservation, prepared, content, admission, spentUsd, note, settlement = null) {
   if (!reservation || !reservation.reservationToken) return;
   await consumeMultimediaAuthorization({
     env: process.env,
     reservationToken: reservation.reservationToken,
     contentId: content._id || content.contentId,
     platformContentId: content.platformContentId,
-    spentUsd: prepared && prepared.transcriptionSubmitted === true
-      ? (admission && admission.transcriptionUsd) || 0
-      : 0,
+    spentUsd: Number(spentUsd) || 0,
+    settlement,
     note,
   });
 }
@@ -282,5 +598,7 @@ async function releaseOrDiscard(content, claimed, reason) {
 }
 
 module.exports = {
+  buildSettlement,
+  paidSubmissionOccurred,
   processSameInvocationMultimedia,
 };

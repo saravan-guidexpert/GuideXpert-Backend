@@ -48,7 +48,8 @@ async function noteIngestedContent(content, options = {}) {
       ) {
         const { processSameInvocationMultimedia } = require('../media/sameInvocation');
         const processed = await processSameInvocationMultimedia(content, { ...options, env });
-        if (processed.ok) {
+        // processed.processed with ok:false is a paid but schema-invalid response; it is recorded, not re-attempted.
+        if (processed.ok || processed.processed === true) {
           return {
             ok: true,
             eligible: true,

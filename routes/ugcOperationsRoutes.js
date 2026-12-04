@@ -328,6 +328,65 @@ function buildOperationsRouter(options = {}) {
     sendRead(res, await readMultimediaAuthorizationStatus({ env }));
   }));
 
+  // Read-only status of the single-use historical multimedia upgrade. Never executes anything.
+  router.get('/historical-multimedia-upgrade', gate, handle(async (req, res) => {
+    const { readHistoricalUpgradeStatus } = require('../services/ugc/classification/historicalMultimediaUpgrade');
+    sendRead(res, await readHistoricalUpgradeStatus());
+  }));
+
+  // Queues exactly one authorized historical upgrade for the Vercel dispatcher. POST only.
+  // Requires an administrator with the explicit approve_multimedia_upgrade grant, the exact content id,
+  // the exact grant and financial-authorization codes, and a client request key (idempotency).
+  // It performs no inference, no media download and no Actor run, and accepts no budget from the client.
+  router.post('/historical-multimedia-upgrade/queue', gate, handle(async (req, res) => {
+    const token = tokenFrom(req);
+    if (isPreviewToken(token)) return refuseExecution(req, res);
+    const admin = await attachOperatorGrants(req.admin);
+    const decision = decideOperation(admin, 'approve_multimedia_upgrade');
+    if (!decision.allowed) {
+      return res.status(decision.status).json({ success: false, code: decision.code, message: decision.message, providerRequests: 0 });
+    }
+    const body = req.body || {};
+    if (body.confirm !== true) {
+      return res.status(400).json({ success: false, code: 'explicit_confirmation_required', providerRequests: 0 });
+    }
+    const { queueHistoricalUpgrade } = require('../services/ugc/classification/historicalMultimediaUpgrade');
+    const result = await queueHistoricalUpgrade({
+      env,
+      contentId: body.contentId,
+      grantCode: body.grantCode,
+      authorizationCode: body.authorizationCode,
+      requestKey: body.requestKey,
+      actorId: req.admin._id,
+      fetch: options.fetch,
+      lookup: options.lookup,
+    });
+    if (!result.ok) {
+      return res.status(result.status || 409).json({
+        success: false,
+        code: result.code,
+        missing: result.missing || undefined,
+        reason: result.reason || undefined,
+        message: 'The historical upgrade was not queued.',
+        providerRequests: 0,
+        openaiRequests: 0,
+        apifyActorRuns: 0,
+        ignoredClientBudget: Boolean(body.budget || body.authorization || body.spendingLimit || body.reservationUsd),
+      });
+    }
+    return res.status(result.status).json({
+      success: true,
+      queued: result.queued === true,
+      duplicate: result.duplicate === true,
+      grant: result.grant,
+      handoff: result.handoff || null,
+      providerRequests: 0,
+      openaiRequests: 0,
+      apifyActorRuns: 0,
+      message: result.message || 'Already queued for this request key.',
+    });
+  }));
+
   router.get('/requests/:requestKey', gate, handle(async (req, res) => {
     const admin = await attachOperatorGrants(req.admin);
     const result = await readOperationProgress(req.params.requestKey, admin);

@@ -5,6 +5,8 @@ const { LIMITS } = require('./limits');
 const { buildEvidence } = require('../classification/evidence');
 const { directoryBytes } = require('./storage');
 
+const TRANSCRIPT_REQUEST_CHAR_CAP = 1500;
+
 function textOf(field) {
   return field && field.availability === 'present' && typeof field.value === 'string' ? field.value : null;
 }
@@ -39,16 +41,38 @@ function buildEvidencePackage(input) {
     slidesKnown: input.slidesKnown || slides.length,
     slidesProcessed: slides.length,
     slidesComplete: slides.length > 0 && slides.length === (input.slidesKnown || slides.length),
-    transcript: input.transcript ? 'present' : 'missing',
-    audio: input.audio || { present: false },
+    transcript: input.transcript ? 'present' : (input.transcriptionState === 'received_empty' ? 'empty_no_speech_text' : 'missing'),
+    // Never carry a filesystem path into the evidence package.
+    audio: input.audio
+      ? {
+        present: input.audio.present === true,
+        speechLikely: input.audio.speechLikely === true,
+        nearSilence: input.audio.nearSilence === true,
+        meanVolume: input.audio.meanVolume != null ? input.audio.meanVolume : null,
+        maxVolume: input.audio.maxVolume != null ? input.audio.maxVolume : null,
+        nonSilentRatio: input.audio.nonSilentRatio != null ? input.audio.nonSilentRatio : null,
+        assessment: input.audio.speechAssessment || null,
+        reason: input.audio.reason || null,
+      }
+      : { present: false },
     sampledFramesRepresentEveryEvent: false,
+  };
+  built.evidence.transcription = {
+    state: input.transcriptionState || (input.transcript ? 'received_text' : 'not_attempted'),
+    chars: input.transcript ? String(input.transcript).length : 0,
+    // The request carries the transcript whole up to this many characters, then records that it was cut.
+    sentChars: input.transcript ? Math.min(String(input.transcript).length, TRANSCRIPT_REQUEST_CHAR_CAP) : 0,
+    truncatedForRequest: Boolean(input.transcript) && String(input.transcript).length > TRANSCRIPT_REQUEST_CHAR_CAP,
   };
   built.evidence.missingEvidence = [];
   if (!caption) built.evidence.missingEvidence.push('caption');
   if (['reel', 'image', 'carousel', 'video'].includes(input.contentType) && frames.length + slides.length === 0) {
     built.evidence.missingEvidence.push('image');
   }
-  if (input.audio && input.audio.speechLikely && !input.transcript) built.evidence.missingEvidence.push('transcript');
+  // received_empty means transcription ran and returned no speech text; that is not a missing transcript.
+  if (input.audio && input.audio.speechLikely && !input.transcript && input.transcriptionState !== 'received_empty') {
+    built.evidence.missingEvidence.push('transcript');
+  }
   if (input.contentType === 'carousel' && (input.slidesKnown || 0) > slides.length) built.evidence.missingEvidence.push('carousel_slides');
   return built;
 }

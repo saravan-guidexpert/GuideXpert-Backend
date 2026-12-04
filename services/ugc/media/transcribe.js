@@ -24,6 +24,17 @@ function estimateTranscriptionUsd(durationSeconds) {
   };
 }
 
+/** Keeps only numeric usage fields the provider reported; never persists content. */
+function sanitizeProviderUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const out = {};
+  for (const key of ['seconds', 'input_tokens', 'output_tokens', 'total_tokens']) {
+    if (Number.isFinite(Number(usage[key]))) out[key] = Number(usage[key]);
+  }
+  if (typeof usage.type === 'string') out.type = usage.type.slice(0, 20);
+  return Object.keys(out).length ? out : null;
+}
+
 async function transcribeAudio(file, options = {}) {
   const env = options.env || process.env;
   const estimate = estimateTranscriptionUsd(options.durationSeconds);
@@ -56,7 +67,8 @@ async function transcribeAudio(file, options = {}) {
   const bytes = fs.readFileSync(file);
   const form = new FormData();
   form.append('file', new Blob([bytes]), path.basename(file) || 'audio.mp3');
-  form.append('model', 'gpt-4o-mini-transcribe');
+  // The requested model must be the approved and priced model recorded in the ledger.
+  form.append('model', MODEL_ID);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.deadlineMs || 45000);
   try {
@@ -69,30 +81,28 @@ async function transcribeAudio(file, options = {}) {
     const raw = await response.text();
     let body = null;
     try { body = JSON.parse(raw); } catch { body = null; }
-    if (!response.ok || !body || typeof body.text !== 'string') {
-      return {
-        ok: false,
-        code: 'provider_failure',
-        submitted: true,
-        model: MODEL_ID,
-        estimate,
-        httpStatus: response.status,
-      };
-    }
+    const base = { submitted: true, model: MODEL_ID, estimate, httpStatus: response.status };
+    if (!response.ok) return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'http_error' };
+    if (!body) return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'response_not_json' };
+    if (typeof body.text !== 'string') return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'text_field_missing' };
+    const text = body.text.replace(/\s+/g, ' ').trim().slice(0, 8000);
     return {
+      ...base,
       ok: true,
-      submitted: true,
-      model: MODEL_ID,
       endpoint: ENDPOINT,
-      estimate,
-      text: body.text.slice(0, 8000),
-      httpStatus: response.status,
+      // A successful but empty result is a distinct, billed outcome: no speech text was returned.
+      state: text ? 'received_text' : 'received_empty',
+      text,
+      chars: text.length,
+      providerUsage: sanitizeProviderUsage(body.usage),
     };
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
     return {
       ok: false,
       code: aborted ? 'timeout' : 'submission_unknown',
+      state: 'failed',
+      failure: aborted ? 'timeout' : 'submission_unknown',
       submitted: true,
       model: MODEL_ID,
       estimate,
