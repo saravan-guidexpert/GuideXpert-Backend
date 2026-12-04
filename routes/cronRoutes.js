@@ -8,6 +8,11 @@ const { isOsviConfigured } = require('../utils/osviService');
 const { processOsviOutboundForPhone } = require('../utils/osviOutboundProcessor');
 const { hasCronSecretConfigured, isValidCronSecret } = require('../utils/cronSecret');
 const {
+  verifyUgcExternalCronBearer,
+  verifyUgcScheduleCronAccess,
+  ugcExternalAuthVerificationResult,
+} = require('../utils/ugcExternalCronAuth');
+const {
   cronFailurePayload,
   logDbError,
   safeErrorSummary,
@@ -509,10 +514,17 @@ async function ugcDispatch(req, res) {
   }
 }
 
-router.get('/ugc-schedule', verifyCronSecret, ugcSchedule);
+// External cron-job.org may use UGC_EXTERNAL_CRON_SECRET on GET only (Bearer).
+// POST and all other cron routes remain shared CRON_SECRET / GUIDEXPERT_CRON_SECRET.
+router.get('/ugc-schedule', verifyUgcScheduleCronAccess, ugcSchedule);
 router.post('/ugc-schedule', verifyCronSecret, ugcSchedule);
 router.get('/ugc-dispatch', verifyCronSecret, ugcDispatch);
 router.post('/ugc-dispatch', verifyCronSecret, ugcDispatch);
+
+// Read-only auth probe for external UGC scheduling. No schedule/dispatch side effects.
+router.get('/ugc-external-auth', verifyUgcExternalCronBearer, (req, res) => {
+  return res.status(200).json(ugcExternalAuthVerificationResult());
+});
 
 router.get('/health', (req, res) => {
   res.status(200).json({
