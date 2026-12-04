@@ -45,6 +45,17 @@ const ugcMultimediaAuthorizationSchema = new mongoose.Schema({
   consumedContentId: { type: mongoose.Schema.Types.ObjectId, default: null },
   consumedPlatformContentId: { type: String, default: null, maxlength: 120 },
   spentUsd: { type: Number, default: 0, min: 0, max: 1 },
+  // Itemized ledger: confirmed (usage-derived), estimated (fixed ceiling), unresolved exposure. Never invoice data.
+  settlement: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Optional single-content bind for an owner-approved historical multimedia upgrade.
+  // When set, reservation/consume may only target this content id (quota stays 1).
+  boundContentId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  boundPlatformContentId: { type: String, default: null, maxlength: 120 },
+  historicalUpgrade: { type: Boolean, default: false },
+  upgradeReason: { type: String, default: null, maxlength: 300 },
+  // The append-only historical upgrade grant this financial authorization is paired with.
+  upgradeGrantCode: { type: String, default: null, maxlength: 120 },
+  upgradeBoundAt: { type: Date, default: null },
   notes: { type: String, default: '', maxlength: 500 },
   audit: {
     type: [{

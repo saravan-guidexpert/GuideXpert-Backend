@@ -165,24 +165,91 @@ async function extractAudio(source, directory, probe, options = {}) {
   ], options);
   if (result.code !== 0 || !fs.existsSync(output)) return { ok: false, code: 'audio_extraction_failed', present: false };
   const detected = await runCommand(ffmpeg, [
-    '-i', output, '-af', 'volumedetect', '-f', 'null', '-',
+    '-i', output, '-af', `volumedetect,silencedetect=noise=${SILENCE_NOISE_DB}dB:d=${SILENCE_MIN_SECONDS}`, '-f', 'null', '-',
   ], options);
-  const match = /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/.exec(detected.stderr || '');
-  const meanVolume = match ? Number(match[1]) : null;
-  const nearSilence = meanVolume != null && meanVolume <= -50;
+  // Second, independent measurement: energy inside the speech band (roughly 300 Hz to 3.4 kHz).
+  const banded = await runCommand(ffmpeg, [
+    '-i', output, '-af', 'highpass=f=300,lowpass=f=3400,volumedetect', '-f', 'null', '-',
+  ], options);
+  const speech = assessSpeechAvailability({
+    detectStderr: detected.stderr || '',
+    bandStderr: banded.stderr || '',
+    durationSeconds: probe && probe.durationSeconds,
+  });
   return {
     ok: true,
     present: true,
-    speechLikely: !nearSilence,
-    nearSilence,
-    meanVolume,
+    speechLikely: speech.speechLikely,
+    nearSilence: speech.silent,
+    meanVolume: speech.meanVolume,
+    maxVolume: speech.maxVolume,
+    nonSilentRatio: speech.nonSilentRatio,
+    speechBandMeanVolume: speech.speechBandMeanVolume,
+    speechAssessment: speech.assessment,
+    speechSignals: speech.signals,
     file: output,
     bytes: fs.statSync(output).size,
-    reason: nearSilence ? 'near_silence' : 'audio_present_speech_unconfirmed',
+    reason: speech.silent ? 'near_silence' : 'audio_present_speech_unconfirmed',
+  };
+}
+
+const SILENCE_NOISE_DB = -45;
+const SILENCE_MIN_SECONDS = 0.4;
+
+function matchNumber(text, pattern) {
+  const match = pattern.exec(text || '');
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Speech availability from several independent measurements, never mean volume alone.
+ * Audio is only called silent when the overall level, the loudest peak and the share of non-silent time
+ * all agree. Anything else is "speech possible" and goes to the transcription model, whose result
+ * (text, empty, or failed) is the final word and is recorded explicitly.
+ */
+function assessSpeechAvailability(input = {}) {
+  const meanVolume = matchNumber(input.detectStderr, /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
+  const maxVolume = matchNumber(input.detectStderr, /max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
+  const speechBandMeanVolume = matchNumber(input.bandStderr, /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
+  let silentSeconds = 0;
+  const durations = [...String(input.detectStderr || '').matchAll(/silence_duration:\s*(\d+(?:\.\d+)?)/g)];
+  for (const item of durations) silentSeconds += Number(item[1]);
+  const total = Number(input.durationSeconds);
+  const hasTrailingOpenSilence = /silence_start:/.test(input.detectStderr || '')
+    && (String(input.detectStderr).match(/silence_start:/g) || []).length > durations.length;
+  const nonSilentRatio = Number.isFinite(total) && total > 0 && !hasTrailingOpenSilence
+    ? Math.max(0, Math.min(1, 1 - (silentSeconds / total)))
+    : null;
+  const quietOverall = meanVolume != null && meanVolume <= -50;
+  const quietPeak = maxVolume == null || maxVolume <= -35;
+  const littleActiveTime = nonSilentRatio == null || nonSilentRatio <= 0.05;
+  const silent = quietOverall && quietPeak && littleActiveTime;
+  const speechBandDeltaDb = meanVolume != null && speechBandMeanVolume != null
+    ? Number((speechBandMeanVolume - meanVolume).toFixed(1))
+    : null;
+  let assessment = 'speech_possible';
+  if (silent) assessment = 'silent';
+  else if (quietOverall) assessment = 'low_level_audio_speech_possible';
+  return {
+    silent,
+    speechLikely: !silent,
+    assessment,
+    meanVolume,
+    maxVolume,
+    nonSilentRatio: nonSilentRatio == null ? null : Number(nonSilentRatio.toFixed(3)),
+    speechBandMeanVolume,
+    signals: {
+      quietOverall,
+      quietPeak,
+      littleActiveTime,
+      speechBandDeltaDb,
+      decidedBy: silent ? 'level_peak_and_active_time_agree' : 'at_least_one_signal_shows_activity_or_is_unmeasured',
+    },
   };
 }
 
 module.exports = {
+  assessSpeechAvailability,
   runCommand,
   probeMedia,
   extractFrames,

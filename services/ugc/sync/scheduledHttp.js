@@ -6,6 +6,7 @@ const { connectionIdentity, decideScheduledMode } = require('./productionSchedul
 const { reserveDueOccurrences } = require('./scheduledOccurrence');
 const { getUgcConnection } = require('../db/connection');
 const { createLiveExecutionEngine } = require('../execution/live');
+const { VERCEL_FUNCTION_MAX_MS, SAFETY_MARGIN_MS } = require('../media/budgetMs');
 
 let simulation = null;
 
@@ -193,9 +194,32 @@ async function handleDispatchRequest(input = {}) {
       batchSize: 1,
     });
   }
+  // Multimedia needs the real function budget, not the short provider-polling budget. The polling budget
+  // (default 20 s) is below the same-invocation floor, so using it left every deferred handoff unprocessed.
+  const functionBudgetMs = Number.isFinite(input.functionBudgetMs)
+    ? input.functionBudgetMs
+    : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
+  const functionRemaining = () => functionBudgetMs - (Date.now() - started);
   let multimedia = null;
-  const multimediaRemaining = budgetMs - (Date.now() - started);
-  if (multimediaRemaining > 8000 && env.UGC_CLASSIFICATION_ENABLED === 'true' && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true') {
+  let historicalUpgrade = null;
+  const multimediaEnabled = env.UGC_CLASSIFICATION_ENABLED === 'true' && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true';
+  if (functionRemaining() > 8000 && multimediaEnabled) {
+    // The single queued historical upgrade (if any) runs first; it is bound to one grant and never loops.
+    try {
+      const { processQueuedHistoricalUpgrades } = require('../classification/historicalMultimediaUpgrade');
+      historicalUpgrade = await processQueuedHistoricalUpgrades({
+        env,
+        now,
+        remainingMs: functionRemaining(),
+        deadlineMs: Math.max(10000, functionRemaining() - 15000),
+      });
+    } catch (err) {
+      historicalUpgrade = { ok: false, code: (err && err.code) || 'historical_upgrade_dispatch_failed', processed: 0 };
+    }
+  }
+  const multimediaRemaining = functionRemaining();
+  const spentOnUpgrade = Boolean(historicalUpgrade && historicalUpgrade.processed > 0);
+  if (!spentOnUpgrade && multimediaRemaining > 8000 && multimediaEnabled) {
     try {
       const { processDeferredMultimedia } = require('../media/deferred');
       multimedia = await processDeferredMultimedia({
@@ -203,13 +227,14 @@ async function handleDispatchRequest(input = {}) {
         env,
         now,
         remainingMs: multimediaRemaining,
+        deadlineMs: Math.max(10000, multimediaRemaining - 15000),
       });
     } catch (err) {
       multimedia = { ok: false, code: (err && err.code) || 'deferred_multimedia_failed', processed: 0 };
     }
   }
   let classification = null;
-  const classificationRemaining = budgetMs - (Date.now() - started);
+  const classificationRemaining = functionRemaining();
   if (classificationRemaining > 2000 && env.UGC_CLASSIFICATION_ENABLED === 'true') {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
@@ -237,6 +262,13 @@ async function handleDispatchRequest(input = {}) {
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,
+      historicalUpgrade: historicalUpgrade
+        ? {
+          ok: historicalUpgrade.ok === true,
+          processed: historicalUpgrade.processed || 0,
+          code: historicalUpgrade.code || null,
+        }
+        : null,
       multimedia: multimedia
         ? {
           ok: multimedia.ok === true,

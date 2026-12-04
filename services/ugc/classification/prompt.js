@@ -2,7 +2,7 @@
 
 const { PRECEDENCE, TAXONOMY_VERSION, genreIds, UNCLASSIFIED } = require('./taxonomy');
 
-const PROMPT_VERSION = 'ugc-genre-prompt-2';
+const PROMPT_VERSION = 'ugc-genre-prompt-3';
 
 const SYSTEM_PROMPT = [
   'You classify one social-media item into the approved GuideXpert genre taxonomy and produce static content intelligence in the same JSON object.',
@@ -18,7 +18,13 @@ const SYSTEM_PROMPT = [
   'keyTakeaways: up to five concise grounded points. topics: up to eight. keywords: up to twelve.',
   'contentIntent may be educational, entertainment, informational, mixed, or unknown. It is separate from promotionalIntent.',
   'languages is an array of detected content languages. Also set language to the primary language or null.',
-  'evidenceCoverage reports which evidence kinds were present: caption, frames, slides, transcript, audio, plus a short note.',
+  'evidenceTypes lists which supplied evidence kinds you relied on. Use only values from the "Allowed evidenceTypes" line in the user message, copied exactly. Never invent labels such as frames, audio, video, or text. Use [] when relying on nothing.',
+  'evidenceReferences entries must copy an id from the supplied evidence list and the exact kind printed beside that id. Cite only evidence you actually relied on.',
+  'evidenceCoverage reports which evidence kinds were actually supplied in this request: caption, frames, slides, transcript, audio, plus a short note. Set a flag to true only if that evidence was supplied. Never mark transcript or audio true when the user message says the transcript or audio was not supplied or returned no speech text.',
+  'Frame images are attached in order after the evidence list, each preceded by a label naming its evidence id and timestamp. Sampled frames are not the full video.',
+  'If a transcription status line says no speech text was returned, do not claim anything was said. Use only captions and visible content, and list transcript in missingEvidence only when it was unavailable, not when no speech was detected.',
+  'For mixed-language or transliterated text (for example Telugu with English), write the title, summary, topics, and takeaways in English, set languages to the languages actually present (for example Telugu and English), and keep proper nouns as written. Do not translate meaning you cannot see in the evidence.',
+  'detailedGenre must name a specific subgenre (for example "Workplace friendship lifestyle vlog"), not repeat the taxonomy id. contentSummary should state who or what is shown, what happens, and the point of the item, in 40 to 100 words.',
   'Presentation style may be vlog, tutorial, interview, skit, review, commentary, performance, announcement, other, or unknown.',
   'Promotional intent may be none, promotional, sponsored, or unknown.',
   'A coding tutorial is Technology and AI first and Education and Learning second. Reel is a format. Tutorial is a presentation style.',

@@ -13,7 +13,7 @@ const {
   isGenreId,
 } = require('./taxonomy');
 const { PROMPT_VERSION } = require('./prompt');
-const { presentIds } = require('./evidence');
+const { presentIds, presentItems, suppliedCoverage, allowedEvidenceTypes } = require('./evidence');
 
 const MAX_EXPLANATION = 600;
 const MAX_SECONDARY = 3;
@@ -158,6 +158,10 @@ function validateClassification(payload, evidence) {
     const allowed = presentIds(evidence);
     for (const reference of payload.evidenceReferences) {
       if (!reference || typeof reference.id !== 'string' || !allowed.has(reference.id)) errors.push('unsupported_evidence');
+      else {
+        const item = presentItems(evidence).find((candidate) => candidate.id === reference.id);
+        if (item && reference.kind !== item.kind) errors.push('evidence_reference_kind');
+      }
     }
     const claimed = new Set(payload.evidenceReferences.map((reference) => reference && reference.kind).filter(Boolean));
     const visualClaim = ['image', 'frame', 'scene', 'visual_context'].some((kind) => claimed.has(kind));
@@ -212,6 +216,12 @@ function validateClassification(payload, evidence) {
       for (const key of ['caption', 'frames', 'slides', 'transcript', 'audio']) {
         if (typeof coverage[key] !== 'boolean') errors.push('evidence_coverage');
       }
+      if (evidence) {
+        const supplied = suppliedCoverage(evidence);
+        for (const key of ['caption', 'frames', 'slides', 'transcript', 'audio']) {
+          if (coverage[key] === true && supplied[key] !== true) errors.push('evidence_coverage_unsupported');
+        }
+      }
       if (!(coverage.note === null || (typeof coverage.note === 'string' && coverage.note.length <= 200))) {
         errors.push('evidence_coverage');
       }
@@ -251,6 +261,29 @@ function validateClassification(payload, evidence) {
   return { ok: errors.length === 0, errors: [...new Set(errors)] };
 }
 
+/**
+ * Bounded, content-free diagnostics for rejected enum-like labels. Labels are
+ * model-chosen identifiers (not user content) and are restricted to a safe charset.
+ */
+function rejectedEnumValues(payload, evidence) {
+  const safe = (value) => (typeof value === 'string' ? value.replace(/[^A-Za-z0-9_:. -]/g, '?').slice(0, 40) : `(${typeof value})`);
+  const out = {};
+  if (payload && Array.isArray(payload.evidenceTypes)) {
+    const allowed = new Set(evidence ? allowedEvidenceTypes(evidence) : EVIDENCE_TYPE_IDS);
+    const rejected = payload.evidenceTypes.filter((type) => !allowed.has(type)).slice(0, 8).map(safe);
+    if (rejected.length) out.evidenceTypes = rejected;
+  }
+  if (payload && Array.isArray(payload.evidenceReferences)) {
+    const kinds = payload.evidenceReferences
+      .map((reference) => reference && reference.kind)
+      .filter((kind) => !EVIDENCE_TYPE_IDS.includes(kind))
+      .slice(0, 8)
+      .map(safe);
+    if (kinds.length) out.evidenceReferenceKinds = kinds;
+  }
+  return out;
+}
+
 function stringList(value, maxItems, maxLength) {
   return Array.isArray(value) && value.length <= maxItems && value.every((item) => typeof item === 'string' && item.trim() && item.length <= maxLength);
 }
@@ -262,6 +295,8 @@ module.exports = {
   MAX_DETAILED_GENRE,
   MAX_SUMMARY,
   MAX_TAKEAWAY,
+  EVIDENCE_TYPE_IDS,
+  rejectedEnumValues,
   sanitizeClassification,
   parseClassification,
   validateClassification,

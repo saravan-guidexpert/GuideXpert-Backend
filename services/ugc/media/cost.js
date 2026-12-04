@@ -17,7 +17,11 @@ const CACHED_INPUT_USD_PER_MILLION = 0.01;
 const CACHE_WRITE_30M_USD_PER_MILLION = 0.125;
 const OUTPUT_USD_PER_MILLION = 0.5;
 const MAX_OUTPUT_TOKENS = 1024;
-const TEXT_TOKEN_CEILING = 1600;
+// Default text-input ceiling used only when the real request has not been built yet.
+// Fixed instructions plus the strict schema are about 10,000 characters, bounded at 2.4 characters per
+// token (about 4,300 tokens), plus evidence text capped per item. Callers with a real request pass
+// textTokens from boundedTextTokens(), which is never clamped down.
+const TEXT_TOKEN_CEILING = 6500;
 
 function resizeForHighDetail(width, height) {
   const srcW = Math.max(1, Number(width) || LIMITS.maxImageEdge);
@@ -47,7 +51,8 @@ function classificationExposure(input = {}) {
   const images = Math.min(LIMITS.maxFrames, Math.max(0, Number(input.images) || 0));
   const perImage = imageTokens(input.width || LIMITS.maxImageEdge, input.height || LIMITS.maxImageEdge);
   const imageInput = images * perImage.tokens;
-  const textInput = Math.min(TEXT_TOKEN_CEILING, Math.max(0, Number(input.textTokens) || TEXT_TOKEN_CEILING));
+  const provided = Number(input.textTokens);
+  const textInput = Number.isFinite(provided) && provided > 0 ? Math.ceil(provided) : TEXT_TOKEN_CEILING;
   const inputTokens = imageInput + textInput;
   const expectedUncachedUsd = (inputTokens * INPUT_USD_PER_MILLION) / 1e6;
   const maximumWriteUsd = (inputTokens * CACHE_WRITE_30M_USD_PER_MILLION) / 1e6;

@@ -114,9 +114,9 @@ async function processDeferredMultimedia(options = {}) {
       contentId: String(content._id),
       ...outcome,
     });
-    if (outcome.ok && outcome.processed) {
-      processed += 1;
-      // Single-use authorization: stop after first successful consume path.
+    if (outcome.processed === true || outcome.reservationRetained === true) {
+      if (outcome.ok) processed += 1;
+      // Single-use authorization: stop after the first path that consumed it, valid response or not.
       break;
     }
   }

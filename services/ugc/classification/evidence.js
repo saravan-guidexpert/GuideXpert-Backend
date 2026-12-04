@@ -121,6 +121,62 @@ function presentIds(evidence) {
   return new Set((evidence.items || []).filter((item) => item.availability === 'present').map((item) => item.id));
 }
 
+function presentItems(evidence) {
+  return ((evidence && evidence.items) || []).filter((item) => item.availability === 'present');
+}
+
+function presentKinds(evidence) {
+  const kinds = [];
+  for (const item of presentItems(evidence)) {
+    if (!kinds.includes(item.kind)) kinds.push(item.kind);
+  }
+  return kinds;
+}
+
+/**
+ * The only evidenceTypes values a response may use for this evidence:
+ * kinds that are actually present plus the evidence mode.
+ */
+function allowedEvidenceTypes(evidence) {
+  const types = presentKinds(evidence);
+  const mode = evidence && evidence.mode;
+  if (mode && !types.includes(mode)) types.push(mode);
+  return types;
+}
+
+/**
+ * Coverage derived from what was really supplied. The model may not claim more
+ * than this, and persisted coverage always reflects it.
+ */
+function suppliedCoverage(evidence) {
+  const kinds = new Set(presentKinds(evidence));
+  return {
+    caption: kinds.has('caption'),
+    frames: kinds.has('frame'),
+    slides: kinds.has('image'),
+    transcript: kinds.has('transcript'),
+    audio: AUDIO_KINDS.some((kind) => kinds.has(kind)),
+  };
+}
+
+/** Metadata about what was supplied; never contains transcript or media content. */
+function summarizeSupplied(evidence) {
+  const items = presentItems(evidence);
+  const counts = {};
+  for (const item of items) counts[item.kind] = (counts[item.kind] || 0) + 1;
+  const transcription = (evidence && evidence.transcription) || null;
+  return {
+    mode: (evidence && evidence.mode) || null,
+    kinds: counts,
+    imagesSupplied: (counts.frame || 0) + (counts.image || 0),
+    transcript: {
+      supplied: (counts.transcript || 0) > 0,
+      state: transcription && transcription.state ? transcription.state : ((counts.transcript || 0) > 0 ? 'received_text' : 'not_supplied'),
+      chars: (items.find((item) => item.kind === 'transcript') || { value: '' }).value.length,
+    },
+  };
+}
+
 function assessEvidence(evidence) {
   const items = (evidence && evidence.items) || [];
   const present = (kind) => items.some((item) => item.kind === kind && item.availability === 'present');
@@ -188,6 +244,11 @@ module.exports = {
   buildEvidence,
   evidenceMode,
   presentIds,
+  presentItems,
+  presentKinds,
+  allowedEvidenceTypes,
+  suppliedCoverage,
+  summarizeSupplied,
   assessEvidence,
   prepareMediaAcquisition,
   prepareTranscriptAcquisition,

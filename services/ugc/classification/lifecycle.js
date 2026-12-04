@@ -6,13 +6,14 @@ const UgcClassificationAttempt = require('../../../models/UgcClassificationAttem
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const { sanitizeError } = require('../execution/sanitize');
 const { approvedModelId, classifyEvidence } = require('./gemini');
-const { sanitizeClassification, validateClassification } = require('./validate');
+const { sanitizeClassification, validateClassification, rejectedEnumValues } = require('./validate');
 const { PROMPT_VERSION } = require('./prompt');
 const { TAXONOMY_VERSION, UNCLASSIFIED } = require('./taxonomy');
-const { assessEvidence, evidenceFromStoredContent, prepareMediaAcquisition, prepareTranscriptAcquisition } = require('./evidence');
+const { assessEvidence, evidenceFromStoredContent, prepareMediaAcquisition, prepareTranscriptAcquisition, suppliedCoverage, summarizeSupplied } = require('./evidence');
 const { admitClassification } = require('./budget');
 const { classificationWritesBlocked } = require('./writeGate');
 const { classifyLiveWithAdmission } = require('./openai');
+const { verifyRunningGrant } = require('./historicalUpgradeGrant');
 
 const CONFIDENCE_REVIEW_THRESHOLD = 0.85;
 const MAX_ATTEMPTS = 1;
@@ -51,7 +52,11 @@ function storedStatus(output) {
   return 'classified';
 }
 
-function abstainOutput(evidence, assessment) {
+/**
+ * Abstention that attributes the real model. Without an explicit attribution the legacy
+ * mock/approved id is used, which is only correct when no live provider was involved.
+ */
+function abstainOutput(evidence, assessment, attribution = {}) {
   const format = evidence.dimensions && evidence.dimensions.contentFormat && evidence.dimensions.contentFormat.availability === 'present'
     ? evidence.dimensions.contentFormat.value
     : 'unknown';
@@ -60,7 +65,7 @@ function abstainOutput(evidence, assessment) {
     schemaVersion: 'ugc-classification-1',
     taxonomyVersion: TAXONOMY_VERSION,
     promptVersion: PROMPT_VERSION,
-    modelId: approvedModelId(),
+    modelId: attribution.modelId || approvedModelId(),
     status: 'insufficient_evidence',
     primaryGenre: UNCLASSIFIED.id,
     secondaryGenres: [],
@@ -85,15 +90,31 @@ function abstainOutput(evidence, assessment) {
     contentSummary: null,
     contentIntent: 'unknown',
     keyTakeaways: [],
+    // Coverage reports what was supplied, even when no usable classification came back.
     evidenceCoverage: {
-      caption: false,
-      frames: false,
-      slides: false,
-      transcript: false,
-      audio: false,
+      ...suppliedCoverage(evidence),
       note: 'Insufficient evidence for content intelligence.',
     },
   };
+}
+
+const USAGE_KEYS = ['inputTokens', 'cachedInputTokens', 'cacheWrite30mTokens', 'cacheWrite12hTokens', 'outputTokens', 'usageDerivedCostUsd'];
+
+function usageFields(usage) {
+  const out = {};
+  for (const key of USAGE_KEYS) out[key] = usage && usage[key] != null ? usage[key] : null;
+  return out;
+}
+
+/**
+ * confirmed_usage: provider-reported token usage priced at verified rates (not an invoice).
+ * unknown: a paid submission occurred but the provider reported no usage; exposure stays unresolved.
+ * none: nothing was submitted to a paid provider.
+ */
+function chargeFor(provider, submitted, usage) {
+  if (provider !== 'openai' || submitted !== true) return { state: 'none', usd: 0 };
+  if (usage && usage.usageDerivedCostUsd != null) return { state: 'confirmed_usage', usd: usage.usageDerivedCostUsd };
+  return { state: 'unknown', usd: null };
 }
 
 function contentIdentity(content) {
@@ -119,14 +140,68 @@ async function findStored(contentId) {
   return UgcContentClassification.findOne({ contentId, active: true }).lean();
 }
 
-async function storeClassification(attempt, evidence, output, now) {
-  const active = await UgcContentClassification.findOne({ contentId: attempt.contentId }).sort({ version: -1 });
-  if (active) return { locked: Boolean(active.locked), duplicate: true, classification: active.toObject() };
+function humanProtectedClassification(row) {
+  if (!row) return false;
+  if (row.locked === true) return true;
+  return row.reviewStatus === 'approved' || row.reviewStatus === 'corrected';
+}
+
+/**
+ * A person reviewed or corrected this row. A system lock (set after an automated upgrade) is not a review.
+ * No grant, flag, or prior upgrade can ever supersede a human-reviewed classification.
+ */
+function humanReviewedClassification(row) {
+  if (!row) return false;
+  if (row.reviewStatus === 'approved' || row.reviewStatus === 'corrected' || row.reviewStatus === 'insufficient') return true;
+  return (Array.isArray(row.corrections) ? row.corrections : []).some(
+    (entry) => entry && !String(entry.reviewerId || '').startsWith('system:')
+  );
+}
+
+/**
+ * Decide whether an upgrade run may supersede the active row. A system-locked or already-upgraded row
+ * can be superseded only by a verified, running, single-use grant bound to this content and this exact row.
+ */
+async function upgradeGate(row, options, contentId) {
+  if (!row) return { ok: true };
+  if (humanReviewedClassification(row)) return { ok: false, code: 'human_locked' };
+  const systemLockedOrUpgraded = row.locked === true || (row.evidenceMode && row.evidenceMode !== 'metadata_only');
+  if (!systemLockedOrUpgraded) return { ok: true };
+  const verified = await verifyRunningGrant({ ...options, contentId }, row);
+  if (verified.ok) return { ok: true, grant: verified.grant };
+  return {
+    ok: false,
+    code: row.evidenceMode && row.evidenceMode !== 'metadata_only' ? 'multimedia_upgrade_already_applied' : 'human_locked',
+  };
+}
+
+async function storeClassification(attempt, evidence, output, now, options = {}) {
+  const active = await UgcContentClassification.findOne({ contentId: attempt.contentId, active: true });
+  let supersedeGrant = null;
+  if (active && options.multimediaUpgrade !== true) {
+    return { locked: Boolean(active.locked), duplicate: true, classification: active.toObject ? active.toObject() : active };
+  }
+  if (active && options.multimediaUpgrade === true) {
+    const activeRow = active.toObject ? active.toObject() : active;
+    const gate = await upgradeGate(activeRow, options, attempt.contentId);
+    if (!gate.ok) {
+      return {
+        locked: gate.code === 'human_locked' ? true : Boolean(active.locked),
+        duplicate: true,
+        code: gate.code,
+        classification: activeRow,
+      };
+    }
+    supersedeGrant = gate.grant || null;
+    if (supersedeGrant && (Number(active.version) || 1) + 1 !== supersedeGrant.targetVersion) {
+      return { locked: Boolean(active.locked), duplicate: true, code: 'upgrade_target_version_mismatch', classification: activeRow };
+    }
+  }
   const created = await UgcContentClassification.create({
     contentId: attempt.contentId,
     platform: attempt.platform,
     platformContentId: attempt.platformContentId,
-    version: 1,
+    version: active ? (Number(active.version) || 1) + 1 : 1,
     active: false,
     locked: false,
     primaryGenre: output.primaryGenre,
@@ -137,6 +212,10 @@ async function storeClassification(attempt, evidence, output, now) {
     evidenceMode: evidence.mode,
     evidenceFingerprint: evidence.fingerprint,
     modelId: output.modelId,
+    provider: options.attribution ? options.attribution.provider || null : null,
+    modelCalled: options.attribution && options.attribution.modelCalled != null ? options.attribution.modelCalled : null,
+    failureReason: options.attribution ? options.attribution.failureReason || null : null,
+    evidenceSupplied: summarizeSupplied(evidence),
     taxonomyVersion: TAXONOMY_VERSION,
     promptVersion: PROMPT_VERSION,
     classifiedAt: now,
@@ -147,18 +226,139 @@ async function storeClassification(attempt, evidence, output, now) {
     status: storedStatus(output),
     reviewStatus: 'unreviewed',
     modelOutput: output,
-    corrections: [],
+    corrections: options.multimediaUpgrade === true
+      ? [{
+        action: 'multimedia_upgrade',
+        reviewerId: 'system:historical-multimedia-upgrade',
+        at: now,
+        note: (options.upgradeReason || 'Owner-approved historical multimedia upgrade').slice(0, 300),
+      }]
+      : [],
+    provenance: supersedeGrant
+      ? [{
+        action: 'granted_historical_upgrade',
+        at: now,
+        actor: 'system:historical-multimedia-upgrade',
+        grantCode: supersedeGrant.code,
+        supersedes: { classificationId: String(active._id), version: Number(active.version) || 1 },
+        note: 'Promoted only after schema validation and persistence; the superseded version is preserved, not unlocked or deleted.',
+      }]
+      : [],
     sourceAttemptId: attempt._id,
   });
+  // The candidate is persisted (inactive) before anything authoritative changes.
+  const persisted = await UgcContentClassification.findById(created._id).select('_id active').lean();
+  if (!persisted) throw Object.assign(new Error('Classification candidate was not persisted.'), { code: 'candidate_not_persisted' });
   if (active) {
-    await UgcContentClassification.updateOne({ _id: active._id, active: true }, { $set: { active: false } });
+    const demoted = await UgcContentClassification.updateOne({ _id: active._id, active: true }, { $set: { active: false } });
+    if (demoted.modifiedCount !== 1) {
+      return {
+        locked: Boolean(active.locked),
+        duplicate: true,
+        code: 'upgrade_prior_changed',
+        classification: active.toObject ? active.toObject() : active,
+        candidateId: created._id,
+      };
+    }
   }
-  const activated = await UgcContentClassification.findOneAndUpdate(
-    { _id: created._id, active: false },
-    { $set: { active: true } },
+  let activated = null;
+  try {
+    activated = await UgcContentClassification.findOneAndUpdate(
+      { _id: created._id, active: false },
+      {
+        $set: {
+          active: true,
+          // Permanent protection against a second inference after a successful multimedia upgrade.
+          locked: options.multimediaUpgrade === true && options.lockAfterUpgrade !== false,
+        },
+      },
+      { new: true }
+    ).lean();
+  } catch {
+    activated = null;
+  }
+  if (!activated && active) {
+    // Promotion failed: the previously authoritative row is restored untouched.
+    await UgcContentClassification.updateOne({ _id: active._id, active: false }, { $set: { active: true } });
+    return {
+      locked: Boolean(active.locked),
+      duplicate: true,
+      code: 'upgrade_promotion_failed',
+      classification: active.toObject ? active.toObject() : active,
+      candidateId: created._id,
+    };
+  }
+  return {
+    classification: activated,
+    upgraded: Boolean(active),
+    previousClassificationId: active ? active._id : null,
+  };
+}
+
+async function reopenAttemptForMultimediaUpgrade(identity, evidence, existingAttempt, options = {}) {
+  const now = options.now || new Date();
+  const grant = options.upgradeGrant || null;
+  const { attemptHistory: priorHistory, ...snapshotSource } = existingAttempt;
+  const snapshot = {
+    ...snapshotSource,
+    snapshotAt: now.toISOString(),
+    snapshotReason: grant ? `before granted upgrade ${grant.code}` : 'before multimedia upgrade',
+  };
+  const upgrade = {
+    grantCode: grant ? grant.code : null,
+    targetVersion: grant ? grant.targetVersion : null,
+    priorUpgrade: existingAttempt.upgrade || null,
+    reason: options.upgradeReason || 'Owner-approved historical multimedia upgrade',
+    authorizationCode: options.authorizationCode || 'ugc-production-multimedia-1',
+    priorStatus: existingAttempt.status,
+    priorClassificationId: existingAttempt.classificationId || null,
+    priorEvidenceFingerprint: existingAttempt.evidenceFingerprint,
+    priorPromptVersion: existingAttempt.promptVersion,
+    priorModelId: existingAttempt.modelId,
+    approvedContentId: String(identity.contentId),
+    at: now.toISOString(),
+  };
+  const updated = await UgcClassificationAttempt.findOneAndUpdate(
+    { _id: existingAttempt._id, contentId: identity.contentId, status: existingAttempt.status, attemptCount: existingAttempt.attemptCount },
+    {
+      $push: { attemptHistory: snapshot },
+      $set: {
+        evidenceFingerprint: evidence.fingerprint,
+        taxonomyVersion: TAXONOMY_VERSION,
+        promptVersion: PROMPT_VERSION,
+        modelId: options.modelId || approvedModelId(),
+        status: 'pending',
+        attemptCount: 0,
+        maxAttempts: MAX_ATTEMPTS,
+        ambiguous: false,
+        leaseToken: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        submissionStarted: false,
+        error: { code: null, message: null, retryable: false, submission: null },
+        invalidResponseSummary: null,
+        provider: null,
+        modelCalled: null,
+        failureReason: null,
+        usageState: null,
+        chargeState: null,
+        providerResponse: null,
+        evidenceSupplied: null,
+        usage: {
+          inputTokens: null,
+          cachedInputTokens: null,
+          cacheWrite30mTokens: null,
+          cacheWrite12hTokens: null,
+          outputTokens: null,
+          usageDerivedCostUsd: null,
+        },
+        upgrade,
+      },
+    },
     { new: true }
   ).lean();
-  return { classification: activated };
+  if (!updated) return { ok: false, code: 'attempt_changed', duplicate: true, attempt: existingAttempt };
+  return { ok: true, attempt: updated, upgraded: true, priorAttemptPreserved: upgrade };
 }
 
 async function enqueueClassification(content, evidence, options = {}) {
@@ -170,12 +370,49 @@ async function enqueueClassification(content, evidence, options = {}) {
   if (!evidence || evidence.fingerprint == null) return failure('invalid_evidence', 'Evidence is required.');
   const key = idempotencyKey(identity);
   const stored = await findStored(identity.contentId);
-  if (stored) {
-    const attempt = await UgcClassificationAttempt.findOne({ contentId: identity.contentId }).lean();
-    return { ok: true, duplicate: true, classification: stored, attempt };
-  }
   const existingAttempt = await UgcClassificationAttempt.findOne({ contentId: identity.contentId }).lean();
-  if (existingAttempt) return { ok: true, duplicate: true, attempt: existingAttempt };
+  if (options.multimediaUpgrade === true) {
+    const gate = await upgradeGate(stored, options, identity.contentId);
+    if (!gate.ok) {
+      return {
+        ok: false,
+        code: gate.code,
+        duplicate: true,
+        classification: stored,
+        attempt: existingAttempt,
+      };
+    }
+    if (existingAttempt && existingAttempt.upgrade && existingAttempt.upgrade.at) {
+      // A recorded upgrade is permanent unless this exact running grant, not the one that made it, applies.
+      const alreadyThisGrant = gate.grant && existingAttempt.upgrade.grantCode === gate.grant.code;
+      if (alreadyThisGrant && existingAttempt.status === 'pending' && existingAttempt.submissionStarted !== true) {
+        // An earlier run of this same grant reopened the attempt but stopped before any submission: reuse it.
+        const reused = await UgcClassificationAttempt.findOneAndUpdate(
+          { _id: existingAttempt._id, status: 'pending', submissionStarted: { $ne: true } },
+          { $set: { evidenceFingerprint: evidence.fingerprint } },
+          { new: true }
+        ).lean();
+        if (reused) return { ok: true, attempt: reused, upgraded: true, reused: true };
+      }
+      if (!gate.grant || alreadyThisGrant) {
+        return {
+          ok: false,
+          code: 'multimedia_upgrade_already_recorded',
+          duplicate: true,
+          classification: stored,
+          attempt: existingAttempt,
+        };
+      }
+    }
+    if (existingAttempt) {
+      return reopenAttemptForMultimediaUpgrade(identity, evidence, existingAttempt, { ...options, upgradeGrant: gate.grant || null });
+    }
+  } else {
+    if (stored) {
+      return { ok: true, duplicate: true, classification: stored, attempt: existingAttempt };
+    }
+    if (existingAttempt) return { ok: true, duplicate: true, attempt: existingAttempt };
+  }
   const now = options.now || new Date();
   let status = 'pending';
   if (presentCount(evidence) === 0) status = options.waitForEvidence ? 'awaiting_evidence' : 'insufficient_evidence';
@@ -196,17 +433,27 @@ async function enqueueClassification(content, evidence, options = {}) {
   } catch (err) {
     if (err && err.code === 11000) {
       const raced = await UgcClassificationAttempt.findOne({ contentId: identity.contentId }).lean();
+      if (options.multimediaUpgrade === true && raced) {
+        return reopenAttemptForMultimediaUpgrade(identity, evidence, raced, options);
+      }
       return { ok: true, duplicate: true, attempt: raced };
     }
     throw err;
   }
   if (status === 'insufficient_evidence') {
-    const stored = await storeClassification(attempt, evidence, abstainOutput(evidence, assessEvidence(evidence)), now);
-    await UgcClassificationAttempt.updateOne({ _id: attempt._id }, { $set: { classificationId: stored.classification._id } });
+    const assessment = assessEvidence(evidence);
+    const storedRow = await storeClassification(
+      attempt,
+      evidence,
+      abstainOutput(evidence, assessment, { modelId: attempt.modelId }),
+      now,
+      { ...options, attribution: { provider: 'none', modelCalled: false, failureReason: assessment.reason } }
+    );
+    await UgcClassificationAttempt.updateOne({ _id: attempt._id }, { $set: { classificationId: storedRow.classification._id } });
     attempt = await UgcClassificationAttempt.findById(attempt._id).lean();
-    return { ok: true, attempt, classification: stored.classification };
+    return { ok: true, attempt, classification: storedRow.classification };
   }
-  return { ok: true, attempt: attempt.toObject() };
+  return { ok: true, attempt: attempt.toObject ? attempt.toObject() : attempt };
 }
 
 async function claimAttempt(options = {}) {
@@ -218,6 +465,8 @@ async function claimAttempt(options = {}) {
       status: { $in: ['pending', 'budget_blocked', 'provider_unavailable'] },
       ambiguous: { $ne: true },
       submissionStarted: { $ne: true },
+      // An attempt reopened by an upgrade grant is only ever processed by that grant's own run.
+      'upgrade.grantCode': { $in: [null] },
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
     },
     {
@@ -246,10 +495,33 @@ async function finishAttempt(attempt, leaseToken, patch) {
 async function processAttempt(attempt, evidence, options = {}) {
   if (!attempt || attempt.status !== 'processing') return failure('not_processing', 'Only a claimed attempt can be processed.');
   const locked = await UgcContentClassification.findOne({ contentId: attempt.contentId, active: true, locked: true }).lean();
-  if (locked) return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: 'human_locked', message: 'A human correction is locked.', retryable: false, submission: null } });
+  if (locked && options.multimediaUpgrade !== true) {
+    return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: 'human_locked', message: 'A human correction is locked.', retryable: false, submission: null } });
+  }
+  if (locked && options.multimediaUpgrade === true) {
+    const gate = await upgradeGate(locked, options, attempt.contentId);
+    if (!gate.ok) {
+      return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: gate.code, message: 'A protected classification is locked.', retryable: false, submission: null } });
+    }
+  }
   const duplicate = await findStored(attempt.contentId);
-  if (duplicate) {
+  if (duplicate && options.multimediaUpgrade !== true) {
     return finishAttempt(attempt, attempt.leaseToken, { status: duplicate.locked ? 'skipped' : 'classified', classificationId: duplicate._id, error: { code: 'duplicate_classification', message: 'This content already has a stored classification.', retryable: false, submission: null } });
+  }
+  if (duplicate && options.multimediaUpgrade === true) {
+    const gate = await upgradeGate(duplicate, options, attempt.contentId);
+    if (!gate.ok) {
+      return finishAttempt(attempt, attempt.leaseToken, {
+        status: 'skipped',
+        classificationId: duplicate._id,
+        error: {
+          code: gate.code,
+          message: gate.code === 'human_locked' ? 'A human correction is locked.' : 'Multimedia upgrade already applied.',
+          retryable: false,
+          submission: null,
+        },
+      });
+    }
   }
   const media = prepareMediaAcquisition();
   const transcript = prepareTranscriptAcquisition();
@@ -258,7 +530,7 @@ async function processAttempt(attempt, evidence, options = {}) {
   }
   const assessment = assessEvidence(evidence);
   if (!assessment.sufficient) {
-    const output = abstainOutput(evidence, assessment);
+    const output = abstainOutput(evidence, assessment, { modelId: attempt.modelId });
     const validation = validateClassification(output, evidence);
     if (!validation.ok) {
       return finishAttempt(attempt, attempt.leaseToken, {
@@ -268,16 +540,40 @@ async function processAttempt(attempt, evidence, options = {}) {
     }
     const owned = await UgcClassificationAttempt.findOne({ _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing' }).lean();
     if (!owned) return failure('stale_worker', 'The classification lease is no longer current.');
-    const stored = await storeClassification(attempt, evidence, output, options.now || new Date());
-    if (stored.locked) {
-      return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: 'human_locked', message: 'A human correction is locked.', retryable: false, submission: null } });
+    if (options.upgradeGrantCode) {
+      // A granted upgrade never promotes an abstention over the existing authoritative classification.
+      const failedUpgrade = await finishAttempt(attempt, attempt.leaseToken, {
+        status: 'review_required',
+        error: { code: 'insufficient_evidence', message: 'The upgrade evidence was insufficient; the existing classification is preserved.', retryable: false, submission: null },
+        provider: 'none',
+        modelCalled: false,
+        chargeState: 'none',
+        failureReason: assessment.reason,
+        evidenceSupplied: summarizeSupplied(evidence),
+      });
+      return { ...failedUpgrade, modelCalled: false, submitted: false, promoted: false };
+    }
+    const stored = await storeClassification(attempt, evidence, output, options.now || new Date(), {
+      ...options,
+      attribution: { provider: 'none', modelCalled: false, failureReason: assessment.reason },
+    });
+    if (stored.duplicate === true) {
+      return finishAttempt(attempt, attempt.leaseToken, {
+        status: 'skipped',
+        error: { code: stored.code || (stored.locked ? 'human_locked' : 'duplicate_classification'), message: 'Classification could not be stored.', retryable: false, submission: null },
+      });
     }
     const finished = await finishAttempt(attempt, attempt.leaseToken, {
       status: 'review_required',
       classificationId: stored.classification._id,
       error: { code: null, message: null, retryable: false, submission: null },
+      provider: 'none',
+      modelCalled: false,
+      chargeState: 'none',
+      failureReason: assessment.reason,
+      evidenceSupplied: summarizeSupplied(evidence),
     });
-    return { ...finished, modelCalled: false };
+    return { ...finished, modelCalled: false, submitted: false };
   }
   const marked = await UgcClassificationAttempt.updateOne(
     { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing', submissionStarted: { $ne: true } },
@@ -309,57 +605,142 @@ async function processAttempt(attempt, evidence, options = {}) {
     }
   } catch (err) {
     const sanitized = sanitizeError(err);
-    return finishAttempt(attempt, attempt.leaseToken, {
+    const submitted = context.submitted === true;
+    const charge = chargeFor(provider, submitted, err && err.usage);
+    const finished = await finishAttempt(attempt, attempt.leaseToken, {
       status: 'submission_unknown',
       ambiguous: true,
       submissionStarted: true,
       error: { ...sanitized, code: 'ambiguous_submission', retryable: false, submission: 'ambiguous' },
+      provider,
+      modelCalled: provider === 'openai' ? submitted : false,
+      failureReason: String((err && err.code) || 'submission_failed').slice(0, 80),
+      chargeState: charge.state,
+      providerResponse: err && err.responseMeta ? err.responseMeta : null,
+      evidenceSupplied: summarizeSupplied(evidence),
+      ...(err && err.usage ? { usage: usageFields(err.usage), usageState: 'reported' } : { usageState: submitted ? 'unreported' : 'not_submitted' }),
     });
+    return { ...finished, submitted, modelCalled: provider === 'openai' ? submitted : false, usage: (err && err.usage) || null, chargeState: charge.state };
   }
-  if (context.submitted) {
+  const submitted = context.submitted === true;
+  if (submitted) {
     await UgcClassificationAttempt.updateOne(
       { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing' },
       { $set: { submissionStarted: true } }
     );
   }
+  const live = provider === 'openai';
+  const resultProvider = result.provider || provider;
+  const charge = chargeFor(provider, submitted, result.usage);
+  const accounting = {
+    provider: resultProvider,
+    modelCalled: live ? submitted : false,
+    chargeState: charge.state,
+    usageState: live ? (result.usage ? 'reported' : (submitted ? 'unreported' : 'not_submitted')) : 'not_applicable',
+    ...(result.usage ? { usage: usageFields(result.usage) } : {}),
+    providerResponse: result.responseMeta ? { ...result.responseMeta, outputState: result.outputState || null } : null,
+    evidenceSupplied: summarizeSupplied(evidence),
+  };
+  // Record provider usage before response validation so invalid output never hides a paid request.
+  try {
+    await UgcClassificationAttempt.updateOne(
+      { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing' },
+      { $set: accounting }
+    );
+  } catch { /* the final patch carries the same accounting */ }
+  const attribution = {
+    provider: resultProvider,
+    modelCalled: accounting.modelCalled,
+    failureReason: null,
+  };
+  const attributedModelId = result.modelId || attempt.modelId;
+  // The system, not the model, owns attribution. The model's echoed id is never trusted.
   const sanitized = sanitizeClassification(result.output);
+  if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) sanitized.modelId = attributedModelId;
   const validation = validateClassification(sanitized, evidence);
   if (!validation.ok) {
-    const output = abstainOutput(evidence, { reason: 'invalid_model_response', missingEvidence: [] });
+    const reason = (result.outputState && result.outputState !== 'ok' ? result.outputState : validation.errors[0] || 'invalid_model_response').slice(0, 80);
+    // The payload may be null (unparseable) or a non-object; summaries must never throw after a paid response.
+    const payload = sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized) ? sanitized : {};
+    const output = abstainOutput(evidence, { reason: 'invalid_model_response', missingEvidence: [] }, { modelId: attributedModelId });
     output.explanation = 'The model output did not match the classification schema. It was not requested again.';
-    const stored = await storeClassification(attempt, evidence, output, options.now || new Date());
-    return finishAttempt(attempt, attempt.leaseToken, {
+    // A granted upgrade records the failure on the attempt and grant only; the authoritative row stays as it was.
+    const stored = options.upgradeGrantCode
+      ? { classification: null }
+      : await storeClassification(attempt, evidence, output, options.now || new Date(), {
+        ...options,
+        attribution: { ...attribution, failureReason: reason },
+      });
+    const finished = await finishAttempt(attempt, attempt.leaseToken, {
       status: 'review_required',
-      classificationId: stored.classification ? stored.classification._id : null,
+      ...(options.upgradeGrantCode ? {} : { classificationId: stored.classification ? stored.classification._id : null }),
       error: {
         code: 'invalid_model_response',
         message: validation.errors.join(',').slice(0, 300),
         retryable: false,
         submission: null,
       },
+      ...accounting,
+      failureReason: reason,
       invalidResponseSummary: {
         validationErrors: validation.errors.slice(0, 12),
-        keys: sanitized && typeof sanitized === 'object' ? Object.keys(sanitized).slice(0, 40) : [],
-        missingEvidenceType: sanitized && sanitized.missingEvidence == null ? 'absent' : Array.isArray(sanitized.missingEvidence) ? 'array' : typeof (sanitized && sanitized.missingEvidence),
+        outputState: result.outputState || null,
+        keys: payload ? Object.keys(payload).slice(0, 40) : [],
+        rejectedValues: rejectedEnumValues(payload, evidence),
+        missingEvidenceType: payload.missingEvidence == null ? 'absent' : Array.isArray(payload.missingEvidence) ? 'array' : typeof payload.missingEvidence,
         blankMissingEvidenceRemoved: Array.isArray(result.output && result.output.missingEvidence)
-          && Array.isArray(sanitized.missingEvidence)
-          && result.output.missingEvidence.length !== sanitized.missingEvidence.length,
+          && Array.isArray(payload.missingEvidence)
+          && result.output.missingEvidence.length !== payload.missingEvidence.length,
       },
     });
+    return {
+      ...finished,
+      submitted,
+      modelCalled: accounting.modelCalled,
+      usage: result.usage || null,
+      chargeState: charge.state,
+      invalidResponse: true,
+      promoted: false,
+    };
   }
   result.output = sanitized;
+  // Coverage describes what was supplied; the model can neither add to nor subtract from it.
+  const modelCoverageNote = result.output.evidenceCoverage && typeof result.output.evidenceCoverage.note === 'string'
+    ? result.output.evidenceCoverage.note
+    : null;
+  result.output.evidenceCoverage = { ...suppliedCoverage(evidence), note: modelCoverageNote };
   if (typeof result.output.modelConfidence === 'number' && result.output.modelConfidence < CONFIDENCE_REVIEW_THRESHOLD) {
     result.output.reviewRequired = true;
   }
   const owned = await UgcClassificationAttempt.findOne({ _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing' }).lean();
   if (!owned) return failure('stale_worker', 'The classification lease is no longer current.');
-  const stored = await storeClassification(attempt, evidence, result.output, options.now || new Date());
-  if (stored.locked) {
-    return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: 'human_locked', message: 'A human correction is locked.', retryable: false, submission: null } });
+  const stored = await storeClassification(attempt, evidence, result.output, options.now || new Date(), { ...options, attribution });
+  if (stored.duplicate === true) {
+    return finishAttempt(attempt, attempt.leaseToken, {
+      status: 'skipped',
+      error: { code: stored.code || (stored.locked ? 'human_locked' : 'duplicate_classification'), message: 'Classification could not be stored.', retryable: false, submission: null },
+      ...accounting,
+    });
   }
   const status = result.output.reviewRequired === true || result.output.status === 'insufficient_evidence' ? 'review_required' : 'classified';
-  const finished = await finishAttempt(attempt, attempt.leaseToken, { status, classificationId: stored.classification._id, error: { code: null, message: null, retryable: false, submission: null } });
-  return { ...finished, modelCalled: true };
+  const finished = await finishAttempt(attempt, attempt.leaseToken, {
+    status,
+    classificationId: stored.classification._id,
+    error: { code: null, message: null, retryable: false, submission: null },
+    ...accounting,
+  });
+  return {
+    ...finished,
+    submitted,
+    modelCalled: accounting.modelCalled,
+    usage: result.usage || null,
+    chargeState: charge.state,
+    upgraded: stored.upgraded === true,
+    promoted: stored.upgraded === true,
+    classificationVersion: stored.classification ? stored.classification.version : null,
+    classificationRowId: stored.classification ? stored.classification._id : null,
+    previousClassificationId: stored.previousClassificationId || null,
+  };
 }
 
 async function recoverExpiredLeases(options = {}) {
@@ -516,12 +897,15 @@ async function runClassificationPass(options = {}) {
 }
 
 module.exports = {
+  humanReviewedClassification,
   MAX_ATTEMPTS,
   DEFAULT_LEASE_MS,
   enqueueClassification,
+  reopenAttemptForMultimediaUpgrade,
   claimAttempt,
   processAttempt,
   recoverExpiredLeases,
   publicClassificationState,
   runClassificationPass,
+  humanProtectedClassification,
 };

@@ -13,6 +13,7 @@ const PERMISSIONS = [
   'approve_provider_execution',
   'manage_privacy',
   'request_ai_comparison',
+  'approve_multimedia_upgrade',
 ];
 
 const ugcOperatorGrantSchema = new mongoose.Schema({
