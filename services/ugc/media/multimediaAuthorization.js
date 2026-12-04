@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const mongoose = require('mongoose');
 const UgcMultimediaAuthorization = require('../../../models/UgcMultimediaAuthorization');
 
@@ -14,7 +15,24 @@ function mongoReady() {
   return mongoose.connection && mongoose.connection.readyState === 1;
 }
 
-function retireLocalAuthorizationFile(now = new Date()) {
+function isVercelRuntime(env = process.env) {
+  return Boolean(env.VERCEL || env.VERCEL_ENV);
+}
+
+function mayWriteLocalAuthorizationFile(env = process.env) {
+  // Vercel deployments are read-only outside /tmp. Never mkdir/write .ugc-validation there.
+  return !isVercelRuntime(env);
+}
+
+function retireLocalAuthorizationFile(now = new Date(), env = process.env) {
+  if (!mayWriteLocalAuthorizationFile(env)) {
+    return {
+      skipped: true,
+      code: 'local_authorization_write_skipped_vercel',
+      status: 'retired_superseded',
+      codeName: LOCAL_CODE,
+    };
+  }
   let previous = null;
   try {
     previous = JSON.parse(fs.readFileSync(LOCAL_AUTH_PATH, 'utf8'));
@@ -44,24 +62,30 @@ function retireLocalAuthorizationFile(now = new Date()) {
 
 async function prepareProductionMultimediaAuthorization(options = {}) {
   const now = options.now || new Date();
-  const retiredLocal = options.retireLocal === false ? null : retireLocalAuthorizationFile(now);
+  const env = options.env || process.env;
+  let retiredLocal = null;
+  if (options.retireLocal !== false) {
+    retiredLocal = retireLocalAuthorizationFile(now, env);
+  }
   if (!mongoReady()) {
     return {
       ok: false,
       code: 'mongo_unavailable',
-      localRetired: Boolean(retiredLocal),
+      localRetired: Boolean(retiredLocal && !retiredLocal.skipped),
+      localWriteSkipped: Boolean(retiredLocal && retiredLocal.skipped),
       authorization: null,
     };
   }
 
   const existing = await UgcMultimediaAuthorization.findOne({ code: PRODUCTION_CODE }).lean();
-  if (existing && (existing.status === 'active' || existing.status === 'consumed')) {
+  if (existing && (existing.status === 'active' || existing.status === 'reserved' || existing.status === 'consumed')) {
     return {
       ok: true,
       code: 'already_present',
       created: false,
-      activated: existing.status === 'active',
-      localRetired: Boolean(retiredLocal),
+      activated: existing.status === 'active' || existing.status === 'reserved',
+      localRetired: Boolean(retiredLocal && !retiredLocal.skipped),
+      localWriteSkipped: Boolean(retiredLocal && retiredLocal.skipped),
       authorization: existing,
     };
   }
@@ -108,7 +132,8 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
     code: 'prepared_inactive',
     created: !existing,
     activated: false,
-    localRetired: Boolean(retiredLocal),
+    localRetired: Boolean(retiredLocal && !retiredLocal.skipped),
+    localWriteSkipped: Boolean(retiredLocal && retiredLocal.skipped),
     authorization: doc,
     message: 'Production multimedia authorization is prepared but inactive. Explicit owner activation is required before spend.',
   };
@@ -130,7 +155,7 @@ async function readMultimediaAuthorizationStatus(options = {}) {
     productionCode: PRODUCTION_CODE,
     localCode: LOCAL_CODE,
     status: auth ? auth.status : 'missing',
-    executable: Boolean(auth && auth.status === 'active' && auth.remainingQuota > 0 && auth.executed !== true),
+    executable: Boolean(auth && auth.status === 'active' && auth.remainingQuota > 0),
     reservationUsd: auth ? auth.reservationUsd : RESERVATION_USD,
     remainingQuota: auth ? auth.remainingQuota : null,
     activatedAt: auth && auth.activatedAt ? auth.activatedAt.toISOString() : null,
@@ -156,6 +181,9 @@ async function assertMultimediaExecutionAuthorized(options = {}) {
       status: status.status,
       message: 'Production multimedia authorization exists only as prepared_inactive. Owner activation required.',
     };
+  }
+  if (status.status === 'reserved') {
+    return { ok: false, code: 'multimedia_authorization_reserved', executable: false, status: status.status };
   }
   if (status.status === 'consumed' || status.status === 'revoked' || status.status === 'retired_superseded') {
     return { ok: false, code: 'multimedia_authorization_closed', executable: false, status: status.status };
@@ -210,19 +238,100 @@ async function activateMultimediaAuthorization(options = {}) {
   return { ok: true, code: 'activated', authorization: doc };
 }
 
-async function consumeMultimediaAuthorization(options = {}) {
+/**
+ * Atomically reserve the single-use grant before any paid provider submission.
+ */
+async function reserveMultimediaAuthorization(options = {}) {
   if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
   const now = options.now || new Date();
+  const reservationToken = randomUUID().replace(/-/g, '');
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
       code: PRODUCTION_CODE,
       status: 'active',
       remainingQuota: { $gte: 1 },
+      $or: [{ reservationToken: null }, { reservationToken: { $exists: false } }],
     },
+    {
+      $set: {
+        status: 'reserved',
+        remainingQuota: 0,
+        reservationToken,
+        reservedAt: now,
+        reservedContentId: options.contentId || null,
+        reservedPlatformContentId: options.platformContentId || null,
+      },
+      $push: {
+        audit: {
+          action: 'reserved',
+          at: now,
+          actorId: options.actorId || null,
+          note: options.note || 'Single-use multimedia authorization reserved before paid submission.',
+        },
+      },
+    },
+    { new: true }
+  ).lean();
+  return {
+    ok: Boolean(doc),
+    code: doc ? 'reserved' : 'multimedia_authorization_not_reservable',
+    reservationToken: doc ? reservationToken : null,
+    authorization: doc || null,
+  };
+}
+
+async function releaseMultimediaAuthorizationReservation(options = {}) {
+  if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
+  if (!options.reservationToken) return { ok: false, code: 'reservation_token_required' };
+  const now = options.now || new Date();
+  const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
+    {
+      code: PRODUCTION_CODE,
+      status: 'reserved',
+      reservationToken: options.reservationToken,
+    },
+    {
+      $set: {
+        status: 'active',
+        remainingQuota: 1,
+        reservationToken: null,
+        reservedAt: null,
+        reservedContentId: null,
+        reservedPlatformContentId: null,
+      },
+      $push: {
+        audit: {
+          action: 'reservation_released',
+          at: now,
+          actorId: options.actorId || null,
+          note: options.note || 'Multimedia authorization reservation released after failed unpaid path.',
+        },
+      },
+    },
+    { new: true }
+  ).lean();
+  return {
+    ok: Boolean(doc),
+    code: doc ? 'reservation_released' : 'reservation_not_held',
+    authorization: doc || null,
+  };
+}
+
+async function consumeMultimediaAuthorization(options = {}) {
+  if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
+  const now = options.now || new Date();
+  const filter = {
+    code: PRODUCTION_CODE,
+    status: 'reserved',
+  };
+  if (options.reservationToken) filter.reservationToken = options.reservationToken;
+  const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
+    filter,
     {
       $set: {
         status: 'consumed',
         remainingQuota: 0,
+        reservationToken: null,
         consumedAt: now,
         consumedContentId: options.contentId || null,
         consumedPlatformContentId: options.platformContentId || null,
@@ -233,7 +342,7 @@ async function consumeMultimediaAuthorization(options = {}) {
           action: 'consumed',
           at: now,
           actorId: options.actorId || null,
-          note: options.note || 'Single-use multimedia authorization consumed.',
+          note: options.note || 'Single-use multimedia authorization consumed after reserved paid path.',
         },
       },
     },
@@ -241,7 +350,7 @@ async function consumeMultimediaAuthorization(options = {}) {
   ).lean();
   return {
     ok: Boolean(doc),
-    code: doc ? 'consumed' : 'multimedia_authorization_not_active',
+    code: doc ? 'consumed' : 'multimedia_authorization_not_reserved',
     authorization: doc || null,
   };
 }
@@ -251,10 +360,14 @@ module.exports = {
   LOCAL_CODE,
   RESERVATION_USD,
   LOCAL_AUTH_PATH,
+  isVercelRuntime,
+  mayWriteLocalAuthorizationFile,
   retireLocalAuthorizationFile,
   prepareProductionMultimediaAuthorization,
   readMultimediaAuthorizationStatus,
   assertMultimediaExecutionAuthorized,
   activateMultimediaAuthorization,
+  reserveMultimediaAuthorization,
+  releaseMultimediaAuthorizationReservation,
   consumeMultimediaAuthorization,
 };

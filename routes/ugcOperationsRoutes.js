@@ -299,20 +299,32 @@ function buildOperationsRouter(options = {}) {
   }));
 
   // Protected non-provider synthetic multimedia diagnostic (FFmpeg/tmp/cleanup only).
+  // Read-only w.r.t. financial authorizations — never prepare/retire/activate spend grants.
   router.post('/multimedia-runtime-diagnostic', gate, handle(async (req, res) => {
     const { runMultimediaRuntimeDiagnostic } = require('../services/ugc/media/runtimeDiagnostic');
-    const { prepareProductionMultimediaAuthorization } = require('../services/ugc/media/multimediaAuthorization');
-    await prepareProductionMultimediaAuthorization({ retireLocal: true, actorId: req.admin && req.admin._id });
     const result = await runMultimediaRuntimeDiagnostic({ env });
+    if (!result.ok) {
+      return res.status(result.httpStatus || 500).json({
+        success: false,
+        code: result.code || 'multimedia_runtime_failed',
+        stage: result.failedStage || null,
+        message: result.message || 'Multimedia runtime diagnostic failed.',
+        providerRequests: 0,
+        openaiRequests: 0,
+        apifyRequests: 0,
+        steps: result.steps || null,
+        cleanup: result.cleanup || null,
+        versions: result.versions || null,
+        binaries: result.binaries || null,
+        elapsedMs: result.elapsedMs || null,
+      });
+    }
     sendRead(res, result);
   }));
 
+  // Strictly read-only authorization status. Preparation/retirement is script-only.
   router.get('/multimedia-authorization', gate, handle(async (req, res) => {
-    const {
-      prepareProductionMultimediaAuthorization,
-      readMultimediaAuthorizationStatus,
-    } = require('../services/ugc/media/multimediaAuthorization');
-    await prepareProductionMultimediaAuthorization({ retireLocal: true, actorId: req.admin && req.admin._id });
+    const { readMultimediaAuthorizationStatus } = require('../services/ugc/media/multimediaAuthorization');
     sendRead(res, await readMultimediaAuthorizationStatus({ env }));
   }));
 

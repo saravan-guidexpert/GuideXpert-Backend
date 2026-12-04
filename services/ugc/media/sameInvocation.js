@@ -6,7 +6,12 @@ const { releaseDurableClaim, markDurableConsumed } = require('./durableHandoff')
 const { acquireApprovedMedia } = require('./acquire');
 const { prepareMultimedia } = require('./prepare');
 const { admitMultimedia } = require('./cost');
-const { assertMultimediaExecutionAuthorized, consumeMultimediaAuthorization } = require('./multimediaAuthorization');
+const {
+  assertMultimediaExecutionAuthorized,
+  reserveMultimediaAuthorization,
+  releaseMultimediaAuthorizationReservation,
+  consumeMultimediaAuthorization,
+} = require('./multimediaAuthorization');
 const { enqueueClassification } = require('../classification/lifecycle');
 const { classificationWritesBlocked } = require('../classification/writeGate');
 const { createJob, jobFile, removeJob, recoverAbandoned } = require('./storage');
@@ -16,8 +21,8 @@ const { mayRunSameInvocation, processTimeoutForBudget } = require('./budgetMs');
  * Multimedia path for Vercel: claim handoff URLs (local and/or Atlas-encrypted),
  * download into /tmp, prepare evidence, enqueue classification. Does not call
  * OpenAI unless a later classification pass is admitted separately.
- * Transcription inside prepare stays gated by flags and is skipped when
- * options.allowTranscription !== true (default false here to protect the budget).
+ * The single-use financial authorization is atomically reserved before any paid
+ * submission (including optional transcription) and consumed only after success.
  */
 async function processSameInvocationMultimedia(content, options = {}) {
   const env = options.env || process.env;
@@ -61,12 +66,37 @@ async function processSameInvocationMultimedia(content, options = {}) {
 
   recoverAbandoned({ now: new Date() });
 
+  let reservation = null;
+  if (options.consumeAuthorization !== false) {
+    reservation = await reserveMultimediaAuthorization({
+      env,
+      contentId: content._id || content.contentId,
+      platformContentId: content.platformContentId,
+      note: 'Reserved before multimedia download/prepare/transcription path.',
+    });
+    if (!reservation.ok) {
+      return {
+        ok: false,
+        code: reservation.code || 'multimedia_authorization_not_reservable',
+        processed: false,
+        admission,
+        authorization: bound,
+      };
+    }
+  }
+
   const claimed = await claimMediaHandoff('instagram', content.platformContentId, {
     consume: true,
     env,
     claimLeaseMs: options.claimLeaseMs,
   });
   if (!claimed.ok || !claimed.items.length) {
+    if (reservation && reservation.reservationToken) {
+      await releaseMultimediaAuthorizationReservation({
+        reservationToken: reservation.reservationToken,
+        note: 'Released after media handoff missing.',
+      });
+    }
     return { ok: false, code: claimed.code || 'media_handoff_missing', processed: false };
   }
 
@@ -78,6 +108,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       const item = claimed.items[index];
       if (item.expiry && new Date(item.expiry).getTime() <= Date.now()) {
         await releaseOrDiscard(content, claimed, 'media_reference_expired');
+        await releaseReservation(reservation, 'Released after media reference expired.');
         return { ok: false, code: 'media_reference_expired', processed: false, admission };
       }
       const acquired = await acquireApprovedMedia(item.url, {
@@ -88,6 +119,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       });
       if (!acquired.ok || !acquired.body) {
         await releaseOrDiscard(content, claimed, acquired.code || 'media_unavailable');
+        await releaseReservation(reservation, 'Released after media acquire failed.');
         return { ok: false, code: acquired.code || 'media_unavailable', processed: false, admission };
       }
       const name = `source-${index}${acquired.extension || '.bin'}`;
@@ -114,6 +146,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
 
     if (!prepared.ok || !prepared.evidence) {
       await releaseOrDiscard(content, claimed, prepared.reason || prepared.code || 'multimedia_prepare_failed');
+      await releaseReservation(reservation, 'Released after multimedia prepare failed.');
       return {
         ok: false,
         code: prepared.reason || prepared.code || 'multimedia_prepare_failed',
@@ -136,13 +169,14 @@ async function processSameInvocationMultimedia(content, options = {}) {
       } else {
         await discardMediaHandoff('instagram', content.platformContentId);
       }
-      if (options.consumeAuthorization !== false) {
+      if (reservation && reservation.reservationToken) {
         await consumeMultimediaAuthorization({
           env,
+          reservationToken: reservation.reservationToken,
           contentId: content._id || content.contentId,
           platformContentId: content.platformContentId,
-          spentUsd: 0,
-          note: 'Authorization reserved for enqueued multimedia classification evidence package.',
+          spentUsd: prepared.transcriptionSubmitted === true ? admission.transcriptionUsd || 0 : 0,
+          note: 'Consumed after reserved multimedia evidence enqueue.',
         });
       }
     } else if (enqueued.duplicate === true) {
@@ -151,8 +185,10 @@ async function processSameInvocationMultimedia(content, options = {}) {
       } else {
         await discardMediaHandoff('instagram', content.platformContentId);
       }
+      await releaseReservation(reservation, 'Released after duplicate classification enqueue.');
     } else {
       await releaseOrDiscard(content, claimed, enqueued.code || 'enqueue_failed');
+      await releaseReservation(reservation, 'Released after classification enqueue failed.');
     }
 
     return {
@@ -163,6 +199,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       attempt: enqueued.attempt || null,
       admission,
       authorization: bound,
+      reservation: reservation ? { ok: reservation.ok, code: reservation.code } : null,
       budget,
       prepare: {
         operationalState: prepared.operationalState,
@@ -171,6 +208,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
     };
   } catch (error) {
     await releaseOrDiscard(content, claimed, error.code || 'multimedia_processing_failed');
+    await releaseReservation(reservation, 'Released after multimedia processing exception.');
     return {
       ok: false,
       code: error.code || 'multimedia_processing_failed',
@@ -184,12 +222,19 @@ async function processSameInvocationMultimedia(content, options = {}) {
   }
 }
 
+async function releaseReservation(reservation, note) {
+  if (!reservation || !reservation.reservationToken) return;
+  await releaseMultimediaAuthorizationReservation({
+    reservationToken: reservation.reservationToken,
+    note,
+  });
+}
+
 async function releaseOrDiscard(content, claimed, reason) {
   if (claimed && claimed.claimToken) {
     await releaseDurableClaim('instagram', content.platformContentId, claimed.claimToken);
     return;
   }
-  // Local-only claim already consumed the in-memory entry; durable may still hold ready copy.
   if (reason === 'media_unavailable' || reason === 'media_reference_expired') {
     await discardMediaHandoff('instagram', content.platformContentId);
   }

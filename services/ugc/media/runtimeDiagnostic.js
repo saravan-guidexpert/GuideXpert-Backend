@@ -3,15 +3,32 @@
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 const { describeBinaries, resolveFfmpeg, resolveFfprobe } = require('./binaries');
-const { createJob, jobFile, removeJob, recoverAbandoned, managedRoot, directoryBytes } = require('./storage');
+const {
+  createDiagnosticJob,
+  jobFile,
+  removeJob,
+  managedRoot,
+  directoryBytes,
+} = require('./storage');
 const { probeMedia, extractFrames, extractAudio } = require('./process');
 const { encryptionAvailable } = require('./handoffCrypto');
 const { estimateSameInvocationMs } = require('./budgetMs');
 const { readMultimediaAuthorizationStatus } = require('./multimediaAuthorization');
 
+function fail(result, started, stage, code, message, httpStatus = 500) {
+  result.ok = false;
+  result.failedStage = stage;
+  result.code = code;
+  result.message = message;
+  result.httpStatus = httpStatus;
+  result.elapsedMs = Date.now() - started;
+  return result;
+}
+
 /**
  * Protected non-provider synthetic multimedia runtime diagnostic.
- * Uses lavfi-generated media only — no Instagram, OpenAI, Apify, or transcription.
+ * Uses lavfi-generated media only — no Instagram, OpenAI, Apify, transcription,
+ * authorization preparation, retirement, or activation.
  */
 async function runMultimediaRuntimeDiagnostic(options = {}) {
   const started = Date.now();
@@ -19,7 +36,6 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
   const binaries = describeBinaries(options);
   const ffmpeg = resolveFfmpeg(options);
   const ffprobe = resolveFfprobe(options);
-  const recovered = recoverAbandoned({ now: new Date(), staleMs: 1 });
   const estimate = estimateSameInvocationMs({ itemCount: 1, frames: 2, downloadTimeoutMs: 5000 });
 
   const result = {
@@ -29,6 +45,7 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
     apifyRequests: 0,
     transcriptionSubmitted: false,
     classificationSubmitted: false,
+    authorizationMutations: false,
     binaries: {
       ffmpegAvailable: Boolean(ffmpeg),
       ffprobeAvailable: Boolean(ffprobe),
@@ -40,7 +57,7 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
     architecture: {
       platform: process.platform,
       arch: process.arch,
-      vercel: Boolean(env.VERCEL),
+      vercel: Boolean(env.VERCEL || env.VERCEL_ENV),
       tmpdir: managedRoot(),
     },
     encryption: {
@@ -50,7 +67,9 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
     timing: estimate,
     authorization: null,
     steps: {},
-    cleanup: { attempted: false, removed: false, staleRecovered: recovered.removed.length },
+    cleanup: { attempted: false, removed: false, directoryGone: false },
+    failedStage: null,
+    httpStatus: 200,
     elapsedMs: 0,
   };
 
@@ -61,9 +80,7 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
   }
 
   if (!ffmpeg) {
-    result.code = 'binaries_unavailable';
-    result.elapsedMs = Date.now() - started;
-    return result;
+    return fail(result, started, 'binaries', 'binaries_unavailable', 'FFmpeg is not available in this runtime.');
   }
 
   const ffmpegVersion = spawnSync(ffmpeg, ['-version'], { encoding: 'utf8', timeout: 5000 });
@@ -82,13 +99,23 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
     ffprobeFallbackToFfmpeg: ffprobeVersion.status !== 0,
   };
   if (!result.steps.versions.ffmpegOk) {
-    result.code = 'ffmpeg_version_failed';
-    result.elapsedMs = Date.now() - started;
-    return result;
+    return fail(result, started, 'ffmpeg_version', 'ffmpeg_version_failed', 'FFmpeg -version did not succeed.');
   }
 
-  const job = createJob();
-  result.steps.tmpdir = { writable: true, jobId: job.id };
+  let job = null;
+  try {
+    job = createDiagnosticJob();
+  } catch (error) {
+    return fail(
+      result,
+      started,
+      'tmpdir',
+      error.code || 'tmpdir_unavailable',
+      'Temporary diagnostic storage could not be created.'
+    );
+  }
+  result.steps.tmpdir = { writable: true, jobId: job.id, kind: 'diag' };
+
   try {
     const source = jobFile(job.directory, 'synthetic.mp4');
     const generated = spawnSync(ffmpeg, [
@@ -105,7 +132,7 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
       exitCode: generated.status,
     };
     if (!result.steps.syntheticVideo.ok) {
-      result.code = 'synthetic_video_failed';
+      fail(result, started, 'synthetic_video', 'synthetic_video_failed', 'Synthetic video generation failed.');
       return finalize(result, job, started);
     }
 
@@ -118,7 +145,7 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
       height: probe.height,
     };
     if (!probe.valid) {
-      result.code = 'probe_failed';
+      fail(result, started, 'probe', 'probe_failed', 'Media probe failed.');
       return finalize(result, job, started);
     }
 
@@ -132,6 +159,10 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
       count: frames.frames ? frames.frames.length : 0,
       code: frames.code || null,
     };
+    if (!result.steps.frames.ok) {
+      fail(result, started, 'frames', frames.code || 'frames_unavailable', 'Frame extraction failed.');
+      return finalize(result, job, started);
+    }
 
     const audio = await extractAudio(source, job.directory, probe, { ...options, timeoutMs: 15000 });
     result.steps.audio = {
@@ -140,30 +171,77 @@ async function runMultimediaRuntimeDiagnostic(options = {}) {
       nearSilence: audio.nearSilence === true,
       code: audio.code || null,
     };
+    if (!result.steps.audio.ok) {
+      fail(result, started, 'audio', audio.code || 'audio_extraction_failed', 'Audio extraction failed.');
+      return finalize(result, job, started);
+    }
 
     result.steps.bytesUsed = directoryBytes(job.directory);
-    result.ok = result.steps.frames.ok === true && result.steps.audio.ok === true
-      && result.steps.versions.ffmpegOk === true
-      && (result.steps.versions.ffprobeOk === true || result.steps.probe.ok === true);
-    result.code = result.ok ? 'multimedia_runtime_ok' : 'multimedia_runtime_partial';
-    return finalize(result, job, started);
+    const probeOk = result.steps.versions.ffprobeOk === true || result.steps.probe.ok === true;
+    if (!probeOk) {
+      fail(result, started, 'ffprobe', 'ffprobe_unavailable', 'FFprobe did not succeed and FFmpeg probe fallback failed.');
+      return finalize(result, job, started);
+    }
+
+    result.code = 'multimedia_runtime_pending_cleanup';
+    return finalize(result, job, started, { expectSuccess: true });
   } catch (error) {
-    result.code = error.code || 'multimedia_runtime_failed';
-    result.message = error.message;
+    fail(
+      result,
+      started,
+      result.failedStage || 'runtime',
+      error.code || 'multimedia_runtime_failed',
+      error.message || 'Multimedia runtime diagnostic failed.'
+    );
     return finalize(result, job, started);
   }
 }
 
-function finalize(result, job, started) {
+function finalize(result, job, started, options = {}) {
   result.cleanup.attempted = true;
+  if (!job || !job.directory) {
+    result.cleanup.removed = false;
+    result.cleanup.error = 'diagnostic_directory_missing';
+    result.ok = false;
+    if (!result.code || result.code === 'multimedia_runtime_pending_cleanup') {
+      result.code = 'cleanup_failed';
+      result.failedStage = 'cleanup';
+      result.message = 'Diagnostic cleanup could not run because no directory was created.';
+      result.httpStatus = 500;
+    }
+    result.elapsedMs = Date.now() - started;
+    return result;
+  }
+
   try {
     const removed = removeJob(job.directory);
     result.cleanup.removed = removed.removed === true;
-    result.cleanup.directoryGone = !require('fs').existsSync(job.directory);
+    result.cleanup.directoryGone = !fs.existsSync(job.directory);
   } catch (error) {
     result.cleanup.removed = false;
+    result.cleanup.directoryGone = false;
     result.cleanup.error = error.code || 'cleanup_failed';
   }
+
+  const cleanupOk = result.cleanup.removed === true && result.cleanup.directoryGone === true;
+  if (options.expectSuccess) {
+    if (!cleanupOk) {
+      result.ok = false;
+      result.failedStage = 'cleanup';
+      result.code = 'cleanup_failed';
+      result.message = 'Diagnostic media processing succeeded but temporary cleanup failed.';
+      result.httpStatus = 500;
+    } else {
+      result.ok = true;
+      result.failedStage = null;
+      result.code = 'multimedia_runtime_ok';
+      result.message = 'Multimedia runtime diagnostic passed.';
+      result.httpStatus = 200;
+    }
+  } else if (!cleanupOk && !result.cleanup.error) {
+    result.cleanup.error = 'cleanup_incomplete';
+  }
+
   result.elapsedMs = Date.now() - started;
   return result;
 }
