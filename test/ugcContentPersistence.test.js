@@ -124,7 +124,7 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
       type: 'Sidecar',
       ownerId: INSTAGRAM_ID,
       ownerUsername: '___venkat.__.32',
-      url: 'https://www.instagram.com/p/example/?igsh=secret',
+      url: 'https://www.instagram.com/p/DaxoX5GIIer/?igsh=secret',
       timestamp: '2026-07-14T13:46:31.000Z',
       likes: 89,
       comments: 2,
@@ -167,7 +167,8 @@ describe('UGC content and metric persistence', { timeout: 180000, concurrency: 1
     assert.equal(stored.platformContentId, '3941108712640382891');
     assert.equal(stored.contentType, 'carousel');
     assert.equal(stored.caption.availability, 'missing');
-    assert.equal(stored.permalink.value, 'https://www.instagram.com/p/example/');
+    assert.equal(stored.permalink.value, 'https://www.instagram.com/p/DaxoX5GIIer/');
+    assert.equal(stored.permalinkSource, 'provider');
     assert.equal(stored.publishedAt.toISOString(), '2026-07-14T13:46:31.000Z');
     assert.equal(stored.firstDiscoveredAt.toISOString(), OBSERVED);
     assert.equal(stored.schemaVersion, 1);

@@ -219,4 +219,45 @@ describe('historical multimedia upgrade gate', () => {
     assert.ok(reopened.attempt.upgrade);
     assert.equal(reopened.attempt.upgrade.priorStatus, 'review_required');
   });
+
+  test('the speech-test authorization stays inactive and unbound until one reel is named', async () => {
+    const prepared = await prepareProductionMultimediaAuthorization({
+      code: 'ugc-production-multimedia-3',
+      retireLocal: false,
+      reservationUsd: 0.0066,
+      maxDurationSeconds: 60,
+      maxFrames: 4,
+      requiresContentBinding: true,
+      preparedNote: 'Speech test. Not activated.',
+    });
+    assert.equal(prepared.ok, true);
+    assert.equal(prepared.activated, false);
+    assert.equal(prepared.authorization.status, 'prepared_inactive');
+    assert.equal(prepared.authorization.reservationUsd, 0.0066);
+    assert.equal(prepared.authorization.maxDurationSeconds, 60);
+    assert.equal(prepared.authorization.maxFrames, 4);
+    assert.equal(prepared.authorization.requiresContentBinding, true);
+    assert.equal(prepared.authorization.boundContentId, null);
+    assert.equal(prepared.authorization.historicalUpgrade, false);
+
+    const blocked = await activateMultimediaAuthorization({
+      explicitOwnerApproval: true,
+      code: 'ugc-production-multimedia-3',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'content_binding_required');
+    assert.equal((await UgcMultimediaAuthorization.findOne({ code: 'ugc-production-multimedia-3' }).lean()).status, 'prepared_inactive');
+
+    const bound = await bindMultimediaAuthorizationToContent({
+      explicitOwnerApproval: true,
+      code: 'ugc-production-multimedia-3',
+      contentId: APPROVED_CONTENT_ID,
+      platformContentId: APPROVED_PLATFORM_CONTENT_ID,
+      reason: 'test binding only',
+    });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.authorization.status, 'prepared_inactive');
+    assert.equal(bound.authorization.historicalUpgrade, false);
+    await UgcMultimediaAuthorization.deleteOne({ code: 'ugc-production-multimedia-3' });
+  });
 });

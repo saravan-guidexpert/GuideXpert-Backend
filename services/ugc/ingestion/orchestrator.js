@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
+const { recordAccountSyncOutcome } = require('./accountSyncStatus');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcIngestion = require('../../../models/UgcIngestion');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
@@ -156,6 +157,12 @@ async function ingestExecution(executionId, options = {}) {
     if (existing.resultFingerprint !== fingerprint) {
       return failure('result_changed', 'The stored normalized result no longer matches the completed ingestion.');
     }
+    // A replayed completed ingestion repairs an account that still shows an older synchronization state.
+    try {
+      await recordAccountSyncOutcome(existing.accountId, 'completed', existing.completedAt);
+    } catch {
+      // Display field only.
+    }
     return { ok: true, replayed: true, status: 'completed', ingestion: existing };
   }
   const claim = await claimIngestion(execution, fingerprint, { ...options, total: (plan.profile ? 1 : 0) + plan.content.length });
@@ -268,7 +275,15 @@ async function runClaimed(ingestion, token, execution, plan, options) {
     throw Object.assign(new Error('Ingestion stopped before completion was recorded.'), { code: 'interrupted', step: 'completion' });
   }
   const status = failures.length === 0 ? 'completed' : completed.size > 0 ? 'partially_completed' : 'failed';
-  return finish(recorded.ingestion, token, status, failures[0] ? failures[0].code : null, failures[0] ? failures[0].message : null, options);
+  const finished = await finish(recorded.ingestion, token, status, failures[0] ? failures[0].code : null, failures[0] ? failures[0].message : null, options);
+  if (finished && finished.status === status) {
+    try {
+      await recordAccountSyncOutcome(account._id, status, options.clock ? options.clock() : new Date());
+    } catch {
+      // Account status is a display field; it must never fail an ingestion that already completed.
+    }
+  }
+  return finished;
 }
 
 async function finish(ingestion, token, status, code, message, options) {

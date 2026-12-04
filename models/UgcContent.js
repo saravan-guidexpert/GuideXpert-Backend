@@ -3,6 +3,7 @@
 const mongoose = require('mongoose');
 const { bindUgcModel } = require('../services/ugc/db/connection');
 const { AVAILABILITY, PLATFORMS, SCHEMA_VERSION } = require('../services/ugc/persistence/schema');
+const { PERMALINK_SOURCES } = require('../services/ugc/permalink');
 
 const metricSchema = new mongoose.Schema({
   value: { type: mongoose.Schema.Types.Mixed, default: null },
@@ -21,6 +22,11 @@ const ugcContentSchema = new mongoose.Schema({
   caption: { type: metricSchema, required: true },
   description: { type: metricSchema, required: true },
   permalink: { type: metricSchema, required: true },
+  // How the permanent public link was obtained. This is metadata about the
+  // link only; the temporary media download reference lives in
+  // ugc_media_handoffs and is never copied here.
+  permalinkSource: { type: String, enum: [...PERMALINK_SOURCES, null], default: null },
+  permalinkReconciledAt: { type: Date, default: null },
   publishedAt: { type: Date, default: null },
   publishedAtAvailability: { type: String, enum: AVAILABILITY, required: true },
   durationSeconds: { type: metricSchema, required: true },

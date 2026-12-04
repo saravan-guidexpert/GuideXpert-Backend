@@ -467,6 +467,7 @@ async function claimAttempt(options = {}) {
       submissionStarted: { $ne: true },
       // An attempt reopened by an upgrade grant is only ever processed by that grant's own run.
       'upgrade.grantCode': { $in: [null] },
+      ...(options.platform ? { platform: options.platform } : {}),
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
     },
     {
@@ -575,6 +576,10 @@ async function processAttempt(attempt, evidence, options = {}) {
     });
     return { ...finished, modelCalled: false, submitted: false };
   }
+  if (options.provider === 'openai' && typeof options.classify !== 'function' && options.financialAuthority !== true) {
+    // Refused before the attempt is marked as submitted: nothing was sent, so the attempt keeps its place in the queue.
+    return failure('financial_authority_required', 'A reserved financial authority is required before any paid classification request.');
+  }
   const marked = await UgcClassificationAttempt.updateOne(
     { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing', submissionStarted: { $ne: true } },
     { $set: { submissionStarted: true }, $inc: { attemptCount: 1 } }
@@ -594,6 +599,7 @@ async function processAttempt(attempt, evidence, options = {}) {
         context,
         env: options.env,
         fetch: options.fetch,
+        financialAuthority: options.financialAuthority === true,
       });
     } else {
       result = await classifyEvidence(evidence, {
@@ -803,6 +809,144 @@ async function loadStoredEvidence(attempt) {
   return built.ok ? built.evidence : null;
 }
 
+const VISUAL_TYPES = new Set(['reel', 'video', 'carousel', 'image']);
+
+async function restoreClaim(attempt, status, code, message) {
+  const patch = { status, leaseToken: null, leaseExpiresAt: null, leaseOwner: null };
+  if (code) patch.error = { code, message: message || code, retryable: false, submission: null };
+  return UgcClassificationAttempt.findOneAndUpdate(
+    { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing', submissionStarted: { $ne: true } },
+    { $set: patch },
+    { new: true }
+  ).lean();
+}
+
+/** Settlement for a caption or text classification: no transcription, one classification request. */
+function governedSettlement(result, ceilingUsd) {
+  const submitted = Boolean(result && (result.submitted === true || result.modelCalled === true));
+  const usage = result && result.usage ? result.usage : null;
+  const confirmed = submitted && usage && usage.usageDerivedCostUsd != null;
+  const state = !submitted ? 'none' : (confirmed ? 'confirmed_usage' : 'unknown');
+  const confirmedUsd = confirmed ? Number(usage.usageDerivedCostUsd) : 0;
+  const unresolved = state === 'unknown' ? Number(ceilingUsd) || 0 : 0;
+  return {
+    transcription: { model: null, submitted: false, state: 'none', usd: 0, transcriptState: null, providerUsage: null },
+    classification: {
+      model: 'gpt-6-luna',
+      submitted,
+      state,
+      usd: confirmed ? confirmedUsd : null,
+      usage,
+      exposureUpperBoundUsd: state === 'unknown' ? unresolved : null,
+    },
+    confirmedUsd: Number(confirmedUsd.toFixed(8)),
+    estimatedUsd: 0,
+    unresolvedExposureUsd: Number(unresolved.toFixed(8)),
+    spentUsd: Number(confirmedUsd.toFixed(8)),
+  };
+}
+
+/**
+ * The only automatic path that can send a stored-content (caption) classification to a paid provider.
+ * Each attempt needs a live recurring policy and a reservation under its monthly, daily, per-content,
+ * request and concurrency limits. With the policy missing, prepared, paused, revoked, expired or out of
+ * budget the pass sends nothing. Single-use authorizations and historical upgrade grants are never used here.
+ */
+async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
+  const recurring = require('../media/recurringPolicy');
+  const base = { ok: true, provider: 'openai', admission, authority: 'recurring_policy' };
+  const authorized = await recurring.assertRecurringAuthorized({ env, now });
+  if (!authorized.ok) {
+    return { ...base, liveSubmission: 'disabled', providerCalls: 0, processed: 0, results: [], code: authorized.code || 'recurring_policy_inactive' };
+  }
+  const policy = authorized.policy;
+  const results = [];
+  let providerCalls = 0;
+  let stopped = null;
+  for (let index = 0; index < limit; index += 1) {
+    const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs, platform: 'instagram' });
+    if (!attempt) break;
+    let evidence = null;
+    let contentType = null;
+    if (options.evidenceFor) {
+      evidence = await options.evidenceFor(attempt);
+    } else {
+      const UgcContent = require('../../../models/UgcContent');
+      const content = await UgcContent.findById(attempt.contentId).lean();
+      contentType = content ? content.contentType : null;
+      const built = content ? evidenceFromStoredContent(content) : { ok: false };
+      evidence = built.ok ? built.evidence : null;
+    }
+    if (!evidence) {
+      results.push(await finishAttempt(attempt, attempt.leaseToken, {
+        status: 'failed',
+        error: { code: 'evidence_missing', message: 'Stored evidence could not be prepared.', retryable: false, submission: null },
+      }));
+      continue;
+    }
+    if (contentType && VISUAL_TYPES.has(contentType)) {
+      // Visual content is classified only from its media. A caption-only request would use up its one classification.
+      results.push(await restoreClaim(attempt, 'awaiting_evidence', 'awaiting_multimedia_evidence', 'Waiting for authorized media evidence. No caption-only request was sent.'));
+      continue;
+    }
+    if (!assessEvidence(evidence).sufficient) {
+      // Abstention involves no provider, so it needs no financial authority.
+      results.push(await processAttempt(attempt, evidence, { ...options, now, provider: 'openai', admission }));
+      continue;
+    }
+    const reservation = await recurring.reserveRecurringClassification({
+      env,
+      now,
+      contentId: attempt.contentId,
+      platformContentId: attempt.platformContentId,
+      note: 'Reserved before an automatic stored-content classification request.',
+    });
+    if (!reservation.ok) {
+      const code = reservation.code || 'recurring_not_reservable';
+      if (code === 'content_already_admitted') {
+        results.push(await finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code, message: 'This content already used recurring classification spending.', retryable: false, submission: null } }));
+        continue;
+      }
+      const budget = ['recurring_monthly_ceiling', 'recurring_daily_ceiling', 'recurring_transcription_daily_limit', 'recurring_request_daily_limit'].includes(code)
+        || String(code).includes('ceiling') || String(code).includes('daily_limit');
+      results.push(await restoreClaim(attempt, budget ? 'budget_blocked' : 'pending', budget ? code : null, 'The recurring classification policy did not admit this request. Nothing was sent.'));
+      stopped = code;
+      break;
+    }
+    await recurring.markPaidRisk({ reservationToken: reservation.reservationToken });
+    let result;
+    try {
+      result = await processAttempt(attempt, evidence, { ...options, now, provider: 'openai', admission, financialAuthority: true });
+    } catch (error) {
+      // The outcome is unknown, so the whole reservation stays committed as unresolved exposure.
+      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained after an exception during a paid classification path.' });
+      throw error;
+    }
+    const stored = await UgcClassificationAttempt.findById(attempt._id).select('submissionStarted').lean();
+    const provenUnpaid = result && result.submitted === false && result.modelCalled !== true;
+    const paid = result && (result.submitted === true || result.modelCalled === true);
+    if (paid) {
+      providerCalls += 1;
+      const settlement = governedSettlement(result, policy.maxPerContentUsd);
+      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: settlement.spentUsd, settlement, note: 'Settled after an automatic stored-content classification request.' });
+    } else if (provenUnpaid || (stored && stored.submissionStarted !== true && result && result.ok === false)) {
+      await recurring.releaseRecurringReservation({ reservationToken: reservation.reservationToken, note: 'Released: no provider request was started.', reason: (result && result.code) || 'not_submitted', provenUnpaid: true });
+    } else {
+      // Submission state cannot be proven either way: nothing is released.
+      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained because it could not be proven that no provider request began.' });
+    }
+    results.push(result);
+  }
+  return {
+    ...base,
+    liveSubmission: providerCalls > 0 ? 'enabled' : 'disabled',
+    providerCalls,
+    processed: results.length,
+    results,
+    ...(stopped ? { code: stopped } : {}),
+  };
+}
+
 async function runClassificationPass(options = {}) {
   if (classificationWritesBlocked(options.env || process.env, options)) {
     return failure('persistent_validation_database', 'Classifications are not written to the validation database.');
@@ -858,6 +1002,11 @@ async function runClassificationPass(options = {}) {
     return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: results.length, results, admission };
   }
   const provider = requested;
+  if (provider === 'openai') {
+    // Every automatic paid request, caption-only included, is admitted by the recurring policy. Environment
+    // admission alone never starts paid inference.
+    return runGovernedOpenAiPass({ options, env: options.env || process.env, now, limit, admission });
+  }
   let claimed = 0;
   let providerCalls = 0;
   const results = [];

@@ -4,6 +4,8 @@ const { randomUUID } = require('crypto');
 const mongoose = require('mongoose');
 const UgcAiComparisonAttempt = require('../../../../models/UgcAiComparisonAttempt');
 const UgcAiComparison = require('../../../../models/UgcAiComparison');
+const UgcContent = require('../../../../models/UgcContent');
+const { publicPermalink } = require('../../permalink');
 const { compareSubjects } = require('../compare');
 const { assembleComparisonEvidence } = require('./evidence');
 const { buildComparisonFingerprint, sortedSubjects } = require('./fingerprint');
@@ -55,6 +57,47 @@ function publicComparison(doc) {
     parentComparisonId: doc.parentComparisonId ? String(doc.parentComparisonId) : null,
     attemptId: doc.attemptId ? String(doc.attemptId) : null,
   };
+}
+
+function postIdsFromResult(result) {
+  const ids = new Set();
+  const collect = (refs) => {
+    if (!Array.isArray(refs)) return;
+    for (const row of refs.slice(0, 40)) {
+      const id = row && typeof row.id === 'string' ? row.id : null;
+      if (id && id.startsWith('post:')) ids.add(id.slice(5));
+    }
+  };
+  if (result && typeof result === 'object') {
+    collect(result.evidenceReferences);
+    for (const analysis of Array.isArray(result.individualAnalyses) ? result.individualAnalyses.slice(0, 5) : []) {
+      collect(analysis && analysis.evidenceReferences);
+    }
+  }
+  return [...ids].filter((id) => mongoose.Types.ObjectId.isValid(id)).slice(0, 40);
+}
+
+/**
+ * Original-content links for the posts a stored comparison cites. This is a
+ * read of already stored content. It never calls a provider or a model, and
+ * the model never sees these links (evidence.js removes them from its input).
+ */
+async function supportingContentFor(doc) {
+  const ids = postIdsFromResult(doc && doc.result);
+  if (!ids.length) return [];
+  const rows = await UgcContent.find({ _id: { $in: ids } }).select('platform platformContentId contentType contentTypeAvailability permalink').lean();
+  return rows.map((row) => ({
+    contentId: String(row._id),
+    platform: row.platform,
+    format: row.contentTypeAvailability === 'present' && row.contentType ? row.contentType : 'unknown',
+    permalink: publicPermalink(row.permalink, row),
+  }));
+}
+
+async function presentComparison(doc) {
+  const base = publicComparison(doc);
+  if (!base) return base;
+  return { ...base, supportingContent: await supportingContentFor(doc) };
 }
 
 function filtersFromInput(input) {
@@ -265,7 +308,7 @@ async function runAiComparison(input = {}) {
         cached: true,
         reusedExistingReport: true,
         mayIncurAiExpenditure: false,
-        comparison: publicComparison(cached),
+        comparison: await presentComparison(cached),
         providerCalls: getProviderCallCount() - startedCalls,
       };
     }
@@ -293,7 +336,7 @@ async function runAiComparison(input = {}) {
       cached: true,
       reusedExistingReport: true,
       mayIncurAiExpenditure: false,
-      comparison: publicComparison(claimed.comparison),
+      comparison: await presentComparison(claimed.comparison),
       attempt: claimed.attempt,
       providerCalls: getProviderCallCount() - startedCalls,
     };
@@ -318,7 +361,7 @@ async function runAiComparison(input = {}) {
         cached: true,
         reusedExistingReport: true,
         mayIncurAiExpenditure: false,
-        comparison: publicComparison(await UgcAiComparison.findById(current.comparisonId).lean()),
+        comparison: await presentComparison(await UgcAiComparison.findById(current.comparisonId).lean()),
         attempt: current,
         providerCalls: getProviderCallCount() - startedCalls,
       };
@@ -433,7 +476,7 @@ async function runAiComparison(input = {}) {
     cached: false,
     reusedExistingReport: false,
     mayIncurAiExpenditure: provider !== 'mock',
-    comparison: publicComparison(comparison.toObject()),
+    comparison: await presentComparison(comparison.toObject()),
     attempt: await UgcAiComparisonAttempt.findById(marked._id).lean(),
     providerCalls: getProviderCallCount() - startedCalls,
     admission,
@@ -505,7 +548,7 @@ async function getComparisonById(id, input = {}) {
   return {
     ok: true,
     providerCalls: 0,
-    comparison: publicComparison({
+    comparison: await presentComparison({
       ...comparison,
       potentiallyOutdated,
       currentEvidenceFingerprint,
@@ -538,5 +581,6 @@ module.exports = {
   refreshComparison,
   buildEvidenceContext,
   publicComparison,
+  supportingContentFor,
   MODEL_ID,
 };

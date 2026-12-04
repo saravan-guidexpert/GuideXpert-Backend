@@ -19,6 +19,7 @@ const EXPLICIT = new Set([
   'manage_privacy',
   'request_ai_comparison',
   'approve_multimedia_upgrade',
+  'manage_classification_policy',
 ]);
 
 function grantsOf(admin) {

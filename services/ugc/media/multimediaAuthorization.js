@@ -96,6 +96,12 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
   const reservationUsd = Number.isFinite(Number(options.reservationUsd)) && Number(options.reservationUsd) > 0
     ? Number(options.reservationUsd)
     : RESERVATION_USD;
+  const maxDurationSeconds = Number.isFinite(Number(options.maxDurationSeconds))
+    ? Math.min(180, Math.max(1, Math.floor(Number(options.maxDurationSeconds))))
+    : 30;
+  const maxFrames = Number.isFinite(Number(options.maxFrames))
+    ? Math.min(12, Math.max(1, Math.floor(Number(options.maxFrames))))
+    : 4;
   const existing = await UgcMultimediaAuthorization.findOne({ code }).lean();
   if (existing && (existing.status === 'active' || existing.status === 'reserved' || existing.status === 'consumed')) {
     return {
@@ -131,8 +137,9 @@ async function prepareProductionMultimediaAuthorization(options = {}) {
         maxQuota: 1,
         platform: 'instagram',
         contentType: 'reel',
-        maxDurationSeconds: 30,
-        maxFrames: 4,
+        maxDurationSeconds,
+        maxFrames,
+        requiresContentBinding: options.requiresContentBinding === true,
         maxOutputTokens: 1024,
         promptVersion: PROMPT_VERSION,
         taxonomyVersion: 'ugc-genres-1',
@@ -234,9 +241,19 @@ async function activateMultimediaAuthorization(options = {}) {
   }
   if (!mongoReady()) return { ok: false, code: 'mongo_unavailable' };
   const now = options.now || new Date();
+  const code = options.code || PRODUCTION_CODE;
+  const current = await UgcMultimediaAuthorization.findOne({ code }).lean();
+  if (current && current.requiresContentBinding === true && !current.boundContentId) {
+    return {
+      ok: false,
+      code: 'content_binding_required',
+      message: 'This authorization must be bound to one piece of content before it can be activated.',
+      authorization: current,
+    };
+  }
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
-      code: options.code || PRODUCTION_CODE,
+      code,
       status: 'prepared_inactive',
       remainingQuota: { $gt: 0 },
     },
@@ -345,7 +362,10 @@ async function bindMultimediaAuthorizationToContent(options = {}) {
   const code = await resolveCode(options);
   const current = await UgcMultimediaAuthorization.findOne({ code }).lean();
   if (!current) return { ok: false, code: 'multimedia_authorization_missing' };
-  if (current.status !== 'active' || !(current.remainingQuota > 0)) {
+  // A binding-required grant is bound while it is still inactive, so it can never be activated as a general authorization.
+  const speechBinding = current.requiresContentBinding === true;
+  const bindable = speechBinding ? ['prepared_inactive', 'active'] : ['active'];
+  if (!bindable.includes(current.status) || !(current.remainingQuota > 0)) {
     return { ok: false, code: `cannot_bind_from_${current.status}`, authorization: current };
   }
   if (current.boundContentId && String(current.boundContentId) !== String(contentId)) {
@@ -362,7 +382,7 @@ async function bindMultimediaAuthorizationToContent(options = {}) {
   const doc = await UgcMultimediaAuthorization.findOneAndUpdate(
     {
       code,
-      status: 'active',
+      status: { $in: bindable },
       remainingQuota: { $gte: 1 },
       $or: [{ boundContentId: null }, { boundContentId: { $exists: false } }],
     },
@@ -370,13 +390,15 @@ async function bindMultimediaAuthorizationToContent(options = {}) {
       $set: {
         boundContentId: contentId,
         boundPlatformContentId: platformContentId,
-        historicalUpgrade: true,
-        upgradeReason: options.reason || 'Owner-approved historical multimedia upgrade.',
-        upgradeBoundAt: now,
+        ...(speechBinding ? {} : {
+          historicalUpgrade: true,
+          upgradeReason: options.reason || 'Owner-approved historical multimedia upgrade.',
+          upgradeBoundAt: now,
+        }),
       },
       $push: {
         audit: {
-          action: 'historical_upgrade_bound',
+          action: speechBinding ? 'content_bound' : 'historical_upgrade_bound',
           at: now,
           actorId: options.actorId || null,
           note: options.reason || `Bound single-use multimedia authorization to content ${platformContentId}.`,

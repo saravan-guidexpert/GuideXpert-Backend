@@ -107,7 +107,8 @@ async function probeMedia(file, options = {}) {
 async function extractFrames(source, directory, probe, options = {}) {
   const plan = frameCountForDuration(probe.durationSeconds, options.framePolicy);
   if (!plan.ok) return { ok: false, code: plan.code, frames: [], coverage: 'none' };
-  const count = Math.min(plan.frames, LIMITS.maxFrames);
+  const frameCap = Number(options.maxFrames) > 0 ? Math.floor(Number(options.maxFrames)) : Infinity;
+  const count = Math.min(plan.frames, LIMITS.maxFrames, frameCap);
   const timestamps = sampleTimestamps(probe.durationSeconds, count);
   const framesDir = jobPath(directory, 'frames');
   fs.mkdirSync(framesDir, { recursive: true, mode: 0o700 });

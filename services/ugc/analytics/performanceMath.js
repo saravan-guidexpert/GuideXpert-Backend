@@ -317,6 +317,9 @@ function contentRow(previousItem, latestItem, previousAt, latestAt) {
   return {
     contentId: String(source.contentId),
     platformContentId: source.platformContentId || null,
+    platform: source.platform || null,
+    format: source.format || null,
+    permalink: source.permalink || { value: null, availability: 'missing' },
     relationship,
     owned,
     collaborator: relationship === 'collaborator',

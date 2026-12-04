@@ -13,6 +13,9 @@ const { readGenreAnalytics, postingFrequency } = require('./analytics');
 const { publicClassificationState } = require('./lifecycle');
 const { GENRES, UNCLASSIFIED, genreById } = require('./taxonomy');
 const { engagement } = require('../analytics/metrics');
+const { loadReviewContext, storedReviewPreview } = require('./reviewPreview');
+const { publicPermalink } = require('../permalink');
+const { loadLinkSummaries } = require('../permalink/lookup');
 
 function unavailable(reason) {
   return {
@@ -228,7 +231,7 @@ function withinRange(value, from, to) {
 async function readGenreWorkspace(filters = {}) {
   const contentQuery = {};
   if (filters.platform === 'instagram' || filters.platform === 'youtube') contentQuery.platform = filters.platform;
-  const content = await UgcContent.find(contentQuery).select('_id platform platformContentId contentType publishedAt title caption').limit(500).lean();
+  const content = await UgcContent.find(contentQuery).select('_id platform platformContentId contentType contentTypeAvailability publishedAt title caption permalink').limit(500).lean();
   let ids = content.map((row) => row._id);
   const associations = ids.length
     ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId accountId creatorId publishedAt').lean()
@@ -287,6 +290,8 @@ async function readGenreWorkspace(filters = {}) {
         id: String(id),
         label: title || caption || (row && row.platformContentId) || String(id),
         platform: row ? row.platform : null,
+        format: row && row.contentTypeAvailability === 'present' && row.contentType ? row.contentType : 'unknown',
+        permalink: row ? publicPermalink(row.permalink, row) : { value: null, availability: 'missing' },
         primaryGenre: classification ? classification.primaryGenre : null,
       };
     }),
@@ -297,22 +302,10 @@ async function readClassificationQueue() {
   const attempts = await UgcClassificationAttempt.find({}).sort({ createdAt: 1 }).limit(50).lean();
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
-  const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability').lean() : [];
-  const associations = ids.length ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId creatorId').lean() : [];
-  const creatorIds = [...new Set(associations.map((row) => String(row.creatorId)))];
-  const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
+  const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability publishedAt publishedAtAvailability durationSeconds lastSourceExecutionId').lean() : [];
   const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
   const contentById = new Map(content.map((row) => [String(row._id), row]));
-  const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
-  const namesByContent = new Map();
-  for (const row of associations) {
-    const name = creatorName.get(String(row.creatorId));
-    if (!name) continue;
-    const key = String(row.contentId);
-    const names = namesByContent.get(key) || [];
-    if (!names.includes(name)) names.push(name);
-    namesByContent.set(key, names);
-  }
+  const reviewContext = await loadReviewContext(content);
   return {
     ok: true,
     liveInference: 'disabled',
@@ -323,14 +316,24 @@ async function readClassificationQueue() {
       const classification = byContent.get(String(attempt.contentId)) || null;
       const source = contentById.get(String(attempt.contentId));
       const caption = source && source.caption && source.caption.availability === 'present' ? source.caption.value : null;
-      const permalink = source && source.permalink && source.permalink.availability === 'present' ? source.permalink.value : null;
+      const preview = storedReviewPreview(source, reviewContext.get(String(attempt.contentId)) || {}, new Date());
       return {
         attemptId: String(attempt._id),
         contentId: String(attempt.contentId),
         platform: attempt.platform,
         platformContentId: source ? source.platformContentId : attempt.platformContentId,
         contentType: source && source.contentTypeAvailability === 'present' ? source.contentType : null,
-        permalink,
+        permalink: preview.permalink,
+        publishedAt: preview.publishedAt,
+        durationSeconds: preview.durationSeconds,
+        durationAvailability: preview.durationAvailability,
+        likes: preview.likes,
+        comments: preview.comments,
+        views: preview.views,
+        hashtags: preview.hashtags,
+        thumbnail: preview.thumbnail,
+        carouselThumbnails: preview.carouselThumbnails,
+        creators: preview.creators,
         state: publicClassificationState(attempt, classification),
         attemptStatus: attempt.status,
         classificationId: classification ? String(classification._id) : null,
@@ -358,7 +361,7 @@ async function readClassificationQueue() {
         explanation: classification ? classification.explanation : null,
         reviewReason: attempt.error && attempt.error.message ? attempt.error.message : (classification && classification.reviewRequired ? 'The stored result needs a person to confirm it.' : null),
         caption,
-        influencers: namesByContent.get(String(attempt.contentId)) || [],
+        influencers: preview.influencers,
         locked: classification ? classification.locked === true : false,
       };
     }),
@@ -480,6 +483,15 @@ async function discoverInfluencers(filters = {}) {
             }
           }
         }
+      }
+    }
+    if (matchedContent.length) {
+      const links = await loadLinkSummaries(matchedContent.map((row) => row.contentId));
+      for (const row of matchedContent) {
+        const summary = links.get(row.contentId);
+        row.platform = summary ? summary.platform : account.platform;
+        row.format = summary ? summary.format : 'unknown';
+        row.permalink = summary ? summary.permalink : { value: null, availability: 'missing' };
       }
     }
     const snapshots = await latestSnapshots(contentIds);

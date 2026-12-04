@@ -22,6 +22,11 @@ async function main() {
     console.log(JSON.stringify({ apply: false, wouldPrepare: { grantCode: upgrade.GRANT_CODE, authorizationCode: upgrade.AUTHORIZATION_CODE, reservationUsd: upgrade.RESERVATION_USD }, before }, null, 2));
     return;
   }
+  // Production forces autoIndex off for remote clusters, so the unique code indexes that make grant and
+  // authorization creation race-safe must be created explicitly. Additive only; nothing is dropped.
+  const UgcHistoricalUpgradeGrant = require('../models/UgcHistoricalUpgradeGrant');
+  await UgcMultimediaAuthorization.createIndexes();
+  await UgcHistoricalUpgradeGrant.createIndexes();
   const result = await upgrade.prepareHistoricalUpgrade({ env: process.env });
   const after = await upgrade.readHistoricalUpgradeStatus();
   const auth = await UgcMultimediaAuthorization.findOne({ code: upgrade.AUTHORIZATION_CODE }).lean();
@@ -35,6 +40,10 @@ async function main() {
     authorizationAudit: auth ? auth.audit.map((entry) => entry.action) : null,
     activated: false,
     providerRequests: 0,
+    indexes: {
+      authorizations: (await UgcMultimediaAuthorization.collection.indexes()).map((i) => i.name),
+      grants: (await UgcHistoricalUpgradeGrant.collection.indexes()).map((i) => i.name),
+    },
   }, null, 2));
 }
 

@@ -38,6 +38,17 @@ function text(field) {
 }
 
 async function main() {
+  const approvalIndex = process.argv.indexOf('--approve');
+  if (approvalIndex < 0 || process.argv[approvalIndex + 1] !== BATCH_APPROVAL) {
+    console.log(JSON.stringify({
+      ok: false,
+      executed: false,
+      providerRequests: 0,
+      code: 'explicit_batch_approval_required',
+      message: 'This manual caption batch does not run unless --approve is the exact historical batch code. It is not recurring classification authority.',
+    }));
+    return;
+  }
   const config = describeUgcOpenAiConfig();
   if (!config.dedicatedKeyPresent || config.suffix !== 'booA' || config.model !== MODEL_ID || config.fallbackToSharedKey !== false) {
     throw new Error('The dedicated classification key is not the approved key.');

@@ -1,8 +1,7 @@
 'use strict';
 
 const { CONTENT_TYPES } = require('./schema');
-
-const PUBLIC_HOSTS = new Set(['instagram.com', 'youtube.com', 'youtu.be']);
+const { resolvePermalink } = require('../permalink');
 
 function failure(code, message) {
   return { ok: false, code, message };
@@ -52,24 +51,19 @@ function textMetric(field, fallback) {
   return absent(availability);
 }
 
-function permalinkMetric(field) {
-  if (!field || field.availability !== 'present') {
-    const availability = field && field.availability === 'unsupported' ? 'unsupported' : 'missing';
-    return absent(availability);
-  }
-  let url;
-  try {
-    url = new URL(field.value);
-  } catch (err) {
-    return absent('missing');
-  }
-  const host = url.hostname.replace(/^www\./, '').toLowerCase();
-  if (url.protocol !== 'https:' || !PUBLIC_HOSTS.has(host)) return absent('missing');
-  const videoId = url.searchParams.get('v');
-  url.search = '';
-  url.hash = '';
-  if (host === 'youtube.com' && url.pathname === '/watch' && videoId) url.searchParams.set('v', videoId);
-  return { value: url.toString(), availability: 'present' };
+/**
+ * The permanent public link. The provider's link is used first; otherwise it
+ * is rebuilt only from a verified shortcode, media id or video id. A link that
+ * cannot be proven is stored as unavailable, never guessed.
+ */
+function permalinkResolution(content, contentType) {
+  return resolvePermalink({
+    platform: content.platform,
+    platformContentId: content.platformContentId.value,
+    contentType,
+    provided: content.contentUrl,
+    shortCode: content.shortCode,
+  });
 }
 
 function durationMetric(field) {
@@ -232,6 +226,7 @@ function validateContent(content, account) {
   let relationship = 'appeared';
   if (ownerPlatformAccountId === account.platformAccountId) relationship = 'owned';
   else if (ownerPlatformAccountId) relationship = 'collaborator';
+  const resolvedPermalink = permalinkResolution(content, kind.contentType);
   return {
     ok: true,
     platformContentId: content.platformContentId.value,
@@ -242,7 +237,8 @@ function validateContent(content, account) {
     title,
     caption,
     description,
-    permalink: permalinkMetric(content.contentUrl),
+    permalink: resolvedPermalink.metric,
+    permalinkSource: resolvedPermalink.source,
     published,
     duration,
     metrics,
