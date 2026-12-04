@@ -247,10 +247,12 @@ async function processQueuedHistoricalClassification(options = {}) {
   }
 
   const content = await UgcContent.findById(attempt.contentId).lean();
-  if (!content || content.collectionSource !== 'historical_backfill') {
+  // The attempt itself carries the historical queue marker, so a post stored by an earlier fetch and queued by a
+  // historical collection is processed like any other. Only a missing or non-Instagram post is skipped.
+  if (!content || content.platform !== 'instagram') {
     await UgcClassificationAttempt.updateOne(
       { _id: attempt._id, submissionStarted: { $ne: true }, status: { $in: QUEUE_STATUSES } },
-      { $set: { status: 'skipped', error: { code: 'historical_content_missing', message: 'This queued post is no longer a historical import.', retryable: false, submission: null } } }
+      { $set: { status: 'skipped', error: { code: 'historical_content_missing', message: 'This queued post is no longer available for video genre classification.', retryable: false, submission: null } } }
     );
     return { ok: true, code: 'historical_content_missing', processed: 0 };
   }

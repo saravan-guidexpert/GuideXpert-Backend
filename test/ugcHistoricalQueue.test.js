@@ -118,6 +118,24 @@ describe('historical posts queue for video genre classification', () => {
     assert.equal(second.queued, 0);
   });
 
+  test('processes a queued post that an earlier fetch stored, instead of skipping it', async () => {
+    await activatePolicy();
+    const stored = await UgcContent.create({ ...contentFields('reel-earlier'), collectionSource: null });
+    await enqueueHistoricalClassification(stored);
+    let calls = 0;
+    const result = await processQueuedHistoricalClassification({
+      runMultimedia: async (content) => {
+        calls += 1;
+        await UgcClassificationAttempt.updateOne({ contentId: content._id }, { $set: { status: 'classified', modelCalled: true, submissionStarted: true } });
+        return { ok: true, processed: true, code: 'historical_video_classified' };
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.processed, 1);
+    const attempt = await UgcClassificationAttempt.findOne({ contentId: stored._id }).lean();
+    assert.equal(attempt.status, 'classified');
+  });
+
   test('classifies one queued reel when the cap allows and leaves the next one waiting when the daily cap is exhausted', async () => {
     await activatePolicy();
     const first = await UgcContent.create(contentFields('reel-open'));
