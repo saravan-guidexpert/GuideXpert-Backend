@@ -1,6 +1,7 @@
 'use strict';
 
 const { LIMITS } = require('./limits');
+const { classificationEnabled, mediaDownloadEnabled } = require('../classification/switches');
 
 // Official OpenAI docs list gpt-6-luna text rates and image input support.
 // The published vision sizing/multiplier table does not currently list gpt-6-luna.
@@ -84,20 +85,16 @@ function admitMultimedia(input = {}, env = process.env) {
   const transcriptionUsd = Number(input.transcriptionUsd) || 0;
   const expectedUsd = Number((classification.expectedUsdIfUncached + transcriptionUsd).toFixed(6));
   const maximumUsd = Number((classification.maximumReservationUsd + transcriptionUsd).toFixed(6));
-  const configuredCeiling = Number(env.UGC_MULTIMEDIA_MAX_USD);
-  const maxExposure = Number.isFinite(configuredCeiling) && configuredCeiling > 0 ? configuredCeiling : 0.0071;
   const keyPresent = Boolean(String(env.UGC_OPENAI_API_KEY || '').trim());
-  const enabled = env.UGC_CLASSIFICATION_ENABLED === 'true'
-    && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true';
-  const approved = env.UGC_MULTIMEDIA_APPROVAL === 'owner-approved';
+  const enabled = classificationEnabled()
+    && mediaDownloadEnabled();
   const blocked = input.blocked === true
     || env.UGC_EMERGENCY_PAUSE === 'true'
     || env.UGC_GEMINI_BATCH_ENABLED === 'true'
     || env.UGC_PROVIDER_FALLBACK_ENABLED === 'true';
-  const underCeiling = maximumUsd <= maxExposure + 1e-9;
-  const quota = Number(env.UGC_MULTIMEDIA_QUOTA);
-  const quotaOk = !Number.isFinite(quota) || quota < 0 || quota > 0;
-  const admitted = enabled && approved && keyPresent && underCeiling && !blocked && quotaOk;
+  // Admission does not depend on a spend ceiling, a quota or an approval flag. The estimate is returned so the
+  // ledger records it; provider limits and the emergency stop are the only external bounds.
+  const admitted = enabled && keyPresent && !blocked;
   return {
     admitted,
     liveSubmission: admitted ? 'enabled' : 'disabled',
@@ -108,11 +105,11 @@ function admitMultimedia(input = {}, env = process.env) {
     transcriptionUsd,
     expectedUsd,
     maximumUsd,
-    configuredMaxExposureUsd: maxExposure,
-    multimediaQuota: Number.isFinite(quota) ? quota : null,
+    configuredMaxExposureUsd: null,
+    multimediaQuota: null,
     message: admitted
-      ? 'Multimedia env admission is open under the configured ceiling. Live execution still requires an active production-bound Mongo multimedia authorization.'
-      : 'Multimedia classification and transcription stay closed until UGC_MULTIMEDIA_APPROVAL=owner-approved, download/classification flags, UGC_OPENAI_API_KEY, and the ceiling are satisfied.',
+      ? 'Multimedia classification and transcription are admitted. Spend is recorded in the ledger and is not capped by the application.'
+      : 'Multimedia classification and transcription are closed because the provider key is missing, the emergency pause is on, or a conflicting provider mode is enabled.',
     boundAuthorizationRequired: true,
   };
 }

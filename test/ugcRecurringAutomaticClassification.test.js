@@ -801,27 +801,20 @@ describe('automatic classification under the recurring policy', { timeout: 24000
       assert.equal(entry.outcomeCode, 'duration_exceeds_policy');
     });
 
-    test('an item whose worst-case request cannot fit the per-content ceiling is blocked before the classification is submitted', async () => {
+    test('a per-content ceiling in the retired policy no longer blocks the classification request', async () => {
       await activatePolicy({ maxPerContentUsd: 0.0010 });
       const content = await seedContent({ type: 'carousel' });
       await captureHandoff(content);
       await noteIngestedContent(content, options());
-      assert.equal(calls.openai, 0, 'nothing is classified');
-      assert.equal(calls.transcription, 0);
-      assert.equal(await UgcContentClassification.countDocuments({ contentId: content._id }), 0);
-      const entry = await Entry.findOne({ platformContentId: content.platformContentId }).lean();
-      assert.equal(entry.state, 'released');
-      assert.equal((await svc.readRecurringStatus({})).usage.month.committedUsd, 0);
+      assert.equal(calls.openai, 1, 'the request is sent: spend is recorded, not capped by the application');
     });
 
-    test('a speech reel that cannot afford its transcription inside the ceiling is never transcribed', async () => {
+    test('a speech reel is transcribed even when the retired policy ceiling is small', async () => {
       await activatePolicy({ maxPerContentUsd: 0.0030 });
       const content = await seedContent();
       await captureHandoff(content);
       await noteIngestedContent(content, options());
-      assert.equal(calls.transcription, 0, 'the paid transcription is not started when the full request cannot fit');
-      const status = await svc.readRecurringStatus({});
-      assert.ok(status.usage.month.committedUsd <= 0.0030);
+      assert.equal(calls.transcription, 1);
     });
   });
 

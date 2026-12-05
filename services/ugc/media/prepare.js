@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { transcriptionEnabled } = require('../classification/switches');
 const { LIMITS, WORST_CASE_STILL, scaledImageDimensions } = require('./limits');
 const { signatureOf } = require('./security');
 const { planMediaDownload } = require('./acquire');
@@ -157,36 +158,13 @@ async function prepareMultimedia(input = {}, options = {}) {
     const imageCount = frames.length || slides.length;
     // The request carries the worker's downscaled images, so exposure uses their size (a still of unknown size is costed as the tallest portrait).
     const requestDimensions = probe && probe.width && probe.height ? scaledImageDimensions(probe.width, probe.height) : WORST_CASE_STILL;
-    let transcriptionBlocked = false;
-    if (audio.speechLikely) {
-      const probeEvidence = buildEvidencePackage({
-        platform: input.platform,
-        platformContentId: input.platformContentId,
-        caption: input.caption,
-        captionText: typeof input.caption === 'string' ? input.caption : input.captionText,
-        contentType,
-        frames,
-        slides,
-        slidesKnown: localSlides.length,
-        transcript: null,
-        audio,
-      });
-      if (probeEvidence.ok) {
-        const pre = admitMultimedia({
-          images: imageCount,
-          width: requestDimensions.width,
-          height: requestDimensions.height,
-          textTokens: boundedTextTokens(probeEvidence.evidence, { images: imageCount, reserveTranscript: true }),
-          transcriptionUsd: estimateTranscriptionUsd(probe.durationSeconds).maximumUsd,
-        }, options.env || process.env);
-        transcriptionBlocked = pre.maximumUsd > pre.configuredMaxExposureUsd + 1e-9;
-      }
-    }
+    // No spend ceiling applies: speech is transcribed whenever the assessment finds speech.
+    const transcriptionBlocked = false;
     const transcription = audio.speechLikely && !transcriptionBlocked
       ? await transcribeAudio(audio.file, {
         durationSeconds: probe && probe.durationSeconds,
         approvedTranscription: options.approvedTranscription === true
-          || (options.env || process.env).UGC_TRANSCRIPTION_ENABLED === 'true',
+          || transcriptionEnabled(),
         env: options.env,
         fetch: options.fetch,
         transcribe: options.transcribe,

@@ -6,6 +6,8 @@
  * It never calls a provider, never changes a flag or policy, and never returns a secret.
  */
 
+const { classificationEnabled, mediaDownloadEnabled } = require('./switches');
+
 const DISPATCH_KEY = 'dispatch';
 // The dispatcher runs every five minutes. Past this age the cron is treated as not running.
 const STALE_AFTER_MS = 20 * 60 * 1000;
@@ -17,14 +19,11 @@ const MESSAGES = {
   local_watcher_handover_required: 'The local watcher has not been handed over to the deployed backend (UGC_WATCHER_HANDOVER).',
   ugc_database_mismatch: 'The deployed backend is not pointed at the approved content database.',
   production_database_mismatch: 'The deployed backend is connected to a different database than the one approved for scheduled work.',
-  scheduled_production_not_approved: 'Scheduled production work has not been approved (UGC_SCHEDULED_PRODUCTION).',
   provider_execution_disabled: 'Provider execution is switched off (UGC_PROVIDER_EXECUTION_ENABLED).',
   fallback_disabled: 'A provider fallback flag is on, which the dispatcher refuses.',
-  atlas_execution_not_approved: 'Execution on the hosted database has not been acknowledged (UGC_ATLAS_EXECUTION_ACK).',
-  scheduled_production_hold: 'Scheduled production is on hold (UGC_SCHEDULED_PRODUCTION_LIVE is not true).',
   dispatcher_not_activated: 'The dispatcher is switched off (UGC_DISPATCHER_ENABLED is not true).',
-  classification_disabled: 'Genre classification is switched off (UGC_CLASSIFICATION_ENABLED is not true).',
-  media_download_disabled: 'Video download is switched off (UGC_MEDIA_DOWNLOAD_ENABLED is not true).',
+  classification_disabled: 'Genre classification is switched off in the code.',
+  media_download_disabled: 'Video download is switched off in the code.',
   persistent_validation_database: 'Classification writes are blocked for this database.',
   no_policy: 'No recurring classification spend policy exists. The owner must prepare and activate one.',
   recurring_policy_missing: 'No recurring classification spend policy exists. The owner must prepare and activate one.',
@@ -33,6 +32,12 @@ const MESSAGES = {
   recurring_policy_revoked: 'The recurring classification spend policy was revoked.',
   recurring_policy_closed: 'The recurring classification spend policy is closed.',
   recurring_policy_expired: 'The recurring classification spend policy has expired and must be renewed by the owner.',
+  emergency_stop: 'The emergency stop is active. Nothing new starts until an administrator resumes automation.',
+  automation_paused: 'Automation is paused from the dashboard. Queued posts continue when it is resumed.',
+  automatic_classification_disabled: 'Automatic genre classification is switched off in Automation Settings.',
+  automatic_sync_disabled: 'Automatic Instagram sync is switched off in Automation Settings.',
+  openai_key_missing: 'The OpenAI key (UGC_OPENAI_API_KEY) is not set on the deployed backend.',
+  apify_token_missing: 'The Apify token (APIFY_API_TOKEN) is not set on the deployed backend.',
   budget_blocked: 'The daily or monthly classification cap is closed. Posts continue when the cap reopens.',
   cron_not_running: 'The dispatcher has not run recently, so nothing is being processed.',
   cron_never_ran: 'The dispatcher has not reported a run yet.',
@@ -124,9 +129,25 @@ async function readPipelineStatus(options = {}) {
   gates.push(gate('dispatcher', 'Dispatcher and production approval', dispatcherCode));
 
   let classificationCode = null;
-  if (env.UGC_CLASSIFICATION_ENABLED !== 'true') classificationCode = 'classification_disabled';
-  else if (env.UGC_MEDIA_DOWNLOAD_ENABLED !== 'true') classificationCode = 'media_download_disabled';
+  if (!classificationEnabled()) classificationCode = 'classification_disabled';
+  else if (!mediaDownloadEnabled()) classificationCode = 'media_download_disabled';
   gates.push(gate('flags', 'Classification and video download switches', classificationCode));
+
+  const keyCode = !String(env.UGC_OPENAI_API_KEY || '').trim()
+    ? 'openai_key_missing'
+    : (!String(env.APIFY_API_TOKEN || '').trim() ? 'apify_token_missing' : null);
+  gates.push(gate('keys', 'Provider credentials', keyCode));
+
+  let automationCode = null;
+  try {
+    const automationSettings = require('../automation/settings');
+    const settings = options.settings || await automationSettings.readSettings();
+    const decision = automationSettings.decide(settings, 'classification', env);
+    if (!decision.ok && decision.code !== 'emergency_disabled') automationCode = decision.code;
+  } catch {
+    automationCode = null;
+  }
+  gates.push(gate('automation', 'Automation settings', automationCode));
 
   let writeCode = null;
   try {

@@ -1,6 +1,7 @@
 'use strict';
 
 const UgcContent = require('../../../models/UgcContent');
+const { transcriptionEnabled } = require('../classification/switches');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
 const { listReadyDurableHandoffs } = require('./durableHandoff');
@@ -107,7 +108,7 @@ async function processDeferredMultimedia(options = {}) {
       env,
       remainingMs,
       requireBudgetCheck: true,
-      allowTranscription: env.UGC_TRANSCRIPTION_ENABLED === 'true',
+      allowTranscription: transcriptionEnabled(),
       consumeAuthorization: true,
       authority,
     });

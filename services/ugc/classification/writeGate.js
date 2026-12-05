@@ -12,15 +12,8 @@ function classificationWritesBlocked(env = process.env, options = {}) {
   if (options && options.approvedValidationWrite === true) return false;
   const { ugcDatabaseName, scopedValidationEnabled } = require('../db/connection');
   if (ugcDatabaseName(env) !== 'ugc_validation') return false;
-  if (
-    scopedValidationEnabled(env)
-    && (
-      env.UGC_CLASSIFICATION_APPROVAL === 'owner-approved'
-      || env.UGC_MULTIMEDIA_APPROVAL === 'owner-approved'
-    )
-  ) {
-    return false;
-  }
+  // Production routes UGC to this database on purpose (UGC_SCOPED_VALIDATION_DB). Writes there need no approval flag.
+  if (scopedValidationEnabled(env)) return false;
   return true;
 }
 

@@ -12,6 +12,7 @@ const {
   genreIds,
 } = require('./taxonomy');
 const { PROMPT_VERSION, SYSTEM_PROMPT } = require('./prompt');
+const { classificationEnabled } = require('./switches');
 const { TEXT_KINDS, AUDIO_KINDS, VISUAL_KINDS, presentItems, allowedEvidenceTypes, presentKinds } = require('./evidence');
 const { EVIDENCE_TYPE_IDS } = require('./validate');
 
@@ -264,7 +265,7 @@ function describeUgcOpenAiConfig(env = process.env) {
     suffix: key.slice(-4),
     model: env.UGC_OPENAI_MODEL || null,
     provider: env.UGC_CLASSIFICATION_PROVIDER || null,
-    classificationEnabled: env.UGC_CLASSIFICATION_ENABLED === 'true',
+    classificationEnabled: classificationEnabled(),
   };
 }
 
@@ -373,7 +374,7 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
       submission: null,
     });
   }
-  if (env.UGC_CLASSIFICATION_ENABLED !== 'true') throw liveDisabled();
+  if (!classificationEnabled()) throw liveDisabled();
   if (env.UGC_GEMINI_BATCH_ENABLED === 'true' || env.UGC_PROVIDER_FALLBACK_ENABLED === 'true') {
     throw liveDisabled();
   }

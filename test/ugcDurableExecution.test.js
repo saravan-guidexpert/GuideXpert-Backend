@@ -15,7 +15,8 @@ const { createYouTubeAdapter } = require('../services/ugc/providers/youtube/adap
 const { createExecutionEngine } = require('../services/ugc/execution/engine');
 const { assertTransition } = require('../services/ugc/execution/states');
 const { pollingDelay, createPoller } = require('../services/ugc/execution/poller');
-const { settleKnownCharge } = require('../services/ugc/execution/budget');
+const budget = require('../services/ugc/execution/budget');
+const { settleKnownCharge } = budget;
 const { createLiveExecutionEngine } = require('../services/ugc/execution/live');
 const { assertCliAllowed } = require('../scripts/ensureUgcCreatorIndexes');
 const { ensureUgcExecutionIndexes } = require('../scripts/ensureUgcExecutionIndexes');
@@ -399,13 +400,17 @@ describe('UGC durable provider execution', { timeout: 180000, concurrency: 1 }, 
     assert.equal(source.includes('search.list'), false);
   });
 
-  test('concurrent reservations stop at the daily limit and errors omit credentials', async () => {
+  test('concurrent reservations are all recorded without a daily limit and errors omit credentials', async () => {
     const first = await seed('instagram', 'instagram:handle:budget-a');
     const second = await seed('instagram', 'instagram:handle:budget-b');
+    let runNumber = 0;
     const engine = engineFor({
       dailyLimitUsd: 0.1,
       instagram: createInstagramAdapter({
-        request: async () => ({ status: 201, body: { data: { id: 'run-budget', status: 'RUNNING', defaultDatasetId: 'data' } } }),
+        request: async () => {
+          runNumber += 1;
+          return { status: 201, body: { data: { id: `run-budget-${runNumber}`, status: 'RUNNING', defaultDatasetId: 'data' } } };
+        },
       }),
     });
     const left = await queueInstagram(engine, first.account, 'budget-a');
@@ -414,10 +419,10 @@ describe('UGC durable provider execution', { timeout: 180000, concurrency: 1 }, 
       engine.submitExecution(left.execution._id, 'worker-a'),
       engine.submitExecution(right.execution._id, 'worker-b'),
     ]);
-    assert.equal(results.filter((result) => result.ok).length, 1);
-    assert.equal(results.some((result) => result.code === 'budget_restriction'), true);
+    assert.equal(results.filter((result) => result.ok).length, 2, 'the legacy dailyLimitUsd option no longer refuses work');
+    assert.equal(results.some((result) => result.code === 'budget_restriction'), false);
     const day = await engine.readBudget('instagram-data-api/instagram-scraper');
-    assert.ok(Math.abs(day.reservedUsd - 0.1) < 1e-9);
+    assert.ok(Math.abs(day.reservedUsd - 0.2) < 1e-9, 'both reservations are recorded');
 
     const secret = 'super-secret-token';
     advance(24 * 60 * 60 * 1000);
@@ -457,7 +462,7 @@ describe('UGC durable provider execution', { timeout: 180000, concurrency: 1 }, 
     assert.equal(names.includes('ugc_executions_active_operation'), true);
   });
 
-  test('reserves the approved cap, keeps a later day from raising it, and settles on the reservation day', async () => {
+  test('reserves the per-run cap on the ledger without a daily limit and settles on the reservation day', async () => {
     const { account } = await seed('instagram', 'instagram:handle:cap');
     const calls = [];
     const instagram = createInstagramAdapter({
@@ -475,14 +480,7 @@ describe('UGC durable provider execution', { timeout: 180000, concurrency: 1 }, 
     await engine.submitExecution(created.execution._id, 'worker-a');
     const reserved = await engine.readBudget('instagram-data-api/instagram-scraper');
     assert.ok(Math.abs(reserved.reservedUsd - 0.1) < 1e-9);
-    assert.equal(reserved.limitUsd, 0.1);
-    const raised = engineFor({ instagram, dailyLimitUsd: 5 });
-    const secondAccount = await seed('instagram', 'instagram:handle:cap-2');
-    const second = await queueInstagram(raised, secondAccount.account, 'cap-2');
-    const blocked = await raised.submitExecution(second.execution._id, 'worker-b');
-    assert.equal(blocked.code, 'budget_restriction');
-    const unchanged = await engine.readBudget('instagram-data-api/instagram-scraper');
-    assert.equal(unchanged.limitUsd, 0.1);
+    assert.equal(reserved.limitUsd, null, 'a new ledger day carries no limit');
     advance(24 * 60 * 60 * 1000);
     const settled = await engine.pollDue({ workerId: 'worker-c' });
     assert.equal(settled[0].execution.status, 'succeeded');
@@ -790,10 +788,11 @@ describe('UGC durable provider execution', { timeout: 180000, concurrency: 1 }, 
     assert.equal(settled.execution.actualUsd, 2);
     const day = await engine.readBudget('instagram-data-api/instagram-scraper');
     assert.equal(day.spendingRestricted, true);
-    const { account: other } = await seed('instagram', 'instagram:handle:over-cap-2');
-    const again = await queueInstagram(engine, other, 'over-cap-2');
-    const blocked = await engine.submitExecution(again.execution._id, 'worker-b');
-    assert.equal(blocked.code, 'budget_restriction');
+    // The ledger is record-only: the restriction flag is history and no longer refuses a later reservation.
+    const later = await budget.reserveExecution({
+      dayKey: day.dayKey, provider: 'instagram-data-api/instagram-scraper', executionId: new mongoose.Types.ObjectId(), usd: 0.1, quota: 0,
+    });
+    assert.equal(later.ok, true);
     assert.equal(posts, 1);
   });
 

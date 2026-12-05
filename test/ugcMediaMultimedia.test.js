@@ -256,7 +256,7 @@ describe('UGC multimedia preparation', () => {
     assert.equal(reel.report.frames > 0, true);
     assert.equal(reel.report.audioExtracted, true);
     assert.equal(reel.transcription.submitted, false);
-    assert.equal(reel.transcription.code, 'transcription_disabled');
+    assert.equal(reel.transcription.code, 'openai_key_missing');
     assert.equal(OPERATIONAL_STATES.includes(reel.operationalState) || reel.operationalState === 'human_review_required' || reel.operationalState === 'ready_for_classification', true);
     assert.equal(reel.report.cleanupResult, 'removed');
 
@@ -286,7 +286,7 @@ describe('UGC multimedia preparation', () => {
       approvedTranscription: true,
     });
     assert.equal(denied.submitted, false);
-    assert.equal(denied.code, 'transcription_disabled');
+    assert.equal(denied.code, 'openai_key_missing');
 
     const packaged = buildEvidencePackage({
       platform: 'instagram',

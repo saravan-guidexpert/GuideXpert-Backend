@@ -154,7 +154,8 @@ test('activation flags fail closed and can be enabled only in the test environme
   process.env.UGC_LIVE_SYNC_ENABLED = 'false';
   const enabled = await request('/api/admin/ugc/status', sign(granted));
   assert.equal(enabled.body.enabled, true);
-  assert.equal(enabled.body.classificationAvailable, false);
+  // Classification is switched on in code, so it follows the module switch and not an environment value.
+  assert.equal(enabled.body.classificationAvailable, true);
   assert.equal(enabled.body.liveSyncAvailable, false);
   clearFlags();
 });

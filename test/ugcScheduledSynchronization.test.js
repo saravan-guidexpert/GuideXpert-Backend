@@ -327,17 +327,17 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(proposal.cumulativeExposureUsd, 1.5);
     assert.deepEqual(proposal.historicalExposure.executionIds, ['6b0d9c7f6485dc04190f76d1', '6b0d9c7f6485dc04190f76d5']);
     assert.equal(decideScheduledMode({}, { host: '127.0.0.1', name: 'ugc_scheduled_sync' }).code, 'provider_execution_disabled');
+    // The Atlas execution acknowledgement is gone: a matching Atlas identity no longer needs an approval flag.
     assert.equal(evaluateScheduledProductionGate({
       VERCEL: '1',
       UGC_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released',
       UGC_SCOPED_VALIDATION_DB: 'true',
       UGC_SCHEDULER_ENABLED: 'true',
-      UGC_SCHEDULED_PRODUCTION: 'approved',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
       UGC_PRODUCTION_DB_HOST: 'example.mongodb.net',
       UGC_PRODUCTION_DB_NAME: 'ugc_validation',
-    }, { host: 'example.mongodb.net', name: 'ugc_validation' }).code, 'atlas_execution_not_approved');
+    }, { host: 'example.mongodb.net', name: 'ugc_validation' }).ok, true);
     assert.equal(evaluateScheduledProductionGate({
       VERCEL: '1',
       UGC_ENABLED: 'true',

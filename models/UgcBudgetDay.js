@@ -6,8 +6,9 @@ const { bindUgcModel } = require('../services/ugc/db/connection');
 const ugcBudgetDaySchema = new mongoose.Schema({
   dayKey: { type: String, required: true, maxlength: 10 },
   provider: { type: String, required: true, maxlength: 160 },
-  limitUsd: { type: Number, required: true, min: 0 },
-  limitQuota: { type: Number, required: true, min: 0 },
+  // Historical rows carry the old daily limits. New rows are record-only and leave these empty.
+  limitUsd: { type: Number, default: null, min: 0 },
+  limitQuota: { type: Number, default: null, min: 0 },
   reservedUsd: { type: Number, default: 0 },
   settledUsd: { type: Number, default: 0 },
   reservedQuota: { type: Number, default: 0 },

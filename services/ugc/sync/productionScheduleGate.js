@@ -36,7 +36,6 @@ function evaluateScheduledProductionGate(env = {}, identity = {}) {
   if (env.UGC_ENABLED !== 'true') return { ok: false, code: 'ugc_disabled' };
   if (env.UGC_WATCHER_HANDOVER !== 'released') return { ok: false, code: 'local_watcher_handover_required' };
   if (env.UGC_SCOPED_VALIDATION_DB !== 'true') return { ok: false, code: 'ugc_database_mismatch' };
-  if (env.UGC_SCHEDULED_PRODUCTION !== 'approved') return { ok: false, code: 'scheduled_production_not_approved' };
   if (env.UGC_PROVIDER_EXECUTION_ENABLED !== 'true') return { ok: false, code: 'provider_execution_disabled' };
   if (env.UGC_PROVIDER_FALLBACK_ENABLED === 'true') return { ok: false, code: 'fallback_disabled' };
   if (!env.UGC_PRODUCTION_DB_HOST || !env.UGC_PRODUCTION_DB_NAME) return { ok: false, code: 'production_database_mismatch' };
@@ -46,10 +45,6 @@ function evaluateScheduledProductionGate(env = {}, identity = {}) {
   if (env.UGC_PRODUCTION_DB_NAME !== 'ugc_validation') {
     return { ok: false, code: 'ugc_database_mismatch' };
   }
-  if (ATLAS_HOST.test(identity.host) && env.UGC_ATLAS_EXECUTION_ACK !== 'owner-approved') {
-    return { ok: false, code: 'atlas_execution_not_approved' };
-  }
-  if (env.UGC_SCHEDULED_PRODUCTION_LIVE !== 'true') return { ok: false, code: 'scheduled_production_hold' };
   return { ok: true, mode: 'production' };
 }
 

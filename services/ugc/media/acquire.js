@@ -1,6 +1,7 @@
 'use strict';
 
 const { LIMITS } = require('./limits');
+const { mediaDownloadEnabled } = require('../classification/switches');
 const { contentTypeMatches, signatureOf, validateMediaUrl } = require('./security');
 
 function downloadDisabled(reason = 'media_download_disabled') {
@@ -14,7 +15,7 @@ function downloadDisabled(reason = 'media_download_disabled') {
 }
 
 function downloadsEnabled(env = process.env, options = {}) {
-  return env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true' && options.approvedDownload === true;
+  return mediaDownloadEnabled() && options.approvedDownload === true;
 }
 
 async function planMediaDownload(url, options = {}) {

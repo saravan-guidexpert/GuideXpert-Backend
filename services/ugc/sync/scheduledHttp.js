@@ -7,6 +7,37 @@ const { reserveDueOccurrences } = require('./scheduledOccurrence');
 const { getUgcConnection } = require('../db/connection');
 const { createLiveExecutionEngine } = require('../execution/live');
 const { VERCEL_FUNCTION_MAX_MS, SAFETY_MARGIN_MS } = require('../media/budgetMs');
+const { classificationEnabled, mediaDownloadEnabled } = require('../classification/switches');
+const automationSettings = require('../automation/settings');
+
+// Intentional, settings-driven skips are a normal 200 so the cron does not report a failure.
+function skipped(code) {
+  return {
+    status: 200,
+    body: { success: true, code, executed: false, skipped: true, providerRequests: 0 },
+  };
+}
+
+async function readAutomation(input, env) {
+  const settings = input.automationSettings || await automationSettings.readSettings();
+  return {
+    settings,
+    sync: automationSettings.decide(settings, 'sync', env),
+    classification: automationSettings.decide(settings, 'classification', env),
+    any: automationSettings.decide(settings, 'any', env),
+  };
+}
+
+async function migrateOnce(mode, input, env, now) {
+  if (input.migrate === false) return null;
+  if (mode.mode !== 'production' && input.migrate !== true) return null;
+  try {
+    const { ensurePermanentAutomation } = require('../migration/permanentAutomation');
+    return await ensurePermanentAutomation({ env, now });
+  } catch (err) {
+    return { ok: false, migrated: false, code: (err && err.code) || 'migration_failed' };
+  }
+}
 
 let simulation = null;
 
@@ -40,7 +71,7 @@ async function trustedFinancial(mode, env, readPreflight) {
     if (!fixture || !fixture.financial) return null;
     return fixture.financial;
   }
-  if (mode !== 'production' || !env || env.UGC_SCHEDULED_PRODUCTION_LIVE !== 'true') return null;
+  if (mode !== 'production' || !env) return null;
   const reader = readPreflight || module.exports.readProductionPreflight;
   const result = await reader();
   if (!result || result.ok === false || !result.snapshot) return null;
@@ -124,10 +155,14 @@ async function handleScheduleRequest(input = {}) {
   const mode = decideScheduledMode(env, identity);
   if (!mode.ok) return disabled(mode.code);
   const started = Date.now();
+  const scheduleNow = input.now || (readScheduledSimulation() && readScheduledSimulation().now ? readScheduledSimulation().now() : new Date());
+  await migrateOnce(mode, input, env, scheduleNow);
+  const automation = await readAutomation(input, env);
+  if (!automation.sync.ok) return skipped(automation.sync.code);
   const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
   if (!financial || !financial.preflight) return disabled('preflight_failed');
   const reserved = await reserveDueOccurrences({
-    now: input.now || (readScheduledSimulation() && readScheduledSimulation().now ? readScheduledSimulation().now() : new Date()),
+    now: scheduleNow,
     preflight: financial.preflight,
     expectedAccountId: financial.expectedAccountId,
     concurrentReservedUsd: financial.concurrentReservedUsd,
@@ -164,6 +199,10 @@ async function runDispatchRequest(input = {}) {
   const mode = decideScheduledMode(env, identity);
   if (!mode.ok) return disabled(mode.code);
   const started = Date.now();
+  await migrateOnce(mode, input, env, input.now || new Date());
+  const automation = await readAutomation(input, env);
+  // Emergency stop ends everything. A pause stops new work but lets running provider operations finish.
+  if (automation.settings.emergencyStop.active) return skipped('emergency_stop');
   const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
   if (!financial || !financial.preflight) return disabled('preflight_failed');
   const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
@@ -189,7 +228,7 @@ async function runDispatchRequest(input = {}) {
   });
   const remainingMs = budgetMs - (Date.now() - started);
   let recovered = null;
-  if (remainingMs > 0) {
+  if (remainingMs > 0 && automation.sync.ok) {
     recovered = await reserveDueOccurrences({
       now,
       preflight: financial.preflight,
@@ -210,7 +249,7 @@ async function runDispatchRequest(input = {}) {
   // set, runs after scheduled synchronization, and never changes what that synchronization does.
   let historical = null;
   const historicalEnabled = env.UGC_HISTORICAL_COLLECTION_ENABLED === 'true';
-  if (historicalEnabled) {
+  if (historicalEnabled && automation.any.ok) {
     const historicalBudget = Math.min(25000, functionRemaining() - 15000);
     if (historicalBudget >= 8000) {
       try {
@@ -237,7 +276,8 @@ async function runDispatchRequest(input = {}) {
   }
   let multimedia = null;
   let historicalUpgrade = null;
-  const multimediaEnabled = env.UGC_CLASSIFICATION_ENABLED === 'true' && env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true';
+  const multimediaEnabled = classificationEnabled() && mediaDownloadEnabled() && automation.any.ok;
+  const automaticClassification = multimediaEnabled && automation.classification.ok;
   if (functionRemaining() > 8000 && multimediaEnabled) {
     // The single queued historical upgrade (if any) runs first; it is bound to one grant and never loops.
     try {
@@ -254,7 +294,7 @@ async function runDispatchRequest(input = {}) {
   }
   const multimediaRemaining = functionRemaining();
   const spentOnUpgrade = Boolean(historicalUpgrade && historicalUpgrade.processed > 0);
-  if (!spentOnUpgrade && multimediaRemaining > 8000 && multimediaEnabled) {
+  if (!spentOnUpgrade && multimediaRemaining > 8000 && automaticClassification) {
     try {
       const { processDeferredMultimedia } = require('../media/deferred');
       multimedia = await processDeferredMultimedia({
@@ -270,7 +310,7 @@ async function runDispatchRequest(input = {}) {
   }
   let classification = null;
   const classificationRemaining = functionRemaining();
-  if (classificationRemaining > 2000 && env.UGC_CLASSIFICATION_ENABLED === 'true') {
+  if (classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
       classification = await runClassificationPass({
@@ -286,7 +326,7 @@ async function runDispatchRequest(input = {}) {
   let historicalQueue = null;
   try {
     const { backfillHistoricalClassificationQueue, processQueuedHistoricalClassification } = require('../classification/historicalQueue');
-    const backfill = await backfillHistoricalClassificationQueue({ env, limit: 50 });
+    const backfill = automation.any.ok ? await backfillHistoricalClassificationQueue({ env, limit: 50 }) : { queued: 0, code: automation.any.code };
     let processed = null;
     if (!spentOnUpgrade && functionRemaining() > 8000 && multimediaEnabled) {
       processed = await processQueuedHistoricalClassification({
@@ -320,6 +360,10 @@ async function runDispatchRequest(input = {}) {
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,
+      automation: {
+        sync: automation.sync.ok ? 'on' : automation.sync.code,
+        classification: automation.classification.ok ? 'on' : automation.classification.code,
+      },
       ...(historicalEnabled
         ? {
           historicalCollection: historical

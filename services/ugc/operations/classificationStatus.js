@@ -3,6 +3,7 @@
 const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const UgcMediaHandoff = require('../../../models/UgcMediaHandoff');
+const { classificationEnabled, mediaDownloadEnabled, transcriptionEnabled } = require('../classification/switches');
 const UgcMultimediaAuthorization = require('../../../models/UgcMultimediaAuthorization');
 const UgcClassificationSpendEntry = require('../../../models/UgcClassificationSpendEntry');
 const UgcContent = require('../../../models/UgcContent');
@@ -113,9 +114,9 @@ async function readClassificationStatus(options = {}) {
       authority: authorityKind,
       spendable: Boolean(policy && policy.spendable) || authorityKind === 'single_use',
       flags: {
-        classificationEnabled: env.UGC_CLASSIFICATION_ENABLED === 'true',
-        mediaDownloadEnabled: env.UGC_MEDIA_DOWNLOAD_ENABLED === 'true',
-        transcriptionEnabled: env.UGC_TRANSCRIPTION_ENABLED === 'true',
+        classificationEnabled: classificationEnabled(),
+        mediaDownloadEnabled: mediaDownloadEnabled(),
+        transcriptionEnabled: transcriptionEnabled(),
         ownerApprovalAcknowledged: env.UGC_MULTIMEDIA_APPROVAL === 'owner-approved',
         emergencyPauseEnvironment: env.UGC_EMERGENCY_PAUSE === 'true',
       },

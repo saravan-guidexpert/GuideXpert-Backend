@@ -1,6 +1,10 @@
 'use strict';
 
 /**
+ * DEPRECATED. Permanent unrestricted automation no longer reads a recurring classification policy, so this
+ * script has no effect on whether posts are classified. It is kept only to read or close historical policy
+ * records. Do not use it to run production.
+ *
  * Prepares the bounded recurring classification policy as prepared_inactive. It never activates anything and
  * never calls a provider. Dry run unless --apply is passed.
  *

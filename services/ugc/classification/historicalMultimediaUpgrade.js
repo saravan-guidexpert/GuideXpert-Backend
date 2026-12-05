@@ -10,6 +10,7 @@
  */
 
 const mongoose = require('mongoose');
+const { classificationEnabled, mediaDownloadEnabled, transcriptionEnabled } = require('./switches');
 const UgcContent = require('../../../models/UgcContent');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
@@ -350,10 +351,9 @@ async function readHistoricalUpgradeStatus() {
 
 function missingExecutionFlags(env) {
   const missing = [];
-  if (env.UGC_CLASSIFICATION_ENABLED !== 'true') missing.push('UGC_CLASSIFICATION_ENABLED');
-  if (env.UGC_MEDIA_DOWNLOAD_ENABLED !== 'true') missing.push('UGC_MEDIA_DOWNLOAD_ENABLED');
+  if (!classificationEnabled()) missing.push('UGC_CLASSIFICATION_ENABLED');
+  if (!mediaDownloadEnabled()) missing.push('UGC_MEDIA_DOWNLOAD_ENABLED');
   if (env.UGC_MULTIMEDIA_APPROVAL !== 'owner-approved') missing.push('UGC_MULTIMEDIA_APPROVAL');
-  if (env.UGC_TRANSCRIPTION_ENABLED !== 'true') missing.push('UGC_TRANSCRIPTION_ENABLED');
   if (!String(env.UGC_OPENAI_API_KEY || '').trim()) missing.push('UGC_OPENAI_API_KEY');
   if (!String(env.APIFY_API_TOKEN || '').trim()) missing.push('APIFY_API_TOKEN');
   return missing;
@@ -555,7 +555,7 @@ async function processQueuedHistoricalUpgrades(options = {}) {
       authorizationCode: grant.multimediaAuthorizationCode,
       upgradeGrantCode: grant.code,
       upgradeGrantClaimToken: claimToken,
-      allowTranscription: env.UGC_TRANSCRIPTION_ENABLED === 'true',
+      allowTranscription: transcriptionEnabled(),
       consumeAuthorization: true,
       approvedValidationWrite: true,
       classifyInProcess: true,
