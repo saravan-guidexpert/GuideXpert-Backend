@@ -153,8 +153,51 @@ async function emergencyResume(options = {}) {
   return writeChange('emergency_resume', { emergencyStop: stateValue(false, options) }, { emergencyStop: before.emergencyStop }, options);
 }
 
+async function readAudit(limit = 20) {
+  const Model = model();
+  if (!modelReady(Model)) return [];
+  try {
+    const row = await Model.findOne({ key: KEY }).select('audit').lean();
+    const entries = Array.isArray(row && row.audit) ? row.audit : [];
+    return entries.slice(-limit).reverse().map((entry) => ({
+      action: entry.action,
+      at: entry.at,
+      actorId: entry.actorId || null,
+      note: entry.note || '',
+      after: entry.after || null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Appends an audit line for a change made elsewhere (for example one influencer's schedule). It changes no setting
+ * and does not bump the version.
+ */
+async function recordAudit(action, detail, options = {}) {
+  const Model = model();
+  if (!modelReady(Model)) return { ok: false, code: 'mongo_unavailable' };
+  const entry = {
+    action: clean(action, 40),
+    before: null,
+    after: detail || null,
+    actorId: clean(options.actorId, 40) || null,
+    at: options.now || new Date(),
+    note: clean(options.note, 200),
+  };
+  await Model.updateOne(
+    { key: KEY },
+    { $push: { audit: { $each: [entry], $slice: -AUDIT_LIMIT } } },
+    { upsert: true }
+  );
+  return { ok: true };
+}
+
 module.exports = {
   KEY,
+  recordAudit,
+  readAudit,
   DEFAULTS,
   readSettings,
   decide,
