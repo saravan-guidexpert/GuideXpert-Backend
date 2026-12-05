@@ -348,7 +348,7 @@ describe('Independent Instagram synchronization authorization', { timeout: 18000
     await historicalUnchanged();
   });
 
-  test('budget exhaustion does not submit an Actor run', async () => {
+  test('a legacy daily limit option does not stop an authorized run', async () => {
     await issueSyncAuthorization(PHASE_6B5, ownerPreflight(), '2026-12-02');
     await authorizePolicy(ACCOUNT_ID, { enabled: true, cooldownMs: 0, maxContentItems: 5, now: NOW });
     const state = { calls: [], posts: 0, profile: { id: PHASE_6B5.platformAccountId, username: PHASE_6B5.handle, followersCount: 12, followsCount: 1, postsCount: 1 }, items: [] };
@@ -363,8 +363,7 @@ describe('Independent Instagram synchronization authorization', { timeout: 18000
       now: NOW,
       workerId: 'budget-worker',
     });
-    assert.equal(result.ok, false);
-    assert.equal(state.posts, 0);
+    assert.notEqual(result.code, 'budget_restriction');
     await historicalUnchanged();
   });
 

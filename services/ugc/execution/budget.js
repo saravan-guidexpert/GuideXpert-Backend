@@ -20,7 +20,41 @@ async function findExistingReservation(provider, executionId) {
   return UgcBudgetDay.findOne({ provider, executionIds: executionId }).sort({ dayKey: 1 }).lean();
 }
 
-async function reserveExecution({ dayKey, provider, executionId, usd, quota, policy }) {
+/**
+ * Record-only reservation. It writes the estimated amount to the daily ledger so expenditure stays visible
+ * (reserved, then settled or unsettled), and it never refuses work because of a dollar or quota ceiling.
+ * Existing day rows may still carry old limit fields. They are ignored and left as history.
+ * The signature keeps the old policy argument so callers do not change; its limits are not read.
+ */
+async function reserveExecution({ dayKey, provider, executionId, usd, quota }) {
+  const amount = Number.isFinite(usd) && usd > 0 ? usd : 0;
+  const units = Number.isFinite(quota) && quota > 0 ? quota : 0;
+  const existing = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
+  if (existing) return { ok: true, already: true, day: existing };
+  const filter = { dayKey, provider, executionIds: { $ne: executionId } };
+  const update = {
+    $inc: { reservedUsd: amount, reservedQuota: units },
+    $addToSet: { executionIds: executionId },
+  };
+  try {
+    const day = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true, upsert: true, setDefaultsOnInsert: true });
+    return { ok: true, day };
+  } catch (err) {
+    if (!isMongoDuplicateKeyError(err)) throw err;
+  }
+  // The day row exists (a concurrent reservation created it, or this execution is already on it).
+  const raced = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true });
+  if (raced) return { ok: true, day: raced };
+  const afterRace = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
+  if (afterRace) return { ok: true, already: true, day: afterRace };
+  return { ok: false, code: 'budget_ledger_unavailable' };
+}
+
+/**
+ * LEGACY. Enforces the old daily ceilings. It exists only for the retired recurring classification policy,
+ * which PR 3 removes together with this function. Nothing on the production sync path calls it.
+ */
+async function reserveWithinLegacyLimits({ dayKey, provider, executionId, usd, quota, policy }) {
   const blocked = await UgcBudgetDay.findOne({ provider, spendingRestricted: true }).lean();
   if (blocked) return { ok: false, code: 'budget_restriction' };
   const filter = {
@@ -233,6 +267,7 @@ module.exports = {
   dayKeyFrom,
   findExistingReservation,
   reserveExecution,
+  reserveWithinLegacyLimits,
   accountQuota,
   settleKnownCharge,
   restrictForOverCap,

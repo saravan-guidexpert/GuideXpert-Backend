@@ -1,5 +1,7 @@
 'use strict';
 
+const { classificationEnabled } = require('./classification/switches');
+
 const ACTIVATION_FLAGS = [
   'UGC_ENABLED',
   'UGC_LIVE_SYNC_ENABLED',
@@ -34,7 +36,7 @@ function buildStatus(env = process.env) {
       { name: 'instagram-data-api/instagram-scraper', role: 'primary', checked: false },
       { name: 'youtube-data-api-v3', role: 'metadata', checked: false },
     ],
-    classificationAvailable: moduleEnabled && flags.UGC_CLASSIFICATION_ENABLED,
+    classificationAvailable: moduleEnabled && classificationEnabled(),
     liveSyncAvailable: moduleEnabled && flags.UGC_LIVE_SYNC_ENABLED,
     fallbackAvailable: moduleEnabled && flags.UGC_PROVIDER_FALLBACK_ENABLED,
   };

@@ -8,7 +8,7 @@ const UgcClassificationUsagePeriod = require('../../../models/UgcClassificationU
 const UgcBudgetDay = require('../../../models/UgcBudgetDay');
 const UgcMediaHandoff = require('../../../models/UgcMediaHandoff');
 const {
-  reserveExecution,
+  reserveWithinLegacyLimits,
   settleKnownCharge,
   markChargeUnsettled,
   accountQuota,
@@ -596,7 +596,7 @@ async function reserveRecurringClassification(options = {}) {
   // 4. Daily dollar ceiling and daily classification request ceiling (existing provider ledger).
   let ledger;
   try {
-    ledger = await reserveExecution({
+    ledger = await reserveWithinLegacyLimits({
       dayKey,
       provider: LEDGER_PROVIDER,
       executionId: entry._id,

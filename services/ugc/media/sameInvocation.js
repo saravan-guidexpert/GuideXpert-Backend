@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { transcriptionEnabled } = require('../classification/switches');
 const { randomUUID } = require('crypto');
 const { claimMediaHandoff, discardMediaHandoff } = require('./handoff');
 const { releaseDurableClaim, markDurableConsumed } = require('./durableHandoff');
@@ -201,7 +202,7 @@ async function processSameInvocationMultimedia(content, options = {}) {
       ...options,
       env: guardEnv,
       approvedDownload: true,
-      approvedTranscription: options.allowTranscription === true && env.UGC_TRANSCRIPTION_ENABLED === 'true',
+      approvedTranscription: options.allowTranscription === true && transcriptionEnabled(),
       timeoutMs: processTimeoutMs,
       maxDurationSeconds: policyMaxSeconds || undefined,
       maxFrames: authority.kind === 'recurring' && authority.policy ? Number(authority.policy.maxFrames) || undefined : undefined,
@@ -250,24 +251,6 @@ async function processSameInvocationMultimedia(content, options = {}) {
         skipped: true,
         admission,
         prepare: summarizePrepare(prepared, timings, videoBytes),
-      };
-    }
-
-    // The real request must fit inside the authorized exposure before anything is classified.
-    if (prepared.admission && prepared.admission.maximumUsd > prepared.admission.configuredMaxExposureUsd + 1e-9) {
-      await releaseOrDiscard(content, claimed, 'exposure_ceiling_exceeded');
-      if (providerSubmissionAmbiguousOrSpent(prepared)) {
-        await retainReservation(reservation, prepared, content, admission, transcriptionSpend(prepared, admission), 'Retained after transcription because the classification request exceeded the authorized exposure.', buildSettlement(prepared, null, { admission, modelId: 'gpt-6-luna' }));
-      } else {
-        await releaseReservation(reservation, 'Released because the classification request exceeded the authorized exposure.');
-      }
-      return {
-        ok: false,
-        code: 'exposure_ceiling_exceeded',
-        processed: false,
-        admission,
-        prepare: summarizePrepare(prepared, timings, videoBytes),
-        reservationRetained: providerSubmissionAmbiguousOrSpent(prepared),
       };
     }
 

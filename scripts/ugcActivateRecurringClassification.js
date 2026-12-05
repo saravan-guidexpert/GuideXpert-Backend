@@ -1,6 +1,10 @@
 'use strict';
 
 /**
+ * DEPRECATED. Permanent unrestricted automation no longer reads a recurring classification policy, so this
+ * script has no effect on whether posts are classified. It is kept only to read or close historical policy
+ * records. Do not use it to run production.
+ *
  * OWNER-ONLY. Activates, resumes, or revokes the recurring classification policy.
  * Activation begins automatic spending on newly discovered Instagram content, bounded by the policy ceilings.
  * Nothing runs without --approve-recurring-classification.

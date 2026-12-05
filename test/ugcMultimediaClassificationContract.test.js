@@ -880,7 +880,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     assert.deepEqual(calls, { media: 0, transcription: 0, openai: 0 });
   });
 
-  test('a request that cannot fit the authorized ceiling is never transcribed or classified', async () => {
+  test('a legacy spend ceiling variable no longer blocks transcription or classification', async () => {
     const savedMax = process.env.UGC_MULTIMEDIA_MAX_USD;
     const limited = { ...ENV, UGC_MULTIMEDIA_MAX_USD: '0.0015' };
     process.env.UGC_MULTIMEDIA_MAX_USD = '0.0015';
@@ -899,13 +899,10 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
         requireBudgetCheck: false,
         approvedValidationWrite: true,
       });
-      assert.equal(result.ok, false);
-      assert.equal(result.code, 'exposure_ceiling_exceeded');
-      assert.equal(result.prepare.transcriptionSubmitted, false);
-      assert.equal(result.prepare.transcriptState, 'not_attempted');
-      assert.deepEqual({ transcription: calls.transcription, openai: calls.openai }, { transcription: 0, openai: 0 });
-      const auth = await UgcMultimediaAuthorization.findOne({ code: 'ugc-production-multimedia-1' }).lean();
-      assert.equal(auth.status, 'active', 'nothing paid, so the reservation is released');
+      assert.notEqual(result.code, 'exposure_ceiling_exceeded');
+      assert.equal(result.prepare.transcriptionSubmitted, true, 'the old ceiling variable is not read');
+      assert.equal(calls.transcription, 1);
+      assert.equal(calls.openai, 1);
       assert.equal(jobDirectories().length, jobsBefore);
     } finally {
       if (savedMax === undefined) delete process.env.UGC_MULTIMEDIA_MAX_USD;

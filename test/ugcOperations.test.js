@@ -197,7 +197,7 @@ describe('UGC operational onboarding', { timeout: 180000, concurrency: 1 }, () =
     assert.equal(await UgcSynchronization.countDocuments({ accountId: restricted.id }), 0);
   });
 
-  test('does not call YouTube when the quota ceiling is already exhausted', async () => {
+  test('a legacy zero quota option no longer stops the YouTube call', async () => {
     const creator = await creators.createCreator(adminId, { displayName: 'Quota' });
     const account = await creators.createAccount(adminId, creator.id, {
       profileUrl: 'https://www.youtube.com/channel/UCABCDEFGHIJKLMNOPQRSTUV',
@@ -229,10 +229,7 @@ describe('UGC operational onboarding', { timeout: 180000, concurrency: 1 }, () =
       budget: budget(),
       now: () => current,
     });
-    assert.equal(result.ok, false);
-    assert.equal(result.status, 'failed');
-    assert.equal(state.calls, 0);
-    const executions = await UgcProviderExecution.find({ accountId: account.id }).lean();
-    assert.equal(executions.every((execution) => !execution.providerRunId), true);
+    assert.notEqual(result.code, 'budget_restriction');
+    assert.ok(state.calls >= 1, 'the application no longer enforces a quota ceiling');
   });
 });

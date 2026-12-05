@@ -556,9 +556,9 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
       assert.equal((await queue('request-key-0001', { grantCode: 'other' })).code, 'authorization_binding_mismatch');
       assert.equal((await queue('request-key-0001', { authorizationCode: 'ugc-production-multimedia-1' })).code, 'authorization_binding_mismatch');
       assert.equal((await queue('short')).code, 'request_key_required');
-      const missing = await queue('request-key-0001', { env: { ...ENV, UGC_TRANSCRIPTION_ENABLED: 'false' } });
+      const missing = await queue('request-key-0001', { env: { ...ENV, UGC_OPENAI_API_KEY: '' } });
       assert.equal(missing.code, 'execution_not_enabled');
-      assert.deepEqual(missing.missing, ['UGC_TRANSCRIPTION_ENABLED']);
+      assert.deepEqual(missing.missing, ['UGC_OPENAI_API_KEY']);
       assert.equal((await UgcHistoricalUpgradeGrant.findOne({ code: GRANT_CODE }).lean()).status, 'authorized');
       assert.equal(apifyCalls.length, 0);
     });
@@ -799,9 +799,9 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
       assert.equal((await UgcContentClassification.findOne({ contentId: APPROVED_CONTENT_ID, active: true }).lean()).reviewStatus, 'corrected');
     });
 
-    test('transcription disabled is refused before spend instead of silently downgrading to frames only', async () => {
+    test('a missing provider key is refused before spend instead of silently downgrading to frames only', async () => {
       await readyToRun();
-      const { result } = await dispatch({ openai: (request) => modelReply(request), extra: { env: { ...ENV, UGC_TRANSCRIPTION_ENABLED: 'false' } } });
+      const { result } = await dispatch({ openai: (request) => modelReply(request), extra: { env: { ...ENV, UGC_OPENAI_API_KEY: '' } } });
       assert.equal(result.code, 'execution_not_enabled');
       assert.equal(calls.openai + calls.transcription, 0);
       assert.equal((await UgcHistoricalUpgradeGrant.findOne({ code: GRANT_CODE }).lean()).status, 'queued');

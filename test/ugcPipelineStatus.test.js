@@ -15,8 +15,6 @@ const svc = require('../services/ugc/media/recurringPolicy');
 
 const OPEN_ENV = {
   UGC_DISPATCHER_ENABLED: 'true',
-  UGC_CLASSIFICATION_ENABLED: 'true',
-  UGC_MEDIA_DOWNLOAD_ENABLED: 'true',
 };
 
 function blockedIds(status) {
@@ -67,15 +65,15 @@ describe('classification pipeline status', () => {
     assert.equal(status.running, false);
     const ids = blockedIds(status);
     assert.ok(ids.includes('dispatcher:dispatcher_not_activated'));
-    assert.ok(ids.includes('flags:classification_disabled'));
     assert.ok(ids.includes('policy:recurring_policy_missing'));
     assert.equal(status.blocking.id, 'dispatcher');
     assert.match(status.blocking.message, /UGC_DISPATCHER_ENABLED/);
   });
 
-  test('reports a media download switch that is off separately from the classification switch', async () => {
-    const status = await readPipelineStatus({ env: { ...OPEN_ENV, UGC_MEDIA_DOWNLOAD_ENABLED: 'false' } });
-    assert.ok(blockedIds(status).includes('flags:media_download_disabled'));
+  test('the classification and video download switches are open without any environment value', async () => {
+    const status = await readPipelineStatus({ env: {} });
+    const flags = status.gates.find((row) => row.id === 'flags');
+    assert.equal(flags.state, 'open');
   });
 
   test('reports a prepared but inactive policy', async () => {
