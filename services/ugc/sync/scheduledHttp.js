@@ -156,7 +156,7 @@ async function handleScheduleRequest(input = {}) {
   };
 }
 
-async function handleDispatchRequest(input = {}) {
+async function runDispatchRequest(input = {}) {
   const env = input.env || process.env;
   const inactive = activationCode('dispatch', env);
   if (inactive) return disabled(inactive);
@@ -366,6 +366,15 @@ async function handleDispatchRequest(input = {}) {
         : null,
     },
   };
+}
+
+// Records the result codes of every run, including refused ones, so the admin console can show why queued
+// posts are not moving. Recording never changes the response.
+async function handleDispatchRequest(input = {}) {
+  const result = await runDispatchRequest(input);
+  const { recordDispatchOutcome } = require('../classification/pipelineStatus');
+  await recordDispatchOutcome(result && result.body, { env: input.env || process.env });
+  return result;
 }
 
 module.exports = {

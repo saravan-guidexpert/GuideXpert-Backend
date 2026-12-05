@@ -18,6 +18,14 @@ const { MAX_ATTEMPTS } = require('./lifecycle');
 
 const QUEUE_MARKER = 'historical_video_queue';
 const QUEUE_STATUSES = ['awaiting_evidence', 'budget_blocked'];
+// Retry spacing for a queued post that did not classify. Each failure moves that post behind the others.
+const BACKOFF_MS = [15 * 60 * 1000, 60 * 60 * 1000, 6 * 60 * 60 * 1000];
+// A media run that is still pending is not a failure; it is checked again on the next runs.
+const DEFERRAL_MS = 4 * 60 * 1000;
+const MAX_QUEUE_FAILURES = 4;
+const MAX_QUEUE_DEFERRALS = 40;
+// Failures that retrying will never fix.
+const PERMANENT_CODES = new Set(['permalink_missing', 'historical_video_url_missing', 'unsupported_content_type', 'not_instagram_content']);
 
 function queueResult(extra) {
   return {
@@ -147,6 +155,55 @@ async function markBudgetBlocked(attempt) {
   );
 }
 
+function queueBackoffMs(failures) {
+  return BACKOFF_MS[Math.min(BACKOFF_MS.length, Math.max(1, failures)) - 1];
+}
+
+/**
+ * Records why a queued post did not classify and when it is tried again. A post that keeps failing, or whose
+ * failure cannot be fixed by retrying, leaves the queue with a plain reason instead of blocking the posts behind it.
+ */
+async function recordQueueOutcome(attempt, result, options = {}) {
+  const now = options.now || new Date();
+  const code = String((result && result.code) || 'historical_video_not_classified').slice(0, 80);
+  const deferred = Boolean(result && (result.deferred === true || code === 'media_run_pending'));
+  const previous = Number(attempt.queueAttempts) || 0;
+  const failures = previous + 1;
+  const base = { _id: attempt._id, submissionStarted: { $ne: true }, status: { $in: QUEUE_STATUSES } };
+  const permanent = PERMANENT_CODES.has(code)
+    || (deferred ? failures >= MAX_QUEUE_DEFERRALS : failures >= MAX_QUEUE_FAILURES);
+  if (permanent) {
+    await UgcClassificationAttempt.updateOne(base, {
+      $set: {
+        status: 'skipped',
+        queueAttempts: failures,
+        queueLastCode: code,
+        queueLastAt: now,
+        queueNextAt: null,
+        error: {
+          code,
+          message: deferred
+            ? 'The video fetch never finished for this post, so it left the genre queue.'
+            : 'This post could not be classified after repeated tries, so it left the genre queue.',
+          retryable: false,
+          submission: null,
+        },
+      },
+    });
+    return { terminal: true, code };
+  }
+  const delay = deferred ? DEFERRAL_MS : queueBackoffMs(failures);
+  await UgcClassificationAttempt.updateOne(base, {
+    $set: {
+      queueAttempts: failures,
+      queueLastCode: code,
+      queueLastAt: now,
+      queueNextAt: new Date(now.getTime() + delay),
+    },
+  });
+  return { terminal: false, code, nextAt: new Date(now.getTime() + delay) };
+}
+
 async function loadPostMedia(content, attempt, options) {
   if (typeof options.loadRawPost === 'function') return options.loadRawPost(content, attempt);
   const permalink = content.permalink && content.permalink.availability === 'present' ? content.permalink.value : null;
@@ -232,11 +289,14 @@ async function processQueuedHistoricalClassification(options = {}) {
   if (classificationWritesBlocked(env, options)) {
     return { ok: false, code: 'persistent_validation_database', processed: 0 };
   }
+  const now = options.now || new Date();
+  // A post that failed earlier waits for its retry time, so the oldest failing post cannot block the rest.
   const attempt = await UgcClassificationAttempt.findOne({
     failureReason: QUEUE_MARKER,
     status: { $in: QUEUE_STATUSES },
     submissionStarted: { $ne: true },
     ambiguous: { $ne: true },
+    $or: [{ queueNextAt: null }, { queueNextAt: { $lte: now } }],
   }).sort({ createdAt: 1 }).lean();
   if (!attempt) return { ok: true, code: 'none_queued', processed: 0 };
 
@@ -256,7 +316,13 @@ async function processQueuedHistoricalClassification(options = {}) {
     );
     return { ok: true, code: 'historical_content_missing', processed: 0 };
   }
-  const result = await classifyQueuedPost(content, attempt, options);
+  let result;
+  try {
+    result = await classifyQueuedPost(content, attempt, options);
+  } catch (err) {
+    // An unexpected error counts as a failed try for this post only.
+    result = { ok: false, processed: false, code: String((err && err.code) || 'historical_classification_error').slice(0, 80) };
+  }
   if (result && (result.code === 'unsupported_content_type' || result.code === 'not_instagram_content')) {
     await UgcClassificationAttempt.updateOne(
       { _id: attempt._id, submissionStarted: { $ne: true }, status: { $in: QUEUE_STATUSES } },
@@ -269,6 +335,13 @@ async function processQueuedHistoricalClassification(options = {}) {
     return { ok: true, code: result.code || 'budget_blocked', processed: 0, budgetBlocked: true };
   }
   const processed = Boolean(result && (result.processed === true || result.ok === true) && result.code !== 'media_run_pending' && result.deferred !== true);
+  if (!processed) {
+    try {
+      await recordQueueOutcome(attempt, result, options);
+    } catch (err) {
+      // Pacing is bookkeeping. A failed write must not hide the real outcome.
+    }
+  }
   return {
     ok: result ? result.ok !== false : false,
     code: (result && result.code) || (processed ? 'historical_video_classified' : 'historical_video_not_classified'),
@@ -283,4 +356,6 @@ module.exports = {
   enqueueHistoricalClassification,
   backfillHistoricalClassificationQueue,
   processQueuedHistoricalClassification,
+  recordQueueOutcome,
+  MAX_QUEUE_FAILURES,
 };

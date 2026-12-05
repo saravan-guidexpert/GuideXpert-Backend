@@ -15,6 +15,7 @@ const {
   enqueueHistoricalClassification,
   backfillHistoricalClassificationQueue,
   processQueuedHistoricalClassification,
+  MAX_QUEUE_FAILURES,
 } = require('../services/ugc/classification/historicalQueue');
 const svc = require('../services/ugc/media/recurringPolicy');
 
@@ -181,5 +182,108 @@ describe('historical posts queue for video genre classification', () => {
     assert.equal(stillWaiting.status, 'budget_blocked');
     assert.equal(stillWaiting.submissionStarted, false);
     assert.notEqual(stillWaiting.modelCalled, true);
+  });
+
+  async function queuePost(id) {
+    const stored = await UgcContent.create(contentFields(id));
+    await enqueueHistoricalClassification(stored);
+    return stored;
+  }
+
+  function markClassified(content) {
+    return UgcClassificationAttempt.updateOne(
+      { contentId: content._id },
+      { $set: { status: 'classified', modelCalled: true, submissionStarted: true } }
+    );
+  }
+
+  test('a failing post at the head of the queue is paced and the next post is processed', async () => {
+    await activatePolicy();
+    const head = await queuePost('reel-bad');
+    const next = await queuePost('reel-good');
+    const now = new Date('2026-12-05T04:00:00.000Z');
+    const seen = [];
+    const run = (at) => processQueuedHistoricalClassification({
+      now: at,
+      runMultimedia: async (content) => {
+        seen.push(String(content.platformContentId));
+        if (content.platformContentId === 'reel-bad') return { ok: false, processed: false, code: 'media_handoff_capture_failed' };
+        await markClassified(content);
+        return { ok: true, processed: true, code: 'historical_video_classified' };
+      },
+    });
+
+    const first = await run(now);
+    assert.equal(first.processed, 0);
+    const paced = await UgcClassificationAttempt.findOne({ contentId: head._id }).lean();
+    assert.equal(paced.queueAttempts, 1);
+    assert.equal(paced.queueLastCode, 'media_handoff_capture_failed');
+    assert.equal(paced.queueNextAt.getTime(), now.getTime() + 15 * 60 * 1000);
+    assert.equal(paced.status, 'awaiting_evidence');
+
+    const second = await run(new Date(now.getTime() + 5 * 60 * 1000));
+    assert.equal(second.processed, 1);
+    assert.deepEqual(seen, ['reel-bad', 'reel-good']);
+    assert.equal((await UgcClassificationAttempt.findOne({ contentId: next._id }).lean()).status, 'classified');
+
+    const third = await run(new Date(now.getTime() + 20 * 60 * 1000));
+    assert.equal(third.processed, 0);
+    assert.deepEqual(seen, ['reel-bad', 'reel-good', 'reel-bad']);
+  });
+
+  test('a thrown error counts as one failed try for that post only', async () => {
+    await activatePolicy();
+    const head = await queuePost('reel-throws');
+    const result = await processQueuedHistoricalClassification({
+      now: new Date('2026-12-05T04:00:00.000Z'),
+      runMultimedia: async () => { throw new Error('boom'); },
+    });
+    assert.equal(result.processed, 0);
+    const row = await UgcClassificationAttempt.findOne({ contentId: head._id }).lean();
+    assert.equal(row.queueAttempts, 1);
+    assert.equal(row.queueLastCode, 'historical_classification_error');
+  });
+
+  test('a post that cannot be fixed by retrying leaves the queue with a reason', async () => {
+    await activatePolicy();
+    const head = await queuePost('reel-no-media');
+    const result = await processQueuedHistoricalClassification({
+      now: new Date('2026-12-05T04:00:00.000Z'),
+      runMultimedia: async () => ({ ok: false, processed: false, code: 'historical_video_url_missing' }),
+    });
+    assert.equal(result.processed, 0);
+    const row = await UgcClassificationAttempt.findOne({ contentId: head._id }).lean();
+    assert.equal(row.status, 'skipped');
+    assert.equal(row.error.retryable, false);
+    assert.equal(row.queueNextAt, null);
+  });
+
+  test('a post that keeps failing leaves the queue after the last allowed try', async () => {
+    await activatePolicy();
+    const head = await queuePost('reel-keeps-failing');
+    let at = new Date('2026-12-05T04:00:00.000Z');
+    for (let i = 0; i < MAX_QUEUE_FAILURES; i += 1) {
+      await processQueuedHistoricalClassification({
+        now: at,
+        runMultimedia: async () => ({ ok: false, processed: false, code: 'media_handoff_capture_failed' }),
+      });
+      at = new Date(at.getTime() + 7 * 60 * 60 * 1000);
+    }
+    const row = await UgcClassificationAttempt.findOne({ contentId: head._id }).lean();
+    assert.equal(row.status, 'skipped');
+    assert.equal(row.queueAttempts, MAX_QUEUE_FAILURES);
+  });
+
+  test('a pending media run is rechecked soon and does not use up the failure allowance', async () => {
+    await activatePolicy();
+    const head = await queuePost('reel-pending');
+    const now = new Date('2026-12-05T04:00:00.000Z');
+    await processQueuedHistoricalClassification({
+      now,
+      runMultimedia: async () => ({ ok: false, processed: false, code: 'media_run_pending', deferred: true }),
+    });
+    const row = await UgcClassificationAttempt.findOne({ contentId: head._id }).lean();
+    assert.equal(row.status, 'awaiting_evidence');
+    assert.equal(row.queueNextAt.getTime(), now.getTime() + 4 * 60 * 1000);
   });
 });

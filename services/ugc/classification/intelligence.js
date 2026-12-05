@@ -16,6 +16,7 @@ const { engagement } = require('../analytics/metrics');
 const { loadReviewContext, storedReviewPreview } = require('./reviewPreview');
 const { publicPermalink } = require('../permalink');
 const { loadLinkSummaries } = require('../permalink/lookup');
+const { readPipelineStatus } = require('./pipelineStatus');
 
 function unavailable(reason) {
   return {
@@ -325,6 +326,13 @@ async function readClassificationQueue() {
   const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
   const contentById = new Map(content.map((row) => [String(row._id), row]));
   const reviewContext = await loadReviewContext(content);
+  // Read-only: which gate, if any, is stopping queued posts. A failure here never hides the queue itself.
+  let pipeline = null;
+  try {
+    pipeline = await readPipelineStatus();
+  } catch {
+    pipeline = null;
+  }
   return {
     ok: true,
     liveInference: 'disabled',
@@ -335,6 +343,7 @@ async function readClassificationQueue() {
     total: totalAttempts,
     truncated: totalAttempts > attempts.length,
     awaitingQueue,
+    pipeline,
     items: attempts.map((attempt) => {
       const classification = byContent.get(String(attempt.contentId)) || null;
       const source = contentById.get(String(attempt.contentId));
@@ -398,6 +407,14 @@ async function readClassificationQueue() {
           }
           : null,
         attemptHistory: publicAttemptHistory(attempt),
+        queue: attempt.queueLastCode || attempt.queueNextAt
+          ? {
+            attempts: Number(attempt.queueAttempts || 0),
+            lastCode: attempt.queueLastCode || null,
+            lastAt: attempt.queueLastAt ? new Date(attempt.queueLastAt).toISOString() : null,
+            nextAt: attempt.queueNextAt ? new Date(attempt.queueNextAt).toISOString() : null,
+          }
+          : null,
       };
     }),
   };
