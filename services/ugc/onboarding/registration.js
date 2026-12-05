@@ -83,7 +83,8 @@ function present(account, creator, policy, facts = {}) {
     collectedContent: Number.isInteger(facts.collectedContent) ? facts.collectedContent : 0,
     latestCollectionStatus: facts.latestCollectionStatus || (pilotProtected ? 'recurring_pilot' : 'not_started'),
     historicalCollection: facts.historicalCollection || null,
-    automaticSynchronization: policy && policy.enabled === true ? (policy.paused ? 'paused' : 'enabled') : 'disabled',
+    // Pausing switches collection off and records the pause, so a paused policy is reported as paused.
+    automaticSynchronization: policy && policy.paused === true ? 'paused' : (policy && policy.enabled === true ? 'enabled' : 'disabled'),
     cadence: policy ? policy.cadence || null : null,
     lastSuccessfulSynchronization: facts.lastSuccessfulSynchronization || (policy ? policy.lastSucceededAt || null : null),
     nextEligibleSynchronization: facts.nextEligibleSynchronization || (policy ? policy.nextEligibleAt || null : null),

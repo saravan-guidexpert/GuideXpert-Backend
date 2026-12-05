@@ -1014,7 +1014,7 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
 
     test('the route module has no reclassification endpoint, cron secret or local execution path', () => {
       const source = fs.readFileSync(require.resolve('../routes/ugcOperationsRoutes'), 'utf8');
-      const block = source.slice(source.indexOf("router.get('/historical-multimedia-upgrade'"), source.indexOf("router.get('/requests/:requestKey'"));
+      const block = source.slice(source.indexOf("router.get('/historical-multimedia-upgrade'"), source.indexOf('// ---- Permanent automation controls'));
       assert.equal(/CRON_SECRET|processQueuedHistoricalUpgrades|processSameInvocationMultimedia|classifyLive|enqueueClassification/.test(block), false);
       assert.equal(/router\.(put|patch|delete)\(/.test(block), false);
       const script = fs.readFileSync(path.join(__dirname, '../scripts/ugcHistoricalMultimediaUpgradeOnce.js'), 'utf8');

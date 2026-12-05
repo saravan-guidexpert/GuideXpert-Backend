@@ -11,7 +11,6 @@ const { executionActivation } = require('../services/ugc/operations/productionAc
 const { acceptLocalOperation, readOperationProgress } = require('../services/ugc/operations/localOperation');
 const { attachOperatorGrants, decideOperation } = require('../services/ugc/operations/permissions');
 const { updateAutomaticSchedule } = require('../services/ugc/sync/scheduledOccurrence');
-const UgcOperationalAuthorization = require('../models/UgcOperationalAuthorization');
 
 const EXPECTED_APIFY_USER = 'DMESa3klvZdnInBLw';
 
@@ -133,7 +132,7 @@ function buildOperationsRouter(options = {}) {
     const grants = admin && Array.isArray(admin.ugcGrants) ? admin.ugcGrants : [];
     const permissionGranted = grants.includes('request_synchronization');
     let accessCode = 'available';
-    let accessReason = 'A local administrator with an active authorization can request one bounded operation.';
+    let accessReason = 'An administrator with the synchronization permission can request one operation.';
     if (!activation.ok) {
       accessCode = 'local_execution_inactive';
       accessReason = activation.message || 'Local and production execution are inactive.';
@@ -141,17 +140,6 @@ function buildOperationsRouter(options = {}) {
       accessCode = 'synchronization_permission_missing';
       accessReason = 'This administrator does not have the synchronization permission.';
     }
-    const now = Date.now();
-    const authorizationRows = await UgcOperationalAuthorization.find({
-      accountId: { $in: result.accounts.map((account) => account.accountId) },
-    }).select('accountId status expiresAt scope remainingProfile remainingContent maxOccurrences cumulativeExposureUsd historicalExposure').lean();
-    const financeAllowed = grants.includes('view_financials');
-    const manualAuthorizationState = (accountId) => {
-      const mine = authorizationRows.filter((row) => String(row.accountId) === String(accountId) && row.scope !== 'recurring');
-      if (mine.some((row) => row.status === 'active' && new Date(row.expiresAt).getTime() > now)) return 'active';
-      if (mine.some((row) => row.status === 'expired' || new Date(row.expiresAt).getTime() <= now)) return 'expired';
-      return 'missing';
-    };
     const executionMode = activation.ok
       ? (activation.mode === 'production' ? 'production' : 'local')
       : 'disabled';
@@ -167,7 +155,7 @@ function buildOperationsRouter(options = {}) {
         ? (activation.message || 'Execution activation is inactive.')
         : (!liveSyncFlag
           ? 'UGC_LIVE_SYNC_ENABLED is not true on this runtime.'
-          : 'Activation and live-sync flags permit provider transport; financial admission and authorization still apply per operation.'),
+          : 'Activation and live-sync flags permit provider transport. No authorization or spending limit applies.'),
     };
     result.localExecution = {
       available: accessCode === 'available',
@@ -183,24 +171,11 @@ function buildOperationsRouter(options = {}) {
       reason: accessReason,
     };
     result.accounts = result.accounts.map((account) => {
-      const manualState = manualAuthorizationState(account.accountId);
-      const recurring = authorizationRows
-        .filter((row) => String(row.accountId) === String(account.accountId) && row.scope === 'recurring')
-        .sort((left, right) => Number(right.status === 'active') - Number(left.status === 'active'))[0] || null;
-      const recurringActive = Boolean(recurring && recurring.status === 'active' && new Date(recurring.expiresAt).getTime() > now);
       let code = accessCode;
       let reason = accessReason;
       if (accessCode === 'available' && account.platform === 'youtube') {
         code = 'youtube_restricted';
         reason = 'YouTube synchronization remains restricted.';
-      } else if (accessCode === 'available' && manualState === 'expired') {
-        code = 'manual_authorization_expired';
-        reason = 'The manual (non-recurring) execution authorization has expired.';
-      } else if (accessCode === 'available' && manualState !== 'active') {
-        code = 'manual_authorization_missing';
-        reason = recurringActive
-          ? 'No active manual authorization. A recurring authorization exists for the scheduler only and cannot be consumed by manual actions.'
-          : 'An active manual execution authorization is required for operator-triggered collection.';
       }
       const allowed = code === 'available';
       const action = {
@@ -218,64 +193,37 @@ function buildOperationsRouter(options = {}) {
       const automatic = account.policy && account.policy.enabled === true
         ? (account.policy.paused ? 'paused' : 'enabled')
         : 'disabled';
-      if (automatic === 'enabled' && !recurringActive) {
-        blockers.push('An enabled policy does not authorize expenditure. A recurring authorization is required.');
-      }
       if (automatic === 'paused') blockers.push(account.policy.pauseReason || 'Automatic synchronization is paused.');
       const scheduleEligible = activation.ok
         && liveSyncFlag
         && automatic === 'enabled'
-        && recurringActive
         && account.platform === 'instagram'
         && account.verified === true;
       const schedule = {
         automatic,
         executionAvailable: scheduleEligible,
         executionAvailabilityReason: scheduleEligible
-          ? 'Scheduler may consume the active recurring authorization when the next eligible window opens and financial admission passes.'
+          ? 'The scheduler collects the five latest posts when the next 06:00 or 16:00 IST window opens.'
           : (!activation.ok
             ? 'Execution activation is inactive.'
             : (!liveSyncFlag
               ? 'Live synchronization flag is off.'
-              : (!recurringActive
-                ? 'No active recurring authorization.'
-                : (automatic !== 'enabled' ? 'Automatic policy is not enabled.' : 'Scheduler execution is not available.')))),
+              : (automatic !== 'enabled' ? 'Automatic synchronization is not enabled for this account.' : 'Scheduler execution is not available.'))),
         profileIntervalMs: account.policy ? account.policy.profileIntervalMs : null,
         contentIntervalMs: account.policy ? account.policy.contentIntervalMs : null,
         maxContentItems: account.policy ? account.policy.maxContentItems : null,
         nextEligibleAt: account.policy ? account.policy.nextEligibleAt : null,
         lastAttemptedAt: account.policy ? account.policy.lastAttemptedAt : null,
         lastSucceededAt: account.policy ? account.policy.lastSucceededAt : null,
-        remainingOccurrences: recurringActive ? Math.min(Number(recurring.remainingProfile) || 0, Number(recurring.remainingContent) || 0) : 0,
-        maximumOccurrences: recurring ? recurring.maxOccurrences || null : null,
-        authorizationStatus: recurring ? recurring.status : 'missing',
-        authorizationExpiresAt: recurring ? recurring.expiresAt : null,
         manageable: permissionGranted && grants.includes('manage_schedules'),
-        financial: financeAllowed && recurring ? {
-          cumulativeExposureUsd: recurring.cumulativeExposureUsd || null,
-          historicalExposureUsd: recurring.historicalExposure ? recurring.historicalExposure.amountUsd : null,
-        } : 'withheld',
       };
       return {
         ...account,
         manualSynchronization: action.available
           ? { available: true, reason: 'Confirmation is required before the request is sent.' }
           : { available: false, reason, code },
-        authorization: {
-          manual: { active: manualState === 'active', status: manualState, code, reason },
-          recurring: {
-            active: recurringActive,
-            status: recurring ? recurring.status : 'missing',
-            code: recurringActive ? 'recurring_active' : 'recurring_missing',
-            reason: recurringActive
-              ? 'Recurring authorization is reserved for the scheduler.'
-              : 'No active recurring authorization.',
-          },
-          // Backward-compatible summary for existing UI: manual operator actions only.
-          active: allowed,
-          code,
-          reason,
-        },
+        // No authorization of any kind is needed for collection. The field stays so older readers keep working.
+        authorization: { required: false, active: allowed, code: allowed ? 'not_required' : code, reason: allowed ? 'No authorization is needed.' : reason },
         blockers,
         actions: {
           verify,
@@ -403,6 +351,142 @@ function buildOperationsRouter(options = {}) {
     sendRead(res, await readClassificationInventory());
   }));
 
+  // ---- Permanent automation controls -------------------------------------------------------------------------
+  // Settings, pause, resume and emergency stop are written by the administrator who holds the manage_schedules grant
+  // (a super administrator may also act). Every change is audited. None of them accepts an amount, and none starts a
+  // provider request.
+  async function automationManager(req, res) {
+    const admin = await attachOperatorGrants(req.admin);
+    if (admin && admin.isSuperAdmin === true) return admin;
+    const decision = decideOperation(admin, 'manage_schedules');
+    if (!decision.allowed) {
+      res.status(403).json({
+        success: false,
+        code: 'operational_permission_required',
+        message: 'Changing automation settings needs the manage_schedules grant.',
+        providerRequests: 0,
+      });
+      return null;
+    }
+    return admin;
+  }
+
+  function automationActor(req, body) {
+    const reason = String((body && body.reason) || '').slice(0, 200);
+    return { actorId: String(req.admin._id), reason, note: reason };
+  }
+
+  async function sendAutomationSettings(res) {
+    const automation = require('../services/ugc/automation/settings');
+    const settings = await automation.readSettings();
+    return sendRead(res, {
+      settings,
+      effective: {
+        sync: automation.decide(settings, 'sync', env),
+        classification: automation.decide(settings, 'classification', env),
+      },
+      environment: { emergencyPause: env.UGC_EMERGENCY_PAUSE === 'true' },
+      audit: await automation.readAudit(20),
+      providerRequests: 0,
+    });
+  }
+
+  router.get('/automation-settings', gate, handle(async (req, res) => sendAutomationSettings(res)));
+
+  router.put('/automation-settings', gate, handle(async (req, res) => {
+    if (!(await automationManager(req, res))) return undefined;
+    const automation = require('../services/ugc/automation/settings');
+    const body = req.body || {};
+    const result = await automation.updateSettings(
+      { automaticSyncEnabled: body.automaticSyncEnabled, automaticClassificationEnabled: body.automaticClassificationEnabled },
+      automationActor(req, body)
+    );
+    if (!result.ok) {
+      const status = result.code === 'mongo_unavailable' ? 503 : 400;
+      return res.status(status).json({ success: false, code: result.code, field: result.field || null, providerRequests: 0 });
+    }
+    return sendAutomationSettings(res);
+  }));
+
+  const AUTOMATION_ACTIONS = {
+    pause: 'pauseAutomation',
+    resume: 'resumeAutomation',
+    'emergency-stop': 'emergencyStop',
+    'emergency-resume': 'emergencyResume',
+  };
+  for (const [path, fn] of Object.entries(AUTOMATION_ACTIONS)) {
+    router.post(`/automation/${path}`, gate, handle(async (req, res) => {
+      if (!(await automationManager(req, res))) return undefined;
+      const automation = require('../services/ugc/automation/settings');
+      const result = await automation[fn](automationActor(req, req.body || {}));
+      if (!result.ok) return res.status(503).json({ success: false, code: result.code, providerRequests: 0 });
+      return sendAutomationSettings(res);
+    }));
+  }
+
+  // One influencer's automatic sync switch. It turns collection on or off and pauses or resumes it for that
+  // account only. The schedule is always 06:00 and 16:00 IST and the five latest posts.
+  router.put('/automation/accounts/:accountId', gate, handle(async (req, res) => {
+    if (!(await automationManager(req, res))) return undefined;
+    const { isValidObjectId } = require('mongoose');
+    if (!isValidObjectId(req.params.accountId)) {
+      return res.status(400).json({ success: false, code: 'invalid_account', providerRequests: 0 });
+    }
+    const body = req.body || {};
+    for (const field of ['enabled', 'paused']) {
+      if (body[field] !== undefined && typeof body[field] !== 'boolean') {
+        return res.status(400).json({ success: false, code: 'invalid_value', field, providerRequests: 0 });
+      }
+    }
+    if (body.enabled === undefined && body.paused === undefined) {
+      return res.status(400).json({ success: false, code: 'nothing_to_change', providerRequests: 0 });
+    }
+    const UgcSyncPolicy = require('../models/UgcSyncPolicy');
+    const current = await UgcSyncPolicy.findOne({ accountId: req.params.accountId }).select('enabled paused').lean();
+    const enabled = body.enabled === undefined ? Boolean(current && current.enabled) : body.enabled;
+    const paused = body.paused === undefined ? Boolean(current && current.paused) : body.paused;
+    const result = await updateAutomaticSchedule(req.params.accountId, { enabled, paused }, req.admin._id);
+    if (!result.ok) {
+      return res.status(result.code === 'account_unavailable' ? 404 : 409).json({
+        success: false,
+        code: result.code,
+        message: result.message,
+        providerRequests: 0,
+      });
+    }
+    await require('../services/ugc/automation/settings').recordAudit(
+      'account_sync_changed',
+      { accountId: String(req.params.accountId), enabled, paused },
+      { actorId: String(req.admin._id) }
+    );
+    return res.status(200).json({
+      success: true,
+      providerRequests: 0,
+      accountId: String(req.params.accountId),
+      enabled: result.policy ? result.policy.enabled === true : enabled,
+      paused: result.policy ? result.policy.paused === true : paused,
+      message: result.message,
+    });
+  }));
+
+  // Everything the Automation Settings page needs in one read. No amounts. Starts no request.
+  router.get('/automation-overview', gate, handle(async (req, res) => {
+    const { readAutomationOverview } = require('../services/ugc/automation/overview');
+    sendRead(res, await readAutomationOverview({ env }));
+  }));
+
+  // Informational spend (Apify and OpenAI), requests, per-content cost, estimated versus actual, unresolved
+  // exposure, provider balance. It never blocks work. Amounts need the view_financials grant.
+  router.get('/financial-summary', gate, handle(async (req, res) => {
+    const admin = await attachOperatorGrants(req.admin);
+    const decision = decideOperation(admin, 'view_financials');
+    if (!decision.allowed) {
+      return res.status(decision.status).json({ success: false, code: decision.code, message: decision.message, providerRequests: 0 });
+    }
+    const { readFinancialSummary } = require('../services/ugc/automation/financialSummary');
+    sendRead(res, await readFinancialSummary({ env, readCredit: options.readCredit }));
+  }));
+
   // Read-only comparison of multimedia expenditure with the ugc_budget_days ledger.
   router.get('/multimedia-expenditure', gate, handle(async (req, res) => {
     const admin = await attachOperatorGrants(req.admin);
@@ -450,7 +534,6 @@ function buildOperationsRouter(options = {}) {
       success: true,
       providerRequests: 0,
       executionAvailable: false,
-      recurringAuthorization: result.recurringAuthorization === true,
       message: result.message,
       paused: result.policy ? result.policy.paused === true : false,
       enabled: result.policy ? result.policy.enabled === true : false,
