@@ -83,7 +83,10 @@ function readOlderThan(value) {
   return value;
 }
 
+// A cap is optional. Permanent automation sends none and relies on the item limit and the provider's own account
+// limits. When a cap is given it must still be a sane number.
 function readChargeCap(value) {
+  if (value === undefined || value === null) return null;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
     throw providerError('budget_restriction', 'A bounded provider charge cap is required.', { retryable: false });
   }
@@ -186,7 +189,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
       response = await request({
         method: 'POST',
         path: `/acts/${actorPathId(actorId)}/runs`,
-        query: { maxItems: limit, maxTotalChargeUsd: cap, memory: 256 },
+        query: { maxItems: limit, ...(cap == null ? {} : { maxTotalChargeUsd: cap }), memory: 256 },
         headers,
         body: input,
       });

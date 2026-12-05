@@ -5,36 +5,19 @@ const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
-const UgcProviderExecution = require('../../../models/UgcProviderExecution');
-const UgcBudgetDay = require('../../../models/UgcBudgetDay');
-const { evaluateFinancialReadiness, DEFAULT_LIMITS } = require('../execution/financialLimits');
-const { failure, refuseProtected } = require('../onboarding/protection');
-const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
-const {
-  ACTIVE_STATUSES,
-  TERMINAL_STATUSES,
-  LEDGER_PROVIDER,
-  MIN_AUTHORIZED_USD,
-  MAX_AUTHORIZED_USD,
-  CREDIT_BUFFER_USD,
-  round6,
-} = require('./constants');
+const { failure } = require('../onboarding/protection');
+const { ACTIVE_STATUSES, TERMINAL_STATUSES } = require('./constants');
 const { estimateCollection } = require('./estimate');
 const { present } = require('./present');
 
 const MODES = ['latest_five', 'historical', 'register_only'];
 const BROWSER_EVIDENCE = ['preflight', 'budget', 'spent', 'spentUsd', 'reservedUsd', 'maxItems', 'authorizationKey', 'providerRequests', 'status', 'remainingUsd', 'creditRemainingUsd'];
 
+// Historical collection is part of the permanent automation. It is stopped by the emergency pause or by the
+// automation settings (checked by the dispatcher), not by a per-deployment activation flag.
 function historicalActivation(env = process.env) {
   if (env && env.UGC_EMERGENCY_PAUSE === 'true') {
     return { ok: false, code: 'emergency_disabled', message: 'Provider work is paused.' };
-  }
-  if (!env || env.UGC_HISTORICAL_COLLECTION_ENABLED !== 'true') {
-    return {
-      ok: false,
-      code: 'historical_collection_not_activated',
-      message: 'Historical collection is not activated on this deployment. Nothing was requested or authorized.',
-    };
   }
   return { ok: true };
 }
@@ -71,75 +54,6 @@ async function activeJob(accountId) {
 
 async function latestJob(accountId) {
   return UgcHistoricalCollection.findOne({ accountId }).sort({ createdAt: -1 }).lean();
-}
-
-async function defaultReadPreflight() {
-  const { readProductionPreflight } = require('../sync/scheduledHttp');
-  return readProductionPreflight();
-}
-
-/**
- * Money that is already spoken for on the provider account: reservations on today's ledgers and charges of
- * earlier executions whose outcome is unknown. Both count against free credit before any new batch.
- */
-async function providerExposure(now = new Date()) {
-  const dayKey = new Date(now).toISOString().slice(0, 10);
-  const [days, unresolved, pendingChunks] = await Promise.all([
-    UgcBudgetDay.find({ dayKey, provider: { $in: [PRIMARY_ACTOR, LEDGER_PROVIDER] } }).select('reservedUsd provider').lean(),
-    UgcProviderExecution.find({
-      chargeState: 'unknown',
-      budgetStatus: { $in: ['reserved', 'unsettled'] },
-      status: { $in: ['failed', 'cancelled', 'timed_out', 'ambiguous_submission'] },
-    }).select('maxApprovedUsd').lean(),
-    // A batch can be reserved on its collection before the execution ledger row exists. Count it once, here.
-    UgcHistoricalCollection.find({ 'currentChunk.capUsd': { $gt: 0 }, 'currentChunk.executionId': null }).select('currentChunk.capUsd').lean(),
-  ]);
-  return {
-    reservedUsd: round6(
-      days.reduce((total, row) => total + Number(row.reservedUsd || 0), 0)
-      + pendingChunks.reduce((total, row) => total + Number(row.currentChunk && row.currentChunk.capUsd || 0), 0)
-    ),
-    byProvider: {
-      scheduledUsd: round6(days.filter((row) => row.provider === PRIMARY_ACTOR).reduce((total, row) => total + Number(row.reservedUsd || 0), 0)),
-      historicalUsd: round6(days.filter((row) => row.provider === LEDGER_PROVIDER).reduce((total, row) => total + Number(row.reservedUsd || 0), 0)),
-    },
-    unresolvedUsd: round6(unresolved.reduce((total, row) => total + Number(row.maxApprovedUsd || 0), 0)),
-  };
-}
-
-function creditView(preflightResult, exposure) {
-  const snapshot = preflightResult && preflightResult.ok !== false && preflightResult.snapshot ? preflightResult.snapshot : null;
-  if (!snapshot || typeof snapshot.remainingUsd !== 'number') return null;
-  const available = round6(Math.max(0, snapshot.remainingUsd - CREDIT_BUFFER_USD - exposure.unresolvedUsd - exposure.reservedUsd));
-  return {
-    remainingUsd: snapshot.remainingUsd,
-    availableForCollectionUsd: available,
-    bufferUsd: CREDIT_BUFFER_USD,
-    readAt: new Date(),
-    source: 'provider_account_read',
-  };
-}
-
-async function readCredit(options) {
-  try {
-    const reader = options.readPreflight || defaultReadPreflight;
-    const [result, exposure] = await Promise.all([reader(), providerExposure(options.now)]);
-    return { result, exposure, credit: creditView(result, exposure) };
-  } catch {
-    return { result: null, exposure: { reservedUsd: 0, unresolvedUsd: 0 }, credit: null };
-  }
-}
-
-function storedCredit(credit) {
-  return credit
-    ? {
-      remainingUsd: credit.remainingUsd,
-      availableForCollectionUsd: credit.availableForCollectionUsd,
-      bufferUsd: credit.bufferUsd,
-      readAt: credit.readAt,
-      source: credit.source,
-    }
-    : { remainingUsd: null, availableForCollectionUsd: null, bufferUsd: null, readAt: null, source: null };
 }
 
 async function resumeBasis(accountId) {
@@ -193,8 +107,6 @@ async function readHistoricalCollection(accountId, options = {}) {
 }
 
 async function setInitialCollectionMode(actorId, accountId, mode) {
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   if (!MODES.includes(mode)) return failure('invalid_mode', 'Choose latest five posts, all historical posts, or register only.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
@@ -217,8 +129,6 @@ async function setInitialCollectionMode(actorId, accountId, mode) {
 async function prepareHistoricalCollection(actorId, accountId, options = {}) {
   const activation = historicalActivation(options.env || process.env);
   if (!activation.ok) return failure(activation.code, activation.message);
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.platform !== 'instagram' || account.status !== 'active') return failure('account_unavailable', 'The influencer is not available.');
@@ -266,12 +176,10 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
     const reported = await providerReportedPosts(account);
     const estimated = estimateCollection({ reportedPosts: reported.posts, alreadyCollected });
     if (!estimated.ok) return failure(estimated.code, estimated.message);
-    const read = await readCredit(options);
     base.status = 'awaiting_cost_approval';
     base.providerReportedPosts = reported.posts;
     base.reportedAt = reported.at || new Date();
     base.estimate = estimated.estimate;
-    base.credit = storedCredit(read.credit);
     base.stageHistory.push(stage('awaiting_cost_approval', actorId, 'Estimate prepared. Waiting for explicit approval.'));
   }
   let created;
@@ -301,10 +209,8 @@ function rejectBrowserEvidence(body) {
 async function approveHistoricalCollection(actorId, accountId, body = {}, options = {}) {
   const activation = historicalActivation(options.env || process.env);
   if (!activation.ok) return failure(activation.code, activation.message);
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   if (rejectBrowserEvidence(body)) {
-    return failure('ignored_client_budget', 'Budget, credit and limits are assigned by the server, not the browser.');
+    return failure('ignored_client_budget', 'Limits are assigned by the server, not the browser.');
   }
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
@@ -321,60 +227,33 @@ async function approveHistoricalCollection(actorId, accountId, body = {}, option
     );
   }
   if (body.confirmed !== true) return failure('confirmation_required', 'Explicit confirmation is required.');
-  const amount = Number(body.maxAuthorizedUsd);
-  if (!Number.isFinite(amount) || amount < MIN_AUTHORIZED_USD || amount > MAX_AUTHORIZED_USD + 1e-9) {
-    return failure('invalid_authorization', `The authorized amount must be between $${MIN_AUTHORIZED_USD.toFixed(2)} and $${MAX_AUTHORIZED_USD.toFixed(2)}.`);
+  if (body.classifyAfterCollection != null && typeof body.classifyAfterCollection !== 'boolean') {
+    return failure('invalid_classification_choice', 'Choose whether the collected posts are classified automatically.');
   }
-  const maxAuthorizedUsd = round6(amount);
-  if (!job.estimate || body.estimateFingerprint !== job.estimate.fingerprint) {
-    return failure('estimate_changed', 'The estimate changed since it was shown. Review it again before approving.');
-  }
-  if (maxAuthorizedUsd + 1e-9 < job.estimate.estimatedUsd && body.acceptPartial !== true) {
-    return failure('authorization_below_estimate', 'This amount is below the estimate and may stop before every post is collected. Confirm that explicitly.');
-  }
-  // Fresh read of the provider account at the moment of approval. A missing read fails closed.
-  const read = await readCredit(options);
-  const exposure = read.exposure;
-  const preflight = read.result && read.result.ok !== false ? read.result : null;
-  if (!preflight || !preflight.snapshot) return failure('preflight_failed', 'The provider account could not be read, so free credit was not verified. Nothing was authorized.');
-  const readiness = evaluateFinancialReadiness({
-    preflight: preflight.snapshot,
-    expectedAccountId: preflight.expectedAccountId || preflight.snapshot.userId,
-    requestedUsd: maxAuthorizedUsd,
-    unresolvedExposureUsd: exposure.unresolvedUsd,
-    concurrentReservedUsd: exposure.reservedUsd,
-    concurrentExecutions: 0,
-    limits: { ...DEFAULT_LIMITS, maxOperationUsd: MAX_AUTHORIZED_USD, maxAccountDayUsd: MAX_AUTHORIZED_USD + 1, maxProviderDayUsd: MAX_AUTHORIZED_USD + 1 },
-  });
-  if (!readiness.ok) {
-    return failure(
-      readiness.code === 'insufficient_included_credit' ? 'insufficient_free_credit' : readiness.code,
-      readiness.code === 'insufficient_included_credit'
-        ? 'Free credit does not cover this amount plus the safety buffer. Lower the amount or wait for the next credit period.'
-        : readiness.message
-    );
-  }
-  const credit = creditView(preflight, exposure);
   const now = options.now instanceof Date ? options.now : new Date();
+  const classifyAfterCollection = body.classifyAfterCollection === true;
   const updated = await UgcHistoricalCollection.findOneAndUpdate(
-    { _id: job._id, status: 'awaiting_cost_approval', 'estimate.fingerprint': job.estimate.fingerprint },
+    { _id: job._id, status: 'awaiting_cost_approval' },
     {
       $set: {
         status: 'authorized',
+        classifyAfterCollection,
         authorization: {
-          maxAuthorizedUsd,
           maxItems: job.estimate.maxItems + Number(job.progress && job.progress.retrievedUnique || 0),
-          estimateFingerprint: job.estimate.fingerprint,
           approvedBy: actorId,
           approvedAt: now,
-          creditRemainingUsd: preflight.snapshot.remainingUsd,
           authorizationKey: `historical-${job._id}`,
         },
-        credit: storedCredit(credit),
         nextRunAt: now,
         startedAt: now,
       },
-      $push: { stageHistory: stage('authorized', actorId, `Authorized up to $${maxAuthorizedUsd.toFixed(2)}.`) },
+      $push: {
+        stageHistory: stage(
+          'authorized',
+          actorId,
+          classifyAfterCollection ? 'Confirmed. Collected posts will be classified.' : 'Confirmed. Collected posts will be stored without classification.'
+        ),
+      },
     },
     { new: true }
   ).lean();
@@ -383,8 +262,6 @@ async function approveHistoricalCollection(actorId, accountId, body = {}, option
 }
 
 async function cancelHistoricalCollection(actorId, accountId) {
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   const job = await activeJob(accountId);
   if (!job) return failure('historical_not_active', 'There is no active historical collection.');
@@ -422,8 +299,6 @@ module.exports = {
   TERMINAL_STATUSES,
   historicalActivation,
   providerReportedPosts,
-  providerExposure,
-  creditView,
   readHistoricalCollection,
   setInitialCollectionMode,
   prepareHistoricalCollection,

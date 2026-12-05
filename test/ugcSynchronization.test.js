@@ -327,13 +327,24 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(history[1].likeCount.value, 8);
   });
 
-  test('prevents a second active synchronization and enforces cooldown and disabled policies', async () => {
+  test('prevents a second active synchronization and enforces cooldown, and a manual refresh works with automatic sync off', async () => {
     const account = await accountFor('instagram', INSTAGRAM_ID, 'guards');
     const disabled = await ensureDisabledPolicy(account._id);
-    const engine = engineFor({ instagram: instagramAdapter({ calls: [], posts: 0, profile: profileBody(), items: [] }) });
-    const blocked = await refresh(account, engine, { scope: 'profile' });
+    const offState = { calls: [], posts: 0, profile: profileBody(), items: [] };
+    const engine = engineFor({ instagram: instagramAdapter(offState) });
+    const manual = await refresh(account, engine, { scope: 'profile' });
     assert.equal(disabled.policy.enabled, false);
-    assert.equal(blocked.code, 'synchronization_disabled');
+    assert.equal(manual.status, 'completed');
+    assert.equal(offState.posts, 1);
+    const scheduledOff = await runSynchronization({
+      accountId: account._id,
+      engine,
+      actorId: adminId,
+      intent: 'scheduled',
+      scope: 'profile',
+      now: () => current,
+    });
+    assert.equal(scheduledOff.code, 'synchronization_disabled');
     await enable(account, { cooldownMs: 0 });
     let releaseGate;
     const gate = new Promise((resolve) => { releaseGate = resolve; });
@@ -398,7 +409,7 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(await UgcAccountMetricSnapshot.countDocuments(), 0);
   });
 
-  test('records partial provider success and blocks another submission after an unknown charge', async () => {
+  test('records partial provider success and an unknown charge never blocks or duplicates the next run', async () => {
     const account = await accountFor('instagram', INSTAGRAM_ID, 'partial');
     await enable(account);
     const state = { calls: [], posts: 0, profile: profileBody(), items: [post('post-1')], fail: 'content' };
@@ -406,17 +417,19 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     const partial = await refresh(account, engine);
     const blocked = await refresh(account, engine);
     assert.equal(partial.status, 'partially_completed');
-    assert.equal(blocked.code, 'unknown_charge');
-    assert.equal(state.posts, 2);
-    assert.equal(await UgcAccountMetricSnapshot.countDocuments(), 1);
+    assert.notEqual(blocked.code, 'unknown_charge');
+    // The second refresh is a new synchronization and sends its own profile and content runs.
+    assert.equal(state.posts, 4);
+    assert.equal(await UgcAccountMetricSnapshot.countDocuments(), 2);
     assert.equal(await UgcContent.countDocuments(), 0);
     const content = await UgcProviderExecution.findOne({ operation: 'instagram_content' }).lean();
     assert.equal(content.status, 'failed');
-    assert.equal(content.actualUsd, null);
-    assert.equal(content.chargeState, 'unknown');
+    // The provider refused the submission over HTTP, so nothing was created and the charge is a known zero.
+    assert.equal(content.actualUsd, 0);
+    assert.equal(content.chargeState, 'known');
   });
 
-  test('protects archived creators, inactive accounts, spending limits, and unresolved charges', async () => {
+  test('protects archived creators and inactive accounts', async () => {
     const archivedCreator = await accountFor('instagram', INSTAGRAM_ID, 'archived-creator', { creatorStatus: 'archived' });
     await enable(archivedCreator);
     const engine = engineFor({ instagram: instagramAdapter({ calls: [], posts: 0, profile: profileBody(), items: [] }) });
@@ -428,43 +441,6 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     await enable(inactive);
     const accountResult = await refresh(inactive, engine, { scope: 'profile' });
     assert.equal(accountResult.code, 'account_unavailable');
-
-    const restricted = await accountFor('instagram', '1000000000000000002', 'restricted');
-    await enable(restricted);
-    await UgcBudgetDay.create({
-      dayKey: '2026-11-30',
-      provider: 'instagram-data-api/instagram-scraper',
-      limitUsd: 1,
-      limitQuota: 20,
-      spendingRestricted: true,
-    });
-    const spending = await refresh(restricted, engine, { scope: 'profile' });
-    assert.equal(spending.code, 'spending_restricted');
-    await UgcBudgetDay.updateOne({ provider: 'instagram-data-api/instagram-scraper' }, { $set: { spendingRestricted: false } });
-
-    const unknown = await accountFor('instagram', '1000000000000000003', 'unknown');
-    await enable(unknown);
-    await UgcProviderExecution.create({
-      creatorId: unknown.creatorId,
-      accountId: unknown._id,
-      platform: 'instagram',
-      provider: 'instagram-data-api/instagram-scraper',
-      operation: 'instagram_profile',
-      idempotencyKey: 'existing-unknown',
-      status: 'failed',
-      estimatedUsd: 0.1,
-      maxApprovedUsd: 0.1,
-      estimatedQuotaUnits: 0,
-      actualUsd: null,
-      chargeState: 'unknown',
-      budgetStatus: 'unsettled',
-      request: { profileUrl: unknown.canonicalProfileUrl },
-      createdBy: adminId,
-      updatedBy: adminId,
-    });
-    const charge = await refresh(unknown, engine, { scope: 'profile' });
-    assert.equal(charge.code, 'unknown_charge');
-    assert.equal(await UgcProviderExecution.countDocuments({ accountId: unknown._id }), 1);
   });
 
   test('synchronizes YouTube metadata with bounded uploads and rejects content-only work without a stored playlist', async () => {
@@ -510,10 +486,11 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     const failed = await refresh(account, engine);
     const retry = await refresh(account, engine);
     assert.equal(failed.status, 'failed');
-    assert.equal(retry.code, 'unknown_charge');
-    assert.equal(state.calls.length, 2);
+    assert.notEqual(retry.code, 'unknown_charge');
+    // The retry is a new synchronization with its own run, not a replay of the failed one.
+    assert.equal(state.calls.length, 4);
     assert.equal(await UgcContent.countDocuments(), 0);
-    assert.equal(await UgcProviderExecution.countDocuments(), 1);
+    assert.equal(await UgcProviderExecution.countDocuments(), 2);
   });
 
   test('claims due accounts once, recovers an expired lease, and honors an invocation budget', async () => {
@@ -587,13 +564,9 @@ describe('UGC synchronization', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(repeat.code, 'cancel_unavailable');
   });
 
-  test('a manual refresh without a trusted budget or actor is rejected', async () => {
+  test('a manual refresh needs an actor but no budget', async () => {
     const account = await accountFor('instagram', INSTAGRAM_ID, 'auth');
     await enable(account);
-    await assert.rejects(
-      () => requestManualRefresh({ accountId: account._id, actorId: adminId, engine: engineFor({}) }),
-      (err) => err.code === 'budget_restriction'
-    );
     const unauthorized = await requestManualRefresh({ accountId: account._id, budget: budget(), engine: engineFor({}) });
     assert.equal(unauthorized.code, 'unauthorized');
   });

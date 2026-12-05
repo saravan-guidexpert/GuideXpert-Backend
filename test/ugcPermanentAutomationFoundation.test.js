@@ -200,6 +200,27 @@ describe('permanent unrestricted automation foundation', () => {
       assert.equal((await Settings.findOne({ key: 'global' }).lean()).audit.length, 1);
     });
 
+    test('moves every enabled recurring policy onto the two daily windows and keeps earlier historical collections classified', async () => {
+      const UgcHistoricalCollection = require('../models/UgcHistoricalCollection');
+      const now = new Date('2026-12-05T03:00:00.000Z');
+      const make = () => new mongoose.Types.ObjectId();
+      const [weekly, off] = await UgcSyncPolicy.create([
+        { accountId: make(), creatorId: make(), enabled: true, platform: 'instagram', cadence: 'weekly', nextEligibleAt: new Date('2026-12-12T00:00:00.000Z'), maxContentItems: 5 },
+        { accountId: make(), creatorId: make(), enabled: false, platform: 'instagram', cadence: 'weekly', maxContentItems: 5 },
+      ]);
+      const legacyId = make();
+      await UgcHistoricalCollection.collection.insertOne({ _id: legacyId, accountId: make(), creatorId: make(), platform: 'instagram', status: 'completed' });
+      const result = await ensurePermanentAutomation({ env, now });
+      assert.equal(result.policiesNormalized, 1);
+      const moved = await UgcSyncPolicy.findById(weekly._id).lean();
+      assert.equal(moved.cadence, 'twice_daily_ist');
+      assert.ok(moved.nextEligibleAt.getTime() <= new Date('2026-12-05T10:30:00.000Z').getTime());
+      assert.equal((await UgcSyncPolicy.findById(off._id).lean()).cadence, 'weekly', 'a disabled policy is an administrator choice');
+      assert.equal((await UgcHistoricalCollection.collection.findOne({ _id: legacyId })).classifyAfterCollection, true);
+      const again = await ensurePermanentAutomation({ env, now });
+      assert.equal(again.code, 'already_migrated');
+    });
+
     test('concurrent runs apply it once and keep an operator change', async () => {
       await automation.updateSettings({ automaticSyncEnabled: false }, { actorId: 'admin' });
       const results = await Promise.all([

@@ -1,18 +1,12 @@
 'use strict';
 
-const crypto = require('crypto');
 const {
   CHUNK_ITEMS,
   MAX_POSTS,
   OVERLAP_ALLOWANCE_ITEMS,
-  CHUNK_CAP_MARGIN,
-  MIN_AUTHORIZED_USD,
-  MAX_AUTHORIZED_USD,
-  ESTIMATE_MARGIN,
   START_USD,
   POST_EVENT_USD,
   round6,
-  ceilCent,
 } = require('./constants');
 
 const BASIS = Object.freeze({
@@ -22,16 +16,9 @@ const BASIS = Object.freeze({
   perPostUsd: POST_EVENT_USD,
 });
 
-/**
- * Cost of one provider batch. The provider-enforced `maxTotalChargeUsd` is this estimate with a margin, never
- * more than what the authorization still allows.
- */
+/** Informational cost of one provider batch. It is recorded in the ledger; it never limits a batch. */
 function batchEstimateUsd(items) {
   return round6(START_USD + POST_EVENT_USD * items);
-}
-
-function batchCapUsd(items) {
-  return round6(START_USD + POST_EVENT_USD * items * CHUNK_CAP_MARGIN);
 }
 
 function scopeFor(reportedPosts, alreadyCollected = 0) {
@@ -41,8 +28,8 @@ function scopeFor(reportedPosts, alreadyCollected = 0) {
 }
 
 /**
- * The estimate an operator approves. It is deterministic for one reported total, so the fingerprint proves the
- * operator saw the same figures that the server later authorizes.
+ * The scope an operator confirms: how many posts and batches a collection is expected to take. The dollar figure
+ * is informational only.
  */
 function estimateCollection({ reportedPosts, alreadyCollected = 0 }) {
   const scope = scopeFor(reportedPosts, alreadyCollected);
@@ -61,7 +48,6 @@ function estimateCollection({ reportedPosts, alreadyCollected = 0 }) {
   const chunks = Math.ceil(scope.items / CHUNK_ITEMS);
   const overlapItems = (chunks - 1) * OVERLAP_ALLOWANCE_ITEMS;
   const estimatedUsd = round6(chunks * START_USD + (scope.items + overlapItems) * POST_EVENT_USD);
-  const recommended = Math.min(MAX_AUTHORIZED_USD, Math.max(MIN_AUTHORIZED_USD, ceilCent(estimatedUsd * ESTIMATE_MARGIN)));
   const estimate = {
     basis: BASIS,
     providerReportedPosts: reportedPosts,
@@ -73,41 +59,23 @@ function estimateCollection({ reportedPosts, alreadyCollected = 0 }) {
     batches: chunks,
     overlapAllowanceItems: overlapItems,
     estimatedUsd,
-    recommendedAuthorizationUsd: recommended,
-    minAuthorizationUsd: MIN_AUTHORIZED_USD,
-    maxAuthorizationUsd: MAX_AUTHORIZED_USD,
     // Stops a runaway provider feed even when the budget would still allow more.
     maxItems: Math.min(MAX_POSTS, Math.ceil(scope.items * 1.25) + 25),
   };
-  estimate.fingerprint = crypto
-    .createHash('sha256')
-    .update(JSON.stringify([estimate.providerReportedPosts, estimate.alreadyCollected, estimate.scopeItems, estimate.batches, estimate.estimatedUsd, estimate.recommendedAuthorizationUsd]))
-    .digest('hex')
-    .slice(0, 24);
   return { ok: true, estimate };
 }
 
 /**
- * The next batch, sized to what the authorization still allows. Returns null when not even one post fits.
+ * The next batch. Only the post ceiling bounds it: a batch is never sized or refused by a dollar amount.
+ * Returns a stop reason when the item ceiling is reached.
  */
 function planNextBatch(job) {
-  const budget = job.budget || {};
-  const authorized = job.authorization && job.authorization.maxAuthorizedUsd;
-  const used = Number(budget.spentUsd || 0) + Number(budget.unresolvedUsd || 0) + Number(budget.reservedUsd || 0);
-  const remainingUsd = round6(Number(authorized || 0) - used);
   const itemsLeft = Math.max(0, Number(job.authorization && job.authorization.maxItems || 0) - Number(job.progress && job.progress.retrievedUnique || 0));
-  const affordable = Math.floor((remainingUsd - START_USD) / (POST_EVENT_USD * CHUNK_CAP_MARGIN) + 1e-9);
-  const limit = Math.min(CHUNK_ITEMS, itemsLeft, affordable);
+  const limit = Math.min(CHUNK_ITEMS, itemsLeft);
   if (!Number.isInteger(limit) || limit < 1) {
-    return { ok: false, code: itemsLeft < 1 ? 'item_ceiling_reached' : 'budget_exhausted', remainingUsd, itemsLeft };
+    return { ok: false, code: 'item_ceiling_reached', itemsLeft };
   }
-  return {
-    ok: true,
-    limit,
-    capUsd: Math.min(batchCapUsd(limit), remainingUsd),
-    estimatedUsd: batchEstimateUsd(limit),
-    remainingUsd,
-  };
+  return { ok: true, limit, estimatedUsd: batchEstimateUsd(limit), itemsLeft };
 }
 
 /**
@@ -123,7 +91,6 @@ function checkpointDate(oldestPublishedAt) {
 module.exports = {
   BASIS,
   batchEstimateUsd,
-  batchCapUsd,
   estimateCollection,
   planNextBatch,
   checkpointDate,

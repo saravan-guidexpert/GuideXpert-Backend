@@ -81,23 +81,22 @@ describe('Instagram provider preflight', () => {
     assert.equal(calls.some((url) => url.startsWith('https://api.apify.com/')), true);
   });
 
-  test('the adapter enforces the provider charge cap before a request', async () => {
-    let calls = 0;
+  test('the adapter sends no charge cap when none is given and still rejects a malformed one', async () => {
+    const queries = [];
     const adapter = createInstagramAdapter({
-      request: async () => {
-        calls += 1;
+      request: async (options) => {
+        queries.push(options.query);
         return { status: 201, body: { data: { id: 'run', status: 'SUCCEEDED' } } };
       },
     });
-    await assert.rejects(() => adapter.submitRun({ profileUrl: PHASE_6B5.profileUrl, mode: 'profile' }), (err) => err.code === 'budget_restriction');
-    assert.equal(calls, 0);
-    const submitted = await adapter.submitRun({
-      profileUrl: PHASE_6B5.profileUrl,
-      mode: 'profile',
-      maxTotalChargeUsd: 0.1,
-    });
-    assert.equal(submitted.runId, 'run');
-    assert.equal(calls, 1);
+    const uncapped = await adapter.submitRun({ profileUrl: PHASE_6B5.profileUrl, mode: 'profile' });
+    assert.equal(uncapped.runId, 'run');
+    assert.equal(Object.prototype.hasOwnProperty.call(queries[0], 'maxTotalChargeUsd'), false);
+    await assert.rejects(() => adapter.submitRun({ profileUrl: PHASE_6B5.profileUrl, mode: 'profile', maxTotalChargeUsd: -1 }), (err) => err.code === 'budget_restriction');
+    assert.equal(queries.length, 1);
+    const capped = await adapter.submitRun({ profileUrl: PHASE_6B5.profileUrl, mode: 'profile', maxTotalChargeUsd: 0.1 });
+    assert.equal(capped.runId, 'run');
+    assert.equal(queries[1].maxTotalChargeUsd, 0.1);
   });
 });
 
@@ -455,7 +454,7 @@ describe('Independent Instagram synchronization authorization', { timeout: 18000
     await historicalUnchanged();
   });
 
-  test('without the new authorization an unknown charge still blocks submission', async () => {
+  test('without an authorization an unknown charge no longer blocks a collection', async () => {
     await authorizePolicy(ACCOUNT_ID, { enabled: true, cooldownMs: 0, maxContentItems: 5, now: NOW });
     const state = { calls: [], posts: 0, profile: { id: PHASE_6B5.platformAccountId }, items: [] };
     const blocked = await runSynchronization({
@@ -466,8 +465,9 @@ describe('Independent Instagram synchronization authorization', { timeout: 18000
       intent: 'manual',
       now: NOW,
     });
-    assert.equal(blocked.code, 'unknown_charge');
-    assert.equal(state.posts, 0);
+    assert.notEqual(blocked.code, 'unknown_charge');
+    // The run was created and submitted to the provider double. It is not refused for an earlier unknown charge.
+    assert.equal(await UgcProviderExecution.countDocuments({ accountId: ACCOUNT_ID, idempotencyKey: /:instagram_profile$/ }), 1);
   });
 
   test('a failed profile does not submit the content run', async () => {

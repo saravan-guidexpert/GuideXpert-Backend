@@ -40,8 +40,6 @@ const {
 const { advanceHistoricalCollections } = require('../services/ugc/historical/worker');
 const { estimateCollection, planNextBatch } = require('../services/ugc/historical/estimate');
 const { describeCoverage } = require('../services/ugc/historical/present');
-const { evaluateFinancialReadiness } = require('../services/ugc/execution/financialLimits');
-const { providerExposure } = require('../services/ugc/historical/service');
 const { LEDGER_PROVIDER } = require('../services/ugc/historical/constants');
 const { handleDispatchRequest, setScheduledSimulation } = require('../services/ugc/sync/scheduledHttp');
 
@@ -114,6 +112,10 @@ function makeProvider(feed) {
       if (state.failNext === 'timeout') {
         state.failNext = null;
         throw Object.assign(new Error('socket timeout'), { code: 'network_timeout' });
+      }
+      if (state.failNext === 'rate_limit') {
+        state.failNext = null;
+        return { status: 429, body: { error: { type: 'rate-limit-exceeded', message: 'Too many requests' } } };
       }
       const body = options.body || {};
       let items = feed.slice();
@@ -204,22 +206,11 @@ async function runToEnd(maxTicks = 12) {
   return null;
 }
 
-async function prepareAndApprove(accountId, { amount, acceptPartial = false } = {}) {
-  const prepared = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight() });
+async function prepareAndApprove(accountId, { classify = true } = {}) {
+  const prepared = await prepareHistoricalCollection(operator._id, accountId);
   assert.equal(prepared.ok, true, JSON.stringify(prepared));
   assert.equal(prepared.collection.status, 'awaiting_cost_approval');
-  const estimate = prepared.collection.estimate;
-  const approved = await approveHistoricalCollection(
-    operator._id,
-    accountId,
-    {
-      confirmed: true,
-      maxAuthorizedUsd: amount == null ? estimate.recommendedAuthorizationUsd : amount,
-      estimateFingerprint: estimate.fingerprint,
-      acceptPartial,
-    },
-    { readPreflight: readPreflight() }
-  );
+  const approved = await approveHistoricalCollection(operator._id, accountId, { confirmed: true, classifyAfterCollection: classify });
   return { prepared, approved };
 }
 
@@ -278,28 +269,27 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
   });
 
-  test('stays unavailable until the historical flag is on, and honours the emergency pause', async () => {
+  test('needs no activation flag and honours the emergency pause', async () => {
     const accountId = await verifiedAccount();
     delete process.env.UGC_HISTORICAL_COLLECTION_ENABLED;
-    const off = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight() });
-    assert.equal(off.ok, false);
-    assert.equal(off.code, 'historical_collection_not_activated');
-    assert.equal(await UgcHistoricalCollection.countDocuments({}), 0);
-    const worker = await advanceHistoricalCollections({ engine, env: process.env, financial: financial() });
-    assert.equal(worker.processed, 0);
-    process.env.UGC_HISTORICAL_COLLECTION_ENABLED = 'true';
+    const ready = await prepareHistoricalCollection(operator._id, accountId);
+    assert.equal(ready.ok, true);
+    await UgcHistoricalCollection.deleteMany({});
     process.env.UGC_EMERGENCY_PAUSE = 'true';
-    const paused = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight() });
+    const paused = await prepareHistoricalCollection(operator._id, accountId);
     assert.equal(paused.ok, false);
+    assert.equal(paused.code, 'emergency_disabled');
+    const worker = await advanceHistoricalCollections({ engine, env: process.env });
+    assert.equal(worker.processed, 0);
     assert.equal(provider.state.posts.length, 0);
   });
 
-  test('requires verification first, then shows the provider-reported count, scope, cost and free credit without a request', async () => {
+  test('requires verification first, then shows the provider-reported count and scope without a request', async () => {
     const created = await registerInfluencer(operator._id, { identity: 'unverified.hist', displayName: 'Unverified' });
     const waiting = await prepareHistoricalCollection(operator._id, created.account.id, { readPreflight: readPreflight() });
     assert.equal(waiting.collection.status, 'awaiting_verification');
     assert.equal(waiting.collection.estimate, null);
-    const refused = await approveHistoricalCollection(operator._id, created.account.id, { confirmed: true, maxAuthorizedUsd: 0.5, estimateFingerprint: 'x' }, { readPreflight: readPreflight() });
+    const refused = await approveHistoricalCollection(operator._id, created.account.id, { confirmed: true });
     assert.equal(refused.ok, false);
     assert.equal(refused.code, 'identity_unverified');
     await applyVerifiedIdentity(operator._id, created.account.id, { platformAccountId: '17841400000000001', username: 'unverified.hist', posts: 250 });
@@ -308,19 +298,19 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(read.collection.providerReportedPosts, 250);
     assert.equal(read.collection.estimate.batches, 3);
     assert.ok(read.collection.estimate.estimatedUsd > 0);
-    assert.ok(read.collection.estimate.recommendedAuthorizationUsd >= read.collection.estimate.estimatedUsd);
+    assert.equal(read.collection.estimate.recommendedAuthorizationUsd, undefined);
     assert.equal(read.providerRequests, 0);
     assert.equal(provider.state.posts.length, 0);
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
   });
 
-  test('prepares an estimate from the reported count and reads the free credit without starting collection', async () => {
+  test('prepares an estimate from the reported count without reading credit or starting collection', async () => {
     const accountId = await verifiedAccount();
     const prepared = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight(4.4) });
     assert.equal(prepared.ok, true);
     assert.equal(prepared.providerRequests, 0);
     assert.equal(prepared.collection.status, 'awaiting_cost_approval');
-    assert.equal(prepared.collection.credit.remainingUsd, 4.4);
+    assert.equal(prepared.collection.credit, undefined);
     assert.ok(prepared.collection.estimate.basis);
     assert.equal(provider.state.posts.length, 0);
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
@@ -332,30 +322,20 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(estimateCollection({ reportedPosts: null, alreadyCollected: 0 }).code, 'post_count_unavailable');
   });
 
-  test('approval needs explicit confirmation, a valid amount, the current estimate and verified free credit', async () => {
+  test('confirmation needs only an explicit yes and records the classification choice, with no amount', async () => {
     const accountId = await verifiedAccount();
-    const prepared = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight() });
-    const estimate = prepared.collection.estimate;
-    const base = { confirmed: true, maxAuthorizedUsd: estimate.recommendedAuthorizationUsd, estimateFingerprint: estimate.fingerprint };
-    const options = { readPreflight: readPreflight() };
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, confirmed: false }, options)).code, 'confirmation_required');
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, maxAuthorizedUsd: 50 }, options)).code, 'invalid_authorization');
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, maxAuthorizedUsd: 0 }, options)).code, 'invalid_authorization');
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, estimateFingerprint: 'stale' }, options)).code, 'estimate_changed');
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, preflight: { remainingUsd: 100 } }, options)).code, 'ignored_client_budget');
-    assert.equal((await approveHistoricalCollection(operator._id, accountId, { ...base, remainingUsd: 100 }, options)).code, 'ignored_client_budget');
-    const partial = await approveHistoricalCollection(operator._id, accountId, { ...base, maxAuthorizedUsd: 0.02 }, options);
-    assert.equal(partial.code, 'authorization_below_estimate');
-    const lowCredit = await approveHistoricalCollection(operator._id, accountId, base, { readPreflight: readPreflight(1.1) });
-    assert.equal(lowCredit.ok, false);
-    assert.equal(lowCredit.code, 'insufficient_free_credit');
-    const unread = await approveHistoricalCollection(operator._id, accountId, base, { readPreflight: async () => null });
-    assert.equal(unread.code, 'preflight_failed');
+    await prepareHistoricalCollection(operator._id, accountId);
+    assert.equal((await approveHistoricalCollection(operator._id, accountId, { confirmed: false })).code, 'confirmation_required');
+    assert.equal((await approveHistoricalCollection(operator._id, accountId, {})).code, 'confirmation_required');
+    assert.equal((await approveHistoricalCollection(operator._id, accountId, { confirmed: true, preflight: { remainingUsd: 100 } })).code, 'ignored_client_budget');
+    assert.equal((await approveHistoricalCollection(operator._id, accountId, { confirmed: true, remainingUsd: 100 })).code, 'ignored_client_budget');
+    assert.equal((await approveHistoricalCollection(operator._id, accountId, { confirmed: true, classifyAfterCollection: 'yes' })).code, 'invalid_classification_choice');
     assert.equal((await job()).status, 'awaiting_cost_approval');
-    const approved = await approveHistoricalCollection(operator._id, accountId, base, options);
+    const approved = await approveHistoricalCollection(operator._id, accountId, { confirmed: true, classifyAfterCollection: false });
     assert.equal(approved.ok, true);
     assert.equal(approved.collection.status, 'authorized');
-    assert.equal(approved.collection.authorization.maxAuthorizedUsd, estimate.recommendedAuthorizationUsd);
+    assert.equal(approved.collection.classifyAfterCollection, false);
+    assert.equal(approved.collection.authorization.maxAuthorizedUsd, undefined);
     assert.equal(approved.providerRequests, 0);
     assert.equal(provider.state.posts.length, 0);
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
@@ -377,7 +357,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
       assert.ok(call.body.resultsLimit <= 100, 'a batch never asks for more than one hundred posts');
       assert.equal(call.body.resultsType, 'posts');
       assert.ok(Number(call.query.maxItems) <= 100);
-      assert.ok(Number(call.query.maxTotalChargeUsd) > 0);
+      assert.equal(call.query.maxTotalChargeUsd, undefined, 'no dollar cap is sent');
     }
     assert.equal(posts[0].body.onlyPostsOlderThan, undefined);
     assert.ok(posts[1].body.onlyPostsOlderThan);
@@ -397,7 +377,6 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(stored.budget.unresolvedUsd, 0);
     const actual = (await UgcProviderExecution.find({}).lean()).reduce((total, row) => total + row.actualUsd, 0);
     assert.ok(Math.abs(stored.budget.spentUsd - actual) < 1e-9);
-    assert.ok(stored.budget.spentUsd <= stored.authorization.maxAuthorizedUsd);
     const attempts = await UgcClassificationAttempt.find({}).lean();
     assert.equal(attempts.length, 250);
     assert.ok(attempts.every((row) => row.status === 'awaiting_evidence'));
@@ -462,6 +441,47 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.notEqual(persisted && persisted.classificationEligibility && persisted.classificationEligibility.reason, 'historical_import');
   });
 
+  test('stores posts without queueing them when the administrator declined automatic classification, and the backfill leaves them alone', async () => {
+    const accountId = await verifiedAccount();
+    await prepareAndApprove(accountId, { classify: false });
+    await runToEnd();
+    const stored = await job();
+    assert.equal(stored.status, 'completed');
+    assert.equal(stored.classifyAfterCollection, false);
+    assert.ok(await UgcContent.countDocuments({}) > 0, 'posts are stored');
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), 0, 'no genre attempt is created');
+    const { backfillHistoricalClassificationQueue } = require('../services/ugc/classification/historicalQueue');
+    const backfill = await backfillHistoricalClassificationQueue({ env: process.env });
+    assert.equal(backfill.queued, 0);
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), 0);
+  });
+
+  test('queues every collected post when the administrator chose automatic classification, with no money field', async () => {
+    const accountId = await verifiedAccount();
+    const { approved } = await prepareAndApprove(accountId, { classify: true });
+    assert.equal(approved.collection.classifyAfterCollection, true);
+    await runToEnd();
+    const posts = await UgcContent.countDocuments({});
+    assert.ok(posts > 0);
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), posts);
+    const presented = JSON.stringify(approved.collection);
+    for (const forbidden of ['maxAuthorizedUsd', 'estimateFingerprint', 'authorizationKey']) {
+      assert.equal(presented.includes(forbidden), false, forbidden);
+    }
+  });
+
+  test('a provider rate limit on a batch is waited out and retried instead of failing the collection', async () => {
+    const accountId = await verifiedAccount();
+    await prepareAndApprove(accountId);
+    provider.state.failNext = 'rate_limit';
+    const first = await tick({ maxSteps: 1 });
+    assert.equal(first.results[0].code, 'rate_limited');
+    assert.equal((await job()).status, 'queued');
+    assert.equal((await job()).rateLimitRetries, 1);
+    await runToEnd();
+    assert.equal((await job()).status, 'completed');
+  });
+
   test('refuses a historical request that is not bound to an authorized collection or exceeds the batch ceiling', async () => {
     const accountId = await verifiedAccount();
     const account = await UgcCreatorAccount.findById(accountId).lean();
@@ -487,32 +507,28 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(provider.state.posts.length, 0);
   });
 
-  test('stops at the authorized amount, keeps partial results and never exceeds the budget', async () => {
+  test('has no dollar ceiling: a large feed is collected to its end, with spend recorded only for information', async () => {
     buildEngine(makeFeed(500));
     const accountId = await verifiedAccount({ posts: 500 });
-    const { approved } = await prepareAndApprove(accountId, { amount: 0.05, acceptPartial: true });
+    const { approved } = await prepareAndApprove(accountId);
     assert.equal(approved.ok, true);
     await runToEnd(30);
     const stored = await job();
-    assert.equal(stored.status, 'budget_exhausted');
-    assert.equal(stored.exhausted, false);
-    assert.ok(stored.progress.retrievedUnique > 0 && stored.progress.retrievedUnique < 500);
-    assert.ok(stored.budget.spentUsd + stored.budget.unresolvedUsd + stored.budget.reservedUsd <= 0.05 + 1e-9);
+    assert.equal(stored.status, 'completed');
+    assert.equal(stored.exhausted, true);
+    assert.equal(stored.progress.retrievedUnique, 500);
+    assert.ok(stored.budget.spentUsd > 0);
     assert.equal(stored.budget.reservedUsd, 0);
-    assert.equal(await UgcContent.countDocuments({}), stored.progress.retrievedUnique);
-    for (const call of provider.state.posts) assert.ok(Number(call.query.maxTotalChargeUsd) <= 0.05);
-    const read = await readHistoricalCollection(accountId);
-    assert.notEqual(read.collection.coverage.state, 'exhausted_matches_reported');
-    assert.ok(read.collection.coverage.message.length > 10);
+    assert.equal(await UgcContent.countDocuments({}), 500);
+    for (const call of provider.state.posts) assert.equal(call.query.maxTotalChargeUsd, undefined);
   });
 
-  test('does not start a batch when free credit no longer covers it or another execution is active', async () => {
+  test('low credit or another active execution never holds a batch back', async () => {
     const accountId = await verifiedAccount();
     await prepareAndApprove(accountId);
-    const low = await tick({ financial: financial(1.01) });
-    assert.equal(provider.state.posts.length, 0);
-    assert.equal(low.results[0].status, 'budget_exhausted');
-    assert.equal((await job()).stopReason, 'free_credit_exhausted');
+    const low = await tick({ financial: financial(1.01), maxSteps: 1 });
+    assert.equal(provider.state.posts.length, 1);
+    assert.notEqual(low.results[0].code, 'free_credit_exhausted');
 
     const second = await verifiedAccount({ name: 'second.creator', platformId: '17841400000000002' });
     await UgcProviderExecution.create({
@@ -534,9 +550,9 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
       updatedBy: operator._id,
     });
     await prepareAndApprove(second);
-    const waiting = await tick({ jobId: (await UgcHistoricalCollection.findOne({ accountId: second }).lean())._id });
-    assert.equal(waiting.results[0].outcome, 'waiting');
-    assert.equal(provider.state.posts.length, 0);
+    const busy = await tick({ jobId: (await UgcHistoricalCollection.findOne({ accountId: second }).lean())._id, maxSteps: 1 });
+    assert.notEqual(busy.results[0].outcome, 'waiting');
+    assert.equal(provider.state.posts.length, 2);
   });
 
   test('cancelling before the first batch sends nothing, and cancelling later keeps what was stored', async () => {
@@ -599,7 +615,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(stored.budget.reservedUsd, 0);
   });
 
-  test('an ambiguous submission is never resubmitted and its cap stays reserved as unresolved', async () => {
+  test('an ambiguous submission is never resubmitted and its charge is recorded as unresolved', async () => {
     const accountId = await verifiedAccount();
     await prepareAndApprove(accountId);
     provider.state.failNext = 'timeout';
@@ -613,17 +629,10 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     await tick();
     await tick();
     assert.equal(provider.state.posts.length, 1, 'no blind resubmission');
-    const blocked = await prepareHistoricalCollection(operator._id, accountId, { readPreflight: readPreflight() });
-    assert.equal(blocked.ok, true);
-    const retry = await approveHistoricalCollection(
-      operator._id,
-      accountId,
-      { confirmed: true, maxAuthorizedUsd: blocked.collection.estimate.recommendedAuthorizationUsd, estimateFingerprint: blocked.collection.estimate.fingerprint },
-      { readPreflight: readPreflight() }
-    );
-    assert.equal(retry.ok, true);
+    const retry = await prepareAndApprove(accountId);
+    assert.equal(retry.approved.ok, true);
     await tick();
-    assert.equal(provider.state.posts.length, 1, 'the unresolved charge blocks another batch for this account');
+    assert.equal(provider.state.posts.length, 1, 'the quarantined ambiguous run still blocks another submission for this account');
   });
 
   test('resumes from the saved checkpoint instead of starting over', async () => {
@@ -786,43 +795,6 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     });
     assert.equal(planned.ok, false);
     assert.equal(planned.code, 'item_ceiling_reached');
-  });
-
-  test('a historical batch and a scheduled reservation share one free-credit balance', async () => {
-    const dayKey = nextTickAt().toISOString().slice(0, 10);
-    const accountId = await verifiedAccount({ posts: 20 });
-    await prepareAndApprove(accountId);
-    await UgcBudgetDay.create({ dayKey, provider: PRIMARY_ACTOR, limitUsd: 0.5, limitQuota: 0, reservedUsd: 1.5 });
-    const exposure = await providerExposure(nextTickAt());
-    assert.equal(exposure.reservedUsd, 1.5);
-    assert.equal(exposure.byProvider.scheduledUsd, 1.5);
-    const scheduled = evaluateFinancialReadiness({
-      preflight: preflight(2.2),
-      expectedAccountId: 'fixture-account',
-      requestedUsd: 0.5,
-      unresolvedExposureUsd: 0,
-      concurrentReservedUsd: 0,
-      creditReservedUsd: exposure.reservedUsd,
-      concurrentExecutions: 0,
-      limits: { maxOperationUsd: 0.5, maxAccountDayUsd: 1, maxProviderDayUsd: 1 },
-    });
-    assert.equal(scheduled.ok, false);
-    assert.equal(scheduled.code, 'insufficient_included_credit');
-    const dailyOnly = evaluateFinancialReadiness({
-      preflight: preflight(2.2),
-      expectedAccountId: 'fixture-account',
-      requestedUsd: 0.5,
-      unresolvedExposureUsd: 0,
-      concurrentReservedUsd: 0,
-      creditReservedUsd: exposure.reservedUsd,
-      concurrentExecutions: 0,
-      limits: { maxOperationUsd: 0.5, maxAccountDayUsd: 1, maxProviderDayUsd: 1 },
-    });
-    assert.notEqual(dailyOnly.code, 'daily_cap');
-    const blocked = await tick({ financial: financial(2.2) });
-    assert.equal(provider.state.posts.length, 0);
-    assert.equal(blocked.results[0].code, 'free_credit_exhausted');
-    assert.equal((await job()).status, 'budget_exhausted');
   });
 
   test('the historical flag cannot activate the dispatcher by itself and the gated response is unchanged', async () => {

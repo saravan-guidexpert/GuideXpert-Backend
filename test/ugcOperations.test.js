@@ -137,7 +137,7 @@ describe('UGC operational onboarding', { timeout: 180000, concurrency: 1 }, () =
     assert.equal(state.posts, 4);
   });
 
-  test('blocks conflicts, archived accounts, spending, unknown charges, and a second submission', async () => {
+  test('blocks identity conflicts and archived accounts', async () => {
     const creator = await creators.createCreator(adminId, { displayName: 'Other' });
     const first = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.instagram.com/first.example/' });
     const second = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.instagram.com/second.example/' });
@@ -151,50 +151,10 @@ describe('UGC operational onboarding', { timeout: 180000, concurrency: 1 }, () =
     const archivedResult = await verifyWithFixture({ accountId: archived.id, resolved: { source: 'fixture', platform: 'instagram', platformAccountId: '1000000000000000008' } });
     assert.equal(archivedResult.code, 'account_archived');
 
-    const restrictedCreator = await creators.createCreator(adminId, { displayName: 'Restricted' });
-    const restricted = await creators.createAccount(adminId, restrictedCreator.id, { profileUrl: 'https://www.instagram.com/restricted.example/' });
-    await verifyWithFixture({ accountId: restricted.id, resolved: { source: 'fixture', platform: 'instagram', platformAccountId: '1000000000000000002' } });
-    await UgcBudgetDay.updateOne(
-      { dayKey: '2026-12-02', provider: 'instagram-data-api/instagram-scraper' },
-      { $set: { limitUsd: 1, limitQuota: 20, spendingRestricted: true } },
-      { upsert: true }
-    );
-    const state = { calls: [], posts: 0, profile: profile(1), items: [post()] };
-    const spending = await collectWithFixture({ accountId: restricted.id, actorId: adminId, engine: engineFor(state), budget: budget(), now: () => current });
-    assert.equal(spending.code, 'spending_restricted');
-    assert.equal(state.posts, 0);
-    await UgcBudgetDay.updateOne({ provider: 'instagram-data-api/instagram-scraper' }, { $set: { spendingRestricted: false } });
-
-    const unknownCreator = await creators.createCreator(adminId, { displayName: 'Unknown' });
-    const unknown = await creators.createAccount(adminId, unknownCreator.id, { profileUrl: 'https://www.instagram.com/unknown.example/' });
-    await verifyWithFixture({ accountId: unknown.id, resolved: { source: 'fixture', platform: 'instagram', platformAccountId: '1000000000000000003' } });
-    await UgcProviderExecution.create({
-      creatorId: unknown.creatorId,
-      accountId: unknown.id,
-      platform: 'instagram',
-      provider: 'instagram-data-api/instagram-scraper',
-      operation: 'instagram_profile',
-      idempotencyKey: `unknown-${unknown.id}`,
-      status: 'failed',
-      estimatedUsd: 0.1,
-      maxApprovedUsd: 0.1,
-      estimatedQuotaUnits: 0,
-      actualUsd: null,
-      chargeState: 'unknown',
-      budgetStatus: 'unsettled',
-      request: { profileUrl: unknown.canonicalProfileUrl },
-      createdBy: adminId,
-      updatedBy: adminId,
-    });
-    const charge = await collectWithFixture({ accountId: unknown.id, actorId: adminId, engine: engineFor(state), budget: budget(), now: () => current });
-    assert.equal(charge.code, 'unknown_charge');
-    assert.equal(await UgcProviderExecution.countDocuments({ accountId: unknown.id }), 1);
-
     const superAdmin = { isSuperAdmin: true, sectionAccess: [] };
     assert.equal(decideOperation(superAdmin, 'verify_identity').code, 'live_execution_disabled');
     assert.equal(decideOperation(superAdmin, 'view_financials').code, 'financial_permission_undefined');
     assert.equal(decideOperation({ isSuperAdmin: false, sectionAccess: ['ugc'] }, 'view_operations').allowed, true);
-    assert.equal(await UgcSynchronization.countDocuments({ accountId: restricted.id }), 0);
   });
 
   test('a legacy zero quota option no longer stops the YouTube call', async () => {

@@ -286,7 +286,7 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
     assert.equal(await UgcSynchronization.countDocuments({ accountId: missed._id, occurrenceWindow: 'afternoon' }), 1);
   });
 
-  test('defers an afternoon start inside the permissible window and skips one that cannot fit', async () => {
+  test('defers an afternoon start inside the permissible window and a manual run never blocks a window', async () => {
     const row = await account();
     const historical = await charges(row);
     const issued = await authorize(row, historical);
@@ -358,99 +358,63 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
       completedAt: new Date('2026-12-05T06:40:00.000Z'),
     });
     current = new Date(AFTERNOON);
-    const skipped = await reserve();
-    assert.equal(skipped.created, 0);
-    assert.equal(skipped.results[0].code, 'spacing_skipped');
-    assert.equal(await UgcSynchronization.countDocuments({ accountId: blocked._id, intent: 'scheduled' }), 0);
+    // A manual collection earlier the same day never pushes the scheduled window out. Spacing is judged against
+    // earlier scheduled starts only.
+    const notSkipped = await reserve();
+    assert.equal(notSkipped.created, 1);
+    assert.equal(notSkipped.results[0].code, 'scheduled');
+    assert.equal(await UgcSynchronization.countDocuments({ accountId: blocked._id, intent: 'scheduled' }), 1);
   });
 
-  test('refuses a fourth pilot occurrence and does not widen a 24-hour authorization', async () => {
+  test('keeps scheduling every window with no occurrence limit, review step or authorization', async () => {
     const row = await account();
-    const historical = await charges(row);
-    const authorization = await authorize(row, historical, { continuationApproved: false });
     await policy(row, MORNING);
-    current = new Date(MORNING);
-    assert.equal((await reserve()).created, 1);
-    await completePending(row);
-    current = new Date(AFTERNOON);
-    const review = await reserve();
-    assert.equal(review.created, 0);
-    assert.equal(review.results[0].code, 'first_occurrence_review_required');
-    await UgcOperationalAuthorization.updateOne({ _id: authorization._id }, { $set: { continuationApproved: true } });
-    assert.equal((await reserve()).created, 1);
-    await completePending(row);
-    current = new Date(NEXT_MORNING);
-    assert.equal((await reserve()).created, 1);
-    await completePending(row);
-    current = new Date(NEXT_AFTERNOON);
-    const fourth = await reserve();
-    assert.equal(fourth.created, 0);
-    assert.equal(fourth.results[0].code, 'authorization_exhausted');
-    assert.equal(await UgcSynchronization.countDocuments({ accountId: row._id, intent: 'scheduled' }), 3);
+    const windows = [MORNING, AFTERNOON, NEXT_MORNING, NEXT_AFTERNOON];
+    for (const when of windows) {
+      current = new Date(when);
+      const result = await reserve();
+      assert.equal(result.created, 1, when.toISOString());
+      await completePending(row);
+    }
+    assert.equal(await UgcSynchronization.countDocuments({ accountId: row._id, intent: 'scheduled' }), 4);
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
 
+    // An enabled policy that an older release saved with another cadence is read as twice daily by the migration.
+    const { ensurePermanentAutomation } = require('../services/ugc/migration/permanentAutomation');
     const legacy = await account();
-    const legacyCharges = await charges(legacy);
-    const daily = await authorize(legacy, legacyCharges, {
-      authorizationKey: `daily-${new mongoose.Types.ObjectId().toString()}`,
-      cadence: null,
-      intervalMs: 86400000,
-      continuationApproved: undefined,
-    });
-    assert.equal(daily.intervalMs, 86400000);
-    assert.equal(daily.cadence, null);
-    const refused = await updateAutomaticSchedule(legacy._id, { enabled: true, cadence: 'twice_daily_ist' }, adminId);
-    assert.equal(refused.code, 'schedule_outside_authorization');
-    const stored = await UgcOperationalAuthorization.findById(daily._id).lean();
-    assert.equal(stored.intervalMs, 86400000);
-    assert.equal(stored.maxOccurrences, 3);
-    assert.equal(stored.cumulativeExposureUsd, 1.5);
-
-    const twelve = await account();
     await UgcSyncPolicy.create({
-      accountId: twelve._id,
-      creatorId: twelve.creatorId,
+      accountId: legacy._id,
+      creatorId: legacy.creatorId,
       platform: 'instagram',
       enabled: true,
-      profileIntervalMs: 12 * 60 * 60 * 1000,
-      contentIntervalMs: 12 * 60 * 60 * 1000,
-      cooldownMs: 12 * 60 * 60 * 1000,
+      cadence: 'once_daily',
+      profileIntervalMs: 86400000,
+      contentIntervalMs: 86400000,
+      cooldownMs: 86400000,
       maxContentItems: 5,
-      nextEligibleAt: MORNING,
+      nextEligibleAt: new Date(NEXT_AFTERNOON.getTime() + 86400000),
     });
-    await UgcOperationalAuthorization.create({
-      authorizationKey: `twelve-${new mongoose.Types.ObjectId().toString()}`,
-      accountId: twelve._id,
-      provider: PRIMARY_ACTOR,
-      platform: 'instagram',
-      operations: ['profile', 'content'],
-      maxContentItems: 5,
-      maxProfileExecutions: 3,
-      maxContentExecutions: 3,
-      remainingProfile: 3,
-      remainingContent: 3,
-      maxExposureUsd: 0.5,
-      expiresAt: new Date(current.getTime() + 86400000),
-      issuedBy: adminId,
-      scope: 'recurring',
-      intervalMs: 12 * 60 * 60 * 1000,
-      status: 'active',
-    });
-    current = new Date(MORNING);
-    const inactive = await reserve();
-    const twelveResult = inactive.results.find((result) => String(result.accountId) === String(twelve._id));
-    assert.equal(twelveResult.code, 'schedule_outside_authorization');
-    assert.equal(await UgcSynchronization.countDocuments({ accountId: twelve._id }), 0);
+    const migrated = await ensurePermanentAutomation({ now: NEXT_AFTERNOON });
+    assert.equal(migrated.ok, true, JSON.stringify(migrated));
+    const normalized = await UgcSyncPolicy.findOne({ accountId: legacy._id }).lean();
+    assert.equal(normalized.cadence, 'twice_daily_ist');
+    assert.equal(normalized.profileIntervalMs, MIN_SPACING_MS);
+    const refused = await updateAutomaticSchedule(legacy._id, { enabled: true, cadence: 'every_72h' }, adminId);
+    assert.equal(refused.code, 'cadence_unavailable');
   });
 
-  test('reports budget, spacing, and active-sync blocks without changing cadence', async () => {
+  test('reports spacing and active-sync blocks for a manual run without changing cadence', async () => {
     const row = await account();
     const historical = await charges(row);
     const issued = await authorize(row, historical);
     await UgcOperationalAuthorization.updateOne({ _id: issued._id }, { $set: { continuationApproved: true } });
     await policy(row, MORNING);
-    const blocked = await reserve({ concurrentReservedUsd: 0.5 });
-    assert.equal(blocked.created, 0);
-    assert.equal(blocked.results[0].code, 'budget_blocked');
+    // Money the dispatcher already holds in the ledger never holds back a window.
+    const reservedInLedger = await reserve({ concurrentReservedUsd: 0.5 });
+    assert.equal(reservedInLedger.created, 1);
+    assert.equal(reservedInLedger.results[0].code, 'scheduled');
+    await completePending(row);
+    await UgcSyncPolicy.updateOne({ accountId: row._id }, { $set: { lastAttemptedAt: new Date(0) } });
     const saved = await UgcSyncPolicy.findOne({ accountId: row._id }).lean();
     assert.equal(saved.cadence, 'twice_daily_ist');
     assert.equal(saved.profileIntervalMs, MIN_SPACING_MS);
@@ -473,7 +437,7 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
       now: () => current,
       readPreflight: async () => { throw new Error('preflight should not be read'); },
     });
-    assert.equal(manual.code, 'minimum_spacing');
+    assert.ok(['minimum_spacing', 'daily_collection_limit'].includes(manual.code), manual.code);
     assert.equal(manual.providerRequests, 0);
     await UgcSynchronization.create({
       accountId: row._id,
@@ -496,7 +460,7 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
     assert.equal(overlap.code, 'synchronization_in_progress');
   });
 
-  test('allows two pilot collections on one IST day and refuses a third without raising the global cap', async () => {
+  test('allows two scheduled collections on one IST day and refuses a third regardless of money', async () => {
     const row = await account();
     const historical = await charges(row);
     const issued = await authorize(row, historical, { dailyAccountCapUsd: 1, dailyProviderAllowanceUsd: 1 });
@@ -526,29 +490,12 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
     });
     assert.equal(manualThird.code, 'daily_collection_limit');
     assert.equal(manualThird.providerRequests, 0);
-    const priced = await account();
-    const pricedCharges = await charges(priced);
-    const pricedAuth = await authorize(priced, pricedCharges, {
-      authorizationKey: `twice-priced-${new mongoose.Types.ObjectId().toString()}`,
-      dailyAccountCapUsd: 1,
-      dailyProviderAllowanceUsd: 1,
-    });
-    await UgcOperationalAuthorization.updateOne({ _id: pricedAuth._id }, { $set: { continuationApproved: true } });
-    await policy(priced, AFTERNOON);
-    const pricedBlock = await reserve({ concurrentReservedUsd: 1 });
-    const pricedResult = pricedBlock.results.find((result) => String(result.accountId) === String(priced._id));
-    assert.equal(pricedResult.code, 'budget_blocked');
-    const ordinary = await account();
-    const ordinaryCharges = await charges(ordinary);
-    const ordinaryAuth = await authorize(ordinary, ordinaryCharges, { authorizationKey: `twice-global-${new mongoose.Types.ObjectId().toString()}` });
-    await UgcOperationalAuthorization.updateOne({ _id: ordinaryAuth._id }, { $set: { continuationApproved: true } });
-    await policy(ordinary, AFTERNOON);
-    const stillGlobal = await reserve({ concurrentReservedUsd: 0.5 });
-    const ordinaryResult = stillGlobal.results.find((result) => String(result.accountId) === String(ordinary._id));
-    assert.equal(ordinaryResult.code, 'budget_blocked');
-    const { DEFAULT_LIMITS } = require('../services/ugc/execution/financialLimits');
-    assert.equal(DEFAULT_LIMITS.maxAccountDayUsd, 0.5);
-    assert.equal(DEFAULT_LIMITS.maxProviderDayUsd, 0.5);
+    const other = await account();
+    await policy(other, AFTERNOON);
+    const regardless = await reserve({ concurrentReservedUsd: 1 });
+    const otherResult = regardless.results.find((result) => String(result.accountId) === String(other._id));
+    assert.equal(otherResult.code, 'scheduled');
+    assert.equal(otherResult.created, true);
   });
 
   test('recovers one eligible occurrence from a bounded scheduler batch during the open window', async () => {

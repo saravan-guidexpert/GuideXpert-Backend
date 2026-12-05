@@ -65,77 +65,21 @@ function activationCode(kind, env) {
   return null;
 }
 
-async function trustedFinancial(mode, env, readPreflight) {
-  if (mode === 'simulation') {
-    const fixture = readScheduledSimulation();
-    if (!fixture || !fixture.financial) return null;
-    return fixture.financial;
-  }
-  if (mode !== 'production' || !env) return null;
-  const reader = readPreflight || module.exports.readProductionPreflight;
-  const result = await reader();
-  if (!result || result.ok === false || !result.snapshot) return null;
-  return {
-    preflight: result.snapshot,
-    expectedAccountId: result.expectedAccountId || result.snapshot.userId,
-    concurrentReservedUsd: result.concurrentReservedUsd,
-    creditReservedUsd: result.creditReservedUsd,
-    concurrentExecutions: result.concurrentExecutions,
-  };
-}
-
-const EXPECTED_APIFY_USER = 'DMESa3klvZdnInBLw';
-const EXPECTED_APIFY_USERNAME = 'vridhio';
-
+/**
+ * Informational read of the provider account (credit balance and usage). It is shown on the dashboard and never
+ * gates, delays or refuses any work, so it is not part of the scheduling or dispatch path.
+ */
 async function readProductionPreflight() {
   const token = process.env.APIFY_API_TOKEN;
-  if (!token) return { ok: false, code: 'preflight_failed' };
-  const { readApifyPreflight } = require('../execution/providerPreflight');
-  const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
-  const UgcBudgetDay = require('../../../models/UgcBudgetDay');
-  const UgcSynchronization = require('../../../models/UgcSynchronization');
-  const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
-
-  const preflight = await readApifyPreflight(fetch, token);
-  if (!preflight.ok || !preflight.snapshot) return { ok: false, code: 'preflight_failed' };
-
-  let pricingModel = null;
+  if (!token) return { ok: false, code: 'preflight_unavailable' };
   try {
-    const response = await fetch('https://api.apify.com/v2/acts/instagram-data-api~instagram-scraper', {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-    });
-    const body = await response.json();
-    const pricing = body && body.data && Array.isArray(body.data.pricingInfos) ? body.data.pricingInfos : [];
-    const current = pricing.slice().sort((left, right) => new Date(right.startedAt || 0) - new Date(left.startedAt || 0))[0];
-    pricingModel = current ? current.pricingModel : null;
-    if (response.status !== 200 || pricingModel !== 'PAY_PER_EVENT') {
-      return { ok: false, code: 'preflight_failed' };
-    }
+    const { readApifyPreflight } = require('../execution/providerPreflight');
+    const preflight = await readApifyPreflight(fetch, token);
+    if (!preflight.ok || !preflight.snapshot) return { ok: false, code: 'preflight_unavailable' };
+    return { ok: true, snapshot: preflight.snapshot, expectedAccountId: preflight.snapshot.userId };
   } catch {
-    return { ok: false, code: 'preflight_failed' };
+    return { ok: false, code: 'preflight_unavailable' };
   }
-
-  const snapshot = { ...preflight.snapshot, pricingModel };
-  if (snapshot.userId !== EXPECTED_APIFY_USER || snapshot.username !== EXPECTED_APIFY_USERNAME) {
-    return { ok: false, code: 'preflight_failed' };
-  }
-
-  const now = new Date();
-  const dayKey = now.toISOString().slice(0, 10);
-  const day = await UgcBudgetDay.findOne({ dayKey, provider: PRIMARY_ACTOR }).lean();
-  const concurrentReservedUsd = day ? Number(day.reservedUsd || 0) : 0;
-  const { providerExposure } = require('../historical/service');
-  const exposure = await providerExposure(now);
-  const concurrentExecutions = await UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } });
-
-  return {
-    ok: true,
-    snapshot,
-    expectedAccountId: snapshot.userId,
-    concurrentReservedUsd: Number.isFinite(concurrentReservedUsd) ? concurrentReservedUsd : 0,
-    creditReservedUsd: exposure.reservedUsd,
-    concurrentExecutions: Number.isInteger(concurrentExecutions) ? concurrentExecutions : 0,
-  };
 }
 
 function ugcIdentity(input = {}) {
@@ -159,17 +103,7 @@ async function handleScheduleRequest(input = {}) {
   await migrateOnce(mode, input, env, scheduleNow);
   const automation = await readAutomation(input, env);
   if (!automation.sync.ok) return skipped(automation.sync.code);
-  const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
-  if (!financial || !financial.preflight) return disabled('preflight_failed');
-  const reserved = await reserveDueOccurrences({
-    now: scheduleNow,
-    preflight: financial.preflight,
-    expectedAccountId: financial.expectedAccountId,
-    concurrentReservedUsd: financial.concurrentReservedUsd,
-    creditReservedUsd: financial.creditReservedUsd,
-    concurrentExecutions: financial.concurrentExecutions,
-    batchSize: 5,
-  });
+  const reserved = await reserveDueOccurrences({ now: scheduleNow, batchSize: 25 });
   return {
     status: 200,
     body: {
@@ -203,8 +137,6 @@ async function runDispatchRequest(input = {}) {
   const automation = await readAutomation(input, env);
   // Emergency stop ends everything. A pause stops new work but lets running provider operations finish.
   if (automation.settings.emergencyStop.active) return skipped('emergency_stop');
-  const financial = input.financial || await trustedFinancial(mode.mode, env, input.readPreflight);
-  if (!financial || !financial.preflight) return disabled('preflight_failed');
   const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
   let engine = input.engine || (fixture && fixture.engine) || null;
   if (!engine && mode.mode === 'production') {
@@ -221,23 +153,15 @@ async function runDispatchRequest(input = {}) {
     engine,
     now: () => now,
     invocationBudgetMs: budgetMs,
-    batchSize: 1,
+    batchSize: 5,
+    concurrency: 3,
     workerId: 'ugc-dispatch',
-    rereadPreflight: async () => ({ ok: true, snapshot: financial.preflight }),
     live: false,
   });
   const remainingMs = budgetMs - (Date.now() - started);
   let recovered = null;
   if (remainingMs > 0 && automation.sync.ok) {
-    recovered = await reserveDueOccurrences({
-      now,
-      preflight: financial.preflight,
-      expectedAccountId: financial.expectedAccountId,
-      concurrentReservedUsd: financial.concurrentReservedUsd,
-      creditReservedUsd: financial.creditReservedUsd,
-      concurrentExecutions: financial.concurrentExecutions,
-      batchSize: 1,
-    });
+    recovered = await reserveDueOccurrences({ now, batchSize: 10 });
   }
   // Multimedia needs the real function budget, not the short provider-polling budget. The polling budget
   // (default 20 s) is below the same-invocation floor, so using it left every deferred handoff unprocessed.
@@ -245,11 +169,11 @@ async function runDispatchRequest(input = {}) {
     ? input.functionBudgetMs
     : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
   const functionRemaining = () => functionBudgetMs - (Date.now() - started);
-  // An approved historical collection advances one bounded batch at a time. It is off unless its own flag is
-  // set, runs after scheduled synchronization, and never changes what that synchronization does.
+  // A confirmed historical collection advances in bounded batches after scheduled synchronization and never
+  // changes what that synchronization does.
   let historical = null;
-  const historicalEnabled = env.UGC_HISTORICAL_COLLECTION_ENABLED === 'true';
-  if (historicalEnabled && automation.any.ok) {
+  const historicalEnabled = true;
+  if (automation.any.ok) {
     const historicalBudget = Math.min(25000, functionRemaining() - 15000);
     if (historicalBudget >= 8000) {
       try {
@@ -263,7 +187,6 @@ async function runDispatchRequest(input = {}) {
           engine: historicalEngine || engine,
           env,
           now,
-          financial,
           budgetMs: historicalBudget,
           workerId: 'ugc-historical-dispatch',
         });

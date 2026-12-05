@@ -28,15 +28,11 @@ const ugcHistoricalCollectionSchema = new mongoose.Schema({
   providerReportedPosts: { type: Number, default: null, min: 0 },
   reportedAt: { type: Date, default: null },
   estimate: { type: mongoose.Schema.Types.Mixed, default: null },
-  credit: {
-    remainingUsd: { type: Number, default: null },
-    availableForCollectionUsd: { type: Number, default: null },
-    bufferUsd: { type: Number, default: null },
-    readAt: { type: Date, default: null },
-    source: { type: String, default: null, maxlength: 40 },
-  },
+  // Kept on documents written before the permanent automation mode. Nothing reads it any more.
+  credit: { type: mongoose.Schema.Types.Mixed, default: undefined },
 
-  // Written only by the server when an operator confirms. The browser never supplies these figures.
+  // Written by the server when an operator confirms the collection. It holds a post ceiling and the operator's
+  // choice about classification. It has no amount: the collection is not limited by money.
   authorization: {
     maxAuthorizedUsd: { type: Number, default: null, min: 0 },
     maxItems: { type: Number, default: null, min: 0 },
@@ -47,10 +43,16 @@ const ugcHistoricalCollectionSchema = new mongoose.Schema({
     authorizationKey: { type: String, default: null, maxlength: 100 },
   },
 
+  // Whether the posts this collection stores are queued for genre classification. Chosen by the admin.
+  classifyAfterCollection: { type: Boolean, default: false },
+  classificationQueuedAt: { type: Date, default: null },
+  rateLimitRetries: count,
+
+  // Informational ledger of what the batches cost. It never limits a batch.
   budget: {
     reservedUsd: money,
     spentUsd: money,
-    // Charge of a batch whose outcome is unknown. It stays counted against the authorization.
+    // Charge of a batch whose outcome is not known yet. It is shown as unresolved exposure and does not block.
     unresolvedUsd: money,
   },
 
@@ -81,7 +83,7 @@ const ugcHistoricalCollectionSchema = new mongoose.Schema({
     type: new mongoose.Schema({
       index: { type: Number, required: true },
       limit: { type: Number, required: true },
-      capUsd: { type: Number, required: true },
+      capUsd: { type: Number, default: 0 },
       olderThanDate: { type: String, default: null },
       executionId: { type: mongoose.Schema.Types.ObjectId, default: null },
       reservedAt: { type: Date, default: null },

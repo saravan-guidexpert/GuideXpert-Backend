@@ -11,9 +11,11 @@ async function recentFullSyncs(accountId) {
     .lean();
 }
 
+// Spacing between scheduled windows is judged against earlier scheduled starts only. An operator's manual
+// refresh must not make the 06:00 or 16:00 collection skip.
 async function revalidateScheduledSubmission(sync, now) {
   if (!sync || !sync.occurrenceWindow) return { action: 'submit' };
-  const starts = await recentFullSyncs(sync.accountId);
+  const starts = (await recentFullSyncs(sync.accountId)).filter((row) => row.intent === 'scheduled');
   return evaluateDeferredSubmission(sync, now, starts);
 }
 

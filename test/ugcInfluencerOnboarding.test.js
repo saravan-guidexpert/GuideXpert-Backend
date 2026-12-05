@@ -22,22 +22,20 @@ const ugcAdminRoutes = require('../routes/ugcAdminRoutes');
 const { parseInstagramIdentity } = require('../services/ugc/onboarding/identity');
 const { registerInfluencer, archiveInfluencer, listInfluencers } = require('../services/ugc/onboarding/registration');
 const { prepareVerification, applyVerifiedIdentity } = require('../services/ugc/onboarding/verification');
-const { issueInitialAuthorization, assessInitialCollection, markBaselineRecorded } = require('../services/ugc/onboarding/initialCollection');
+const { issueInitialAuthorization, markBaselineRecorded } = require('../services/ugc/onboarding/initialCollection');
 const { configureSchedule } = require('../services/ugc/onboarding/schedule');
-const { planSharedBudget, settleReservation, describeCollectionAdmission } = require('../services/ugc/onboarding/budget');
 const { approveVerification, approveInitialCollection } = require('../services/ugc/onboarding/execute');
 const { createInstagramAdapter } = require('../services/ugc/providers/instagram/adapter');
 const { createExecutionEngine } = require('../services/ugc/execution/engine');
 const { evaluateCollectionStart } = require('../services/ugc/sync/cadence');
 const { admitBatch } = require('../services/ugc/onboarding/queue');
 const { issueOperatorGrant, attachOperatorGrants, decideOperation } = require('../services/ugc/operations/permissions');
-const { issueBoundedAuthorization } = require('../services/ugc/execution/operationalAuthorization');
+const UgcOperationalAuthorization = require('../models/UgcOperationalAuthorization');
 const { reserveDueOccurrences } = require('../services/ugc/sync/scheduledOccurrence');
 const { ingestExecution } = require('../services/ugc/ingestion/orchestrator');
 const { presentInstagramItem } = require('../services/ugc/normalizers/instagram');
 const { readAccountChanges } = require('../services/ugc/analytics/performanceRead');
 const { compareSubjects } = require('../services/ugc/comparison/compare');
-const { PROTECTED_ACCOUNT_ID, PROTECTED_AUTHORIZATION_KEY } = require('../services/ugc/onboarding/protection');
 const { PRIMARY_ACTOR } = require('../services/ugc/providers/instagram/adapter');
 
 const admins = new Map();
@@ -55,21 +53,6 @@ const outsider = makeAdmin(['leads']);
 
 function tokenFor(admin) {
   return jwt.sign({ adminId: String(admin._id) }, process.env.ADMIN_JWT_SECRET);
-}
-
-function preflight(remainingUsd = 4.5) {
-  return {
-    planId: 'FREE',
-    isPaying: false,
-    monthlyBasePriceUsd: 0,
-    includedCreditsUsd: 5,
-    usageCeilingUsd: 5,
-    usageUsd: Number((5 - remainingUsd).toFixed(6)),
-    remainingUsd,
-    activeRunCount: 0,
-    pricingModel: 'PAY_PER_EVENT',
-    userId: 'fixture-account',
-  };
 }
 
 let baseUrl;
@@ -217,20 +200,39 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     const unchanged = await UgcCreatorAccount.findById(created.account.id).lean();
     assert.notEqual(unchanged.identityStatus, 'verified');
     assert.equal(unchanged.platformAccountId, null);
-    const automatic = await assessInitialCollection(created.account.id, { authorizationKey: 'missing-auth', preflight: preflight() });
-    assert.equal(automatic.code, 'identity_unverified');
+    const starting = await issueInitialAuthorization(operator._id, created.account.id, { persist: true });
+    assert.equal(starting.code, 'identity_unverified');
     assert.equal(providerCalls, 0);
+  });
+
+  test('verifying an influencer turns automatic twice-daily sync on, and an administrator choice is never overwritten', async () => {
+    const created = await registerInfluencer(operator._id, { identity: 'auto.creator', displayName: 'Auto' });
+    assert.equal(await UgcSyncPolicy.countDocuments({ accountId: created.account.id, enabled: true }), 0, 'unverified accounts are not scheduled');
+    const verified = await applyVerifiedIdentity(operator._id, created.account.id, { platformAccountId: '17841405822100077', username: 'auto.creator', followers: 10, posts: 4 });
+    assert.equal(verified.ok, true);
+    const policy = await UgcSyncPolicy.findOne({ accountId: created.account.id }).lean();
+    assert.equal(policy.enabled, true);
+    assert.equal(policy.cadence, 'twice_daily_ist');
+    assert.equal(policy.maxContentItems, 5);
+    assert.ok(policy.nextEligibleAt instanceof Date);
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
+
+    const chosen = await registerInfluencer(operator._id, { identity: 'chosen.creator', displayName: 'Chosen' });
+    await UgcSyncPolicy.create({ accountId: chosen.account.id, creatorId: (await UgcCreatorAccount.findById(chosen.account.id).lean()).creatorId, platform: 'instagram', enabled: false, paused: true, cadence: 'twice_daily_ist' });
+    await applyVerifiedIdentity(operator._id, chosen.account.id, { platformAccountId: '17841405822100078', username: 'chosen.creator', followers: 10, posts: 4 });
+    const kept = await UgcSyncPolicy.findOne({ accountId: chosen.account.id }).lean();
+    assert.equal(kept.enabled, false);
+    assert.equal(kept.paused, true);
   });
 
   test('verification persists the platform id and refuses a conflicting account', async () => {
     const created = await registerInfluencer(operator._id, { identity: 'alpha.creator', displayName: 'Alpha' });
     const prepared = await prepareVerification(operator._id, created.account.id, { persist: false });
     assert.equal(prepared.persisted, false);
-    assert.equal(prepared.authorization.operations.join(','), 'profile');
-    assert.equal(prepared.authorization.maxExposureUsd, 0.1);
-    assert.notEqual(prepared.authorization.authorizationKey, PROTECTED_AUTHORIZATION_KEY);
+    assert.equal(prepared.authorization.status, 'not_required');
     const issued = await prepareVerification(operator._id, created.account.id, { persist: true });
     assert.equal(issued.persisted, true);
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
     const verified = await applyVerifiedIdentity(operator._id, created.account.id, {
       platformAccountId: '17841405822100011',
       username: 'alpha.creator',
@@ -268,17 +270,10 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
       username: 'gamma.creator',
       followers: 100,
     });
-    const blocked = await assessInitialCollection(created.account.id, {
-      authorizationKey: 'collect-missing',
-      preflight: preflight(),
-      expectedAccountId: 'fixture-account',
-      unresolvedExposureUsd: 0,
-      concurrentReservedUsd: 0,
-      concurrentExecutions: 0,
-    });
-    assert.equal(blocked.code, 'authorization_missing');
     const issued = await issueInitialAuthorization(operator._id, created.account.id, { persist: true });
     assert.equal(issued.persisted, true);
+    assert.equal(issued.authorization.status, 'not_required');
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
     const account = await UgcCreatorAccount.findById(created.account.id);
     const firstProfile = await presentInstagramItem({
       id: '17841405822100022', username: 'gamma.creator', followers: 100, following: 10, posts: 1,
@@ -313,105 +308,61 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(changes.account.followers.absolute, 10);
     assert.equal(changes.coverage.newlyDiscovered, 1);
     assert.equal(await UgcContent.countDocuments({ platformContentId: '3941108712640382002' }), 1);
-    const eligible = await assessInitialCollection(account._id, {
-      authorizationKey: issued.authorization.authorizationKey,
-      preflight: preflight(),
-      expectedAccountId: 'fixture-account',
-      unresolvedExposureUsd: 0,
-      concurrentReservedUsd: 0,
-      concurrentExecutions: 0,
-    });
-    assert.equal(eligible.eligible, true);
-    assert.equal(eligible.submitted, false);
-    const exhausted = await assessInitialCollection(account._id, {
-      authorizationKey: issued.authorization.authorizationKey,
-      preflight: preflight(1),
-      expectedAccountId: 'fixture-account',
-      unresolvedExposureUsd: 0.5,
-      concurrentReservedUsd: 0.5,
-      concurrentExecutions: 0,
-    });
-    assert.equal(exhausted.ok, false);
     assert.equal(providerCalls, 0);
   });
 
-  test('a saved cadence does not execute without a matching recurring authorization', async () => {
+  test('a verified influencer is scheduled automatically without an authorization', async () => {
     const created = await registerInfluencer(operator._id, { identity: 'delta.creator' });
     await prepareVerification(operator._id, created.account.id, { persist: true });
     await applyVerifiedIdentity(operator._id, created.account.id, { platformAccountId: '17841405822100033', username: 'delta.creator' });
     const saved = await configureSchedule(operator._id, created.account.id, { cadence: 'once_daily', enabled: true });
-    assert.equal(saved.code, 'recurring_authorization_required');
-    assert.equal(saved.enabled, false);
+    assert.equal(saved.code, 'scheduled');
+    assert.equal(saved.enabled, true);
+    assert.equal(saved.policy.cadence, 'twice_daily_ist');
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
+    const paused = await configureSchedule(operator._id, created.account.id, { cadence: 'twice_daily_ist', enabled: true, paused: true });
+    assert.equal(paused.enabled, false);
+    const resumed = await configureSchedule(operator._id, created.account.id, { cadence: 'twice_daily_ist', enabled: true });
+    assert.equal(resumed.enabled, true);
     const manual = await configureSchedule(operator._id, created.account.id, { cadence: 'manual_only', enabled: true });
     assert.equal(manual.code, 'manual_only');
     assert.equal(manual.policy.enabled, false);
+    const unknown = await configureSchedule(operator._id, created.account.id, { cadence: 'every_minute', enabled: true });
+    assert.equal(unknown.code, 'cadence_unavailable');
     const archived = await archiveInfluencer(operator._id, created.account.id);
     assert.equal(archived.account.onboardingStage, 'archived');
-    const paused = await configureSchedule(operator._id, created.account.id, { cadence: 'weekly', enabled: true });
-    assert.equal(paused.code, 'account_unavailable');
-    assert.equal(await UgcSyncPolicy.countDocuments({ accountId: PROTECTED_ACCOUNT_ID }), 0);
+    const afterArchive = await configureSchedule(operator._id, created.account.id, { cadence: 'twice_daily_ist', enabled: true });
+    assert.equal(afterArchive.code, 'account_unavailable');
   });
 
-  test('shared budget keeps the estimate separate from the reservation ceiling', () => {
-    const twenty = Array.from({ length: 20 }, (_, index) => ({ accountId: `account-${index}`, cadence: 'twice_daily_ist' }));
-    const plan = planSharedBudget({
-      accounts: twenty,
-      remainingUsd: 4.99,
-      unresolvedExposureUsd: 0.5,
-      bufferUsd: 1,
-      includedUsd: 5,
-      planId: 'FREE',
-      isPaying: false,
-      usageCeilingUsd: 5,
-      activeRunCount: 0,
+  test('the former pilot account follows the same rules as every other influencer', async () => {
+    const row = await registerInfluencer(operator._id, { identity: 'former.pilot' });
+    await applyVerifiedIdentity(operator._id, row.account.id, { platformAccountId: '17841405822100077', username: 'former.pilot' });
+    await UgcOperationalAuthorization.create({
+      authorizationKey: 'phase-6e2-instagram-twice-daily-pilot',
+      accountId: row.account.id,
+      provider: PRIMARY_ACTOR,
+      platform: 'instagram',
+      operations: ['profile', 'content'],
+      maxContentItems: 5,
+      maxProfileExecutions: 1,
+      maxContentExecutions: 1,
+      remainingProfile: 0,
+      remainingContent: 0,
+      maxExposureUsd: 0.5,
+      profileCapUsd: 0.1,
+      contentCapUsd: 0.4,
+      expiresAt: new Date(Date.now() - 86400000),
+      scope: 'recurring',
+      status: 'expired',
+      issuedBy: operator._id,
     });
-    assert.equal(plan.estimatedUsageUsd, 3.8796);
-    assert.equal(plan.admitted, false);
-    assert.equal(plan.reasons.includes('estimate_within_remaining_credit'), true);
-    assert.equal(plan.maximumRunnable, 1);
-    assert.equal(plan.queued.filter((row) => row.reason === 'provider_daily_cap').length, 5);
-    assert.equal(plan.blocked.filter((row) => row.reason === 'cumulative_authorization_ceiling').length, 14);
-    assert.equal(plan.reasons.includes('provider_daily_cap'), true);
-    assert.equal(plan.reasons.includes('cumulative_authorization_ceiling'), true);
-    assert.equal(plan.pilotDailyCapUsd, 1);
-    assert.equal(plan.globalDailyCapUsd, 0.5);
-    assert.equal(plan.unresolvedExposureUsd, 0.5);
-    assert.equal(plan.reasons.includes('historical_exposure_preserved'), true);
-    const settled = settleReservation({ reservedUsd: 0.5, actualUsd: 0.003233, chargeState: 'known' });
-    assert.equal(settled.releasedUsd, 0.496767);
-    const retained = settleReservation({ reservedUsd: 0.5, chargeState: 'unknown' });
-    assert.equal(retained.releasedUsd, 0);
-    assert.equal(retained.retainedUsd, 0.5);
-    const sameDay = planSharedBudget({
-      accounts: twenty,
-      remainingUsd: 4.99,
-      unresolvedExposureUsd: 0.5,
-      bufferUsd: 1,
-      settledUsd: 0.003233,
-      activeReservationUsd: 0,
-    });
-    assert.equal(sameDay.maximumRunnable, 0);
-    assert.equal(sameDay.queued[0].reason, 'provider_daily_cap');
-    const nextDay = planSharedBudget({
-      accounts: twenty.slice(0, 1),
-      remainingUsd: 4.99,
-      unresolvedExposureUsd: 0.5,
-      bufferUsd: 1,
-      settledUsd: 0,
-      activeReservationUsd: 0,
-    });
-    assert.equal(nextDay.maximumRunnable, 1);
-    const stopped = planSharedBudget({
-      accounts: [
-        { accountId: 'paused', cadence: 'once_daily', paused: true },
-        { accountId: 'archived', cadence: 'once_daily', archived: true },
-        { accountId: 'expired', cadence: 'once_daily', expired: true },
-      ],
-      remainingUsd: 4.99,
-      unresolvedExposureUsd: 0.5,
-      bufferUsd: 1,
-    });
-    assert.deepEqual(stopped.blocked.map((row) => row.reason), ['automatic_paused', 'account_archived', 'authorization_expired']);
+    const scheduled = await configureSchedule(operator._id, row.account.id, { cadence: 'twice_daily_ist', enabled: true });
+    assert.equal(scheduled.code, 'scheduled');
+    assert.equal(await UgcOperationalAuthorization.countDocuments({ authorizationKey: 'phase-6e2-instagram-twice-daily-pilot' }), 1);
+  });
+
+  test('a third scheduled start in one IST day is spaced out, not authorized or priced', () => {
     const third = evaluateCollectionStart({
       now: new Date('2026-12-04T12:00:00.000Z'),
       intent: 'scheduled',
@@ -421,8 +372,6 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
       ],
     });
     assert.equal(third.code, 'daily_collection_limit');
-    assert.equal(plan.reasons.includes('historical_exposure_preserved'), true);
-    assert.equal(plan.globalDailyCapUsd, 0.5);
   });
 
   test('queues 5, 10 and 20 influencers without repeating an account or calling a provider', async () => {
@@ -446,60 +395,35 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
         platformAccountId: `1784140582210010${index}`,
         username: `queue.creator.${index}`,
       });
-      const now = new Date();
-      const issued = await issueBoundedAuthorization({
-        authorizationKey: `queue-daily-${index}-authorization`,
-        accountId: row.account.id,
-        provider: PRIMARY_ACTOR,
-        platform: 'instagram',
-        operations: ['profile', 'content'],
-        maxContentItems: 5,
-        maxProfileExecutions: 1,
-        maxContentExecutions: 1,
-        maxExposureUsd: 0.5,
-        profileCapUsd: 0.1,
-        contentCapUsd: 0.4,
-        expiresAt: new Date(now.getTime() + 86400000),
-        scope: 'recurring',
-        cadence: 'once_daily',
-        intervalMs: 86400000,
-      }, operator._id, now);
-      assert.equal(issued.ok, true, issued.message);
-      await UgcSyncPolicy.create({
-        accountId: row.account.id,
-        creatorId: row.account.creatorId,
-        platform: 'instagram',
-        enabled: true,
-        cadence: 'once_daily',
-        profileIntervalMs: 86400000,
-        contentIntervalMs: 86400000,
-        cooldownMs: 86400000,
-        nextEligibleAt: new Date(Date.now() - (index + 1) * 1000),
-      });
+      await UgcSyncPolicy.updateOne({ accountId: row.account.id }, {
+        $set: {
+          creatorId: row.account.creatorId,
+          platform: 'instagram',
+          enabled: true,
+          cadence: 'twice_daily_ist',
+          profileIntervalMs: 43200000,
+          contentIntervalMs: 43200000,
+          cooldownMs: 36000000,
+          nextEligibleAt: new Date(Date.UTC(2026, 11, 4, 0, 30, 0) - (index + 1) * 1000),
+        },
+      }, { upsert: true });
       created.push(row.account.id);
     }
-    const reserved = await reserveDueOccurrences({
-      now: new Date(),
-      batchSize: 2,
-      preflight: preflight(),
-      expectedAccountId: 'fixture-account',
-      concurrentReservedUsd: 0,
-      concurrentExecutions: 0,
-    });
+    const now = new Date(Date.UTC(2026, 11, 4, 1, 0, 0));
+    const reserved = await reserveDueOccurrences({ now, batchSize: 2 });
     assert.equal(reserved.providerRequests, 0);
     assert.equal(reserved.created, 2);
     const ids = reserved.results.filter((row) => row.created).map((row) => String(row.accountId));
     assert.equal(new Set(ids).size, 2);
-    const again = await reserveDueOccurrences({
-      now: new Date(),
-      batchSize: 2,
-      preflight: preflight(),
-      expectedAccountId: 'fixture-account',
-      concurrentReservedUsd: 0,
-      concurrentExecutions: 1,
-    });
-    assert.equal(again.created, 0);
-    assert.equal(await UgcSynchronization.countDocuments({ status: 'pending' }), 2);
+    const again = await reserveDueOccurrences({ now, batchSize: 2 });
+    assert.equal(again.created, 2);
+    const rest = await reserveDueOccurrences({ now, batchSize: 2 });
+    assert.equal(rest.created, 1);
+    const none = await reserveDueOccurrences({ now, batchSize: 2 });
+    assert.equal(none.created, 0);
+    const all = [...ids, ...again.results.filter((row) => row.created).map((row) => String(row.accountId)), ...rest.results.filter((row) => row.created).map((row) => String(row.accountId))];
+    assert.equal(new Set(all).size, 5);
+    assert.equal(await UgcSynchronization.countDocuments({ status: 'pending' }), 5);
     assert.equal(providerCalls, 0);
     assert.equal(created.length, 5);
   });
@@ -561,7 +485,8 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(collected.baseline, true);
     assert.equal(collected.stage, 'active');
     const policy = await UgcSyncPolicy.findOne({ accountId: created.account.id }).lean();
-    assert.equal(policy, null);
+    assert.equal(policy.enabled, true, 'a verified influencer joins the automatic twice-daily sync');
+    assert.equal(policy.cadence, 'twice_daily_ist');
     const repeated = await approveVerification(operator._id, created.account.id, { engine });
     assert.equal(repeated.code, 'identity_verified');
     assert.equal(providerCalls, 0);
@@ -584,7 +509,7 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(decideOperation(attached, 'request_synchronization').allowed, true);
   });
 
-  test('the directory reports stored rows and keeps a full collection queued after settled usage', async () => {
+  test('the directory reports stored rows and never queues a collection behind a spending allowance', async () => {
     const created = await registerInfluencer(operator._id, { identity: 'directory.creator', displayName: 'Directory Creator' });
     const listed = await listInfluencers({ q: 'directory.creator' });
     assert.equal(listed.ok, true);
@@ -592,27 +517,14 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(listed.influencers[0].username, 'directory.creator');
     assert.equal(listed.influencers[0].collectedContent, 0);
     assert.equal(listed.summary.pendingVerification >= 1, true);
-    assert.equal(listed.collectionAdmission.financialDetails, 'withheld');
+    assert.equal(listed.collectionAdmission.eligible, true);
     assert.equal(listed.providerRequests, 0);
     const youtube = await listInfluencers({ platform: 'youtube' });
     assert.equal(youtube.influencers.length, 0);
     assert.match(youtube.platformRestriction, /YouTube/);
-    const blocked = describeCollectionAdmission({
-      now: new Date('2026-12-03T14:30:00.000Z'),
-      settledUsd: 0.003733,
-      reservedUsd: 0,
-      pilotScheduled: true,
-      pilotNextEligibleAt: '2026-12-04T00:30:00.000Z',
-    });
-    assert.equal(blocked.eligible, false);
-    assert.equal(blocked.reason, 'provider_daily_cap');
-    assert.equal(blocked.nextEligibleAt, '2026-12-05T00:00:00.000Z');
-    assert.match(blocked.message, /recurring pilot/);
-    const pilot = await archiveInfluencer(operator._id, PROTECTED_ACCOUNT_ID);
-    assert.equal(pilot.code, 'pilot_protected');
   });
 
-  test('the HTTP boundary rejects outsiders, withholds live verification, and protects the pilot', async () => {
+  test('the HTTP boundary rejects outsiders, and withholds live verification', async () => {
     delete process.env.UGC_ENABLED;
     const disabled = await request('/api/admin/ugc/influencers', { method: 'POST', token: tokenFor(operator), body: { identity: 'pilot.creator' } });
     assert.equal(disabled.status, 403);
@@ -642,8 +554,6 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
       body: {},
     });
     assert.equal(missingGrant.status, 403);
-    const pilot = await configureSchedule(operator._id, PROTECTED_ACCOUNT_ID, { cadence: 'twice_daily_ist', enabled: true });
-    assert.equal(pilot.code, 'pilot_protected');
     assert.equal(providerCalls, 0);
   });
 });

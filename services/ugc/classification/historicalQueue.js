@@ -40,6 +40,19 @@ function queueResult(extra) {
 }
 
 /**
+ * Whether the historical collection that fetched a post asked for its posts to be classified. The administrator
+ * chooses this when confirming the collection. A post without a known collection (stored earlier, or by another
+ * path) is queued as before.
+ */
+async function collectionAllowsQueue(execution) {
+  const id = execution && execution.request && execution.request.historicalCollectionId;
+  if (!id) return true;
+  const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
+  const job = await UgcHistoricalCollection.findById(id).select('classifyAfterCollection').lean();
+  return !job || job.classifyAfterCollection !== false;
+}
+
+/**
  * Idempotent on content id. A second call returns the existing attempt and does not start classification.
  */
 async function enqueueHistoricalClassification(content, options = {}) {
@@ -106,17 +119,23 @@ async function backfillHistoricalClassificationQueue(options = {}) {
   }
   const limit = Math.min(50, Math.max(1, Number(options.limit) || 50));
   const attemptedIds = await UgcClassificationAttempt.distinct('contentId');
+  // Posts fetched by a collection whose administrator chose not to classify them are left alone.
+  const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
+  const declined = await UgcHistoricalCollection.find({ classifyAfterCollection: false }).select('executionIds').lean();
+  const declinedExecutions = declined.flatMap((job) => job.executionIds || []);
   const missing = await UgcContent.find({
     collectionSource: 'historical_backfill',
     platform: 'instagram',
     _id: { $nin: attemptedIds },
+    ...(declinedExecutions.length ? { firstSourceExecutionId: { $nin: declinedExecutions } } : {}),
   }).sort({ createdAt: 1 }).limit(limit).lean();
   let queued = 0;
+  const skipped = 0;
   for (const content of missing) {
     const result = await enqueueHistoricalClassification(content, options);
     if (result.recorded === true && result.duplicate !== true) queued += 1;
   }
-  return { ok: true, queued, considered: missing.length, code: missing.length ? 'historical_queue_backfill' : 'historical_queue_complete' };
+  return { ok: true, queued, skipped, considered: missing.length, code: missing.length ? 'historical_queue_backfill' : 'historical_queue_complete' };
 }
 
 async function capAllowsAnother(options) {
@@ -354,6 +373,7 @@ module.exports = {
   QUEUE_MARKER,
   QUEUE_STATUSES,
   enqueueHistoricalClassification,
+  collectionAllowsQueue,
   backfillHistoricalClassificationQueue,
   processQueuedHistoricalClassification,
   recordQueueOutcome,

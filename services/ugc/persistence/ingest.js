@@ -317,7 +317,17 @@ async function persistContentItem(input) {
     snapshot: snapshot.snapshot,
   };
   if (historical || (saved.content && saved.content.collectionSource === 'historical_backfill')) {
-    if (saved.created === true && saved.content) {
+    const { collectionAllowsQueue } = require('../classification/historicalQueue');
+    if (historical && !(await collectionAllowsQueue(context.execution))) {
+      // The administrator confirmed this collection without automatic classification. The post is stored only.
+      result.classificationEligibility = {
+        ok: true,
+        eligible: false,
+        recorded: false,
+        reason: 'historical_classification_not_requested',
+        liveSubmission: 'disabled',
+      };
+    } else if (saved.created === true && saved.content) {
       try {
         const { enqueueHistoricalClassification } = require('../classification/historicalQueue');
         result.classificationEligibility = await enqueueHistoricalClassification(saved.content);

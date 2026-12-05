@@ -16,6 +16,16 @@ function createBudgetPolicy({ dailyLimitUsd, dailyQuotaUnits }) {
   });
 }
 
+// Permanent unrestricted-financial mode. It carries no limits: the ledger only records.
+function unrestrictedBudgetPolicy() {
+  return Object.freeze({
+    dailyLimitUsd: null,
+    dailyQuotaUnits: null,
+    unrestricted: true,
+    source: 'caller',
+  });
+}
+
 function assertBudgetPolicy(policy) {
   if (!policy || policy.source !== 'caller' || !Object.isFrozen(policy)) {
     throw providerError('budget_restriction', 'A trusted budget policy is required.', { retryable: false });
@@ -25,5 +35,6 @@ function assertBudgetPolicy(policy) {
 
 module.exports = {
   createBudgetPolicy,
+  unrestrictedBudgetPolicy,
   assertBudgetPolicy,
 };

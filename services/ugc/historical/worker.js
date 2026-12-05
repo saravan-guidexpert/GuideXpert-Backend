@@ -7,29 +7,24 @@ const UgcContent = require('../../../models/UgcContent');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
-const UgcSynchronization = require('../../../models/UgcSynchronization');
-const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { ingestExecution } = require('../ingestion/orchestrator');
-const { evaluateFinancialReadiness, DEFAULT_LIMITS } = require('../execution/financialLimits');
 const { markBaselineRecorded } = require('../onboarding/initialCollection');
 const { planNextBatch, checkpointDate } = require('./estimate');
 const { reportedCoverage } = require('./present');
-const { historicalActivation, providerExposure } = require('./service');
+const { historicalActivation } = require('./service');
 const {
   OPERATION,
   RUNNABLE_STATUSES,
   LEASE_MS,
   MAX_CHUNKS,
-  MAX_AUTHORIZED_USD,
-  POST_EVENT_USD,
   round6,
 } = require('./constants');
 
 const WAIT_MS = 5 * 60 * 1000;
 const POLL_WAIT_MS = 20 * 1000;
 const MAX_INGEST_ATTEMPTS = 3;
-const ACTIVE_EXECUTION = ['queued', 'submitting', 'submitted', 'running', 'ambiguous_submission', 'timed_out'];
-const WAITING_CODES = new Set(['concurrent_execution_limit', 'preflight_failed', 'account_unverified', 'provider_charge_control_unverified', 'preflight_unavailable']);
+const MAX_RATE_LIMIT_RETRIES = 6;
+const RATE_LIMIT_WAIT_MS = 5 * 60 * 1000;
 
 function stage(status, note = '') {
   return { status, at: new Date(), actorId: null, note };
@@ -103,41 +98,10 @@ async function wait(job, clock, code, message, delayMs = WAIT_MS) {
   return { ok: true, outcome: 'waiting', jobId: String(job._id), status: job.status, code };
 }
 
-async function financialGate(job, plan, ctx, clock) {
-  const financial = ctx.financial;
-  if (!financial || !financial.preflight) {
-    return { ok: false, wait: true, code: 'preflight_unavailable', message: 'The provider account was not read this cycle, so nothing was submitted.' };
-  }
-  const [exposure, activeExecutions, activeSyncs] = await Promise.all([
-    providerExposure(clock()),
-    UgcProviderExecution.countDocuments({ status: { $in: ACTIVE_EXECUTION } }),
-    UgcSynchronization.countDocuments({ status: { $in: ACTIVE_SYNC_STATUSES } }),
-  ]);
-  const readiness = evaluateFinancialReadiness({
-    preflight: financial.preflight,
-    expectedAccountId: financial.expectedAccountId || financial.preflight.userId,
-    requestedUsd: plan.capUsd,
-    unresolvedExposureUsd: exposure.unresolvedUsd,
-    concurrentReservedUsd: exposure.reservedUsd,
-    creditReservedUsd: exposure.reservedUsd,
-    concurrentExecutions: activeExecutions + activeSyncs,
-    limits: { ...DEFAULT_LIMITS, maxOperationUsd: MAX_AUTHORIZED_USD, maxAccountDayUsd: MAX_AUTHORIZED_USD + 1, maxProviderDayUsd: MAX_AUTHORIZED_USD + 1 },
-  });
-  if (readiness.ok) return { ok: true };
-  if (readiness.code === 'insufficient_included_credit') {
-    return { ok: false, final: 'budget_exhausted', code: 'free_credit_exhausted', message: 'Free credit no longer covers another batch plus the safety buffer.' };
-  }
-  if (WAITING_CODES.has(readiness.code)) return { ok: false, wait: true, code: readiness.code, message: readiness.message };
-  return { ok: false, final: 'failed', code: readiness.code, message: readiness.message };
-}
-
 async function releaseReservation(job, chunk) {
   return UgcHistoricalCollection.findOneAndUpdate(
     { ...owned(job), 'currentChunk.index': chunk.index },
-    {
-      $set: { currentChunk: null },
-      $inc: { 'budget.reservedUsd': -chunk.capUsd },
-    },
+    { $set: { currentChunk: null } },
     { new: true }
   ).lean();
 }
@@ -149,28 +113,15 @@ async function planAndReserve(job, ctx, clock) {
     return finalize(job, clock, 'partially_completed', 'batch_limit_reached');
   }
   const plan = planNextBatch(job);
-  if (!plan.ok) {
-    return finalize(job, clock, plan.code === 'budget_exhausted' ? 'budget_exhausted' : 'partially_completed', plan.code);
-  }
-  const gate = await financialGate(job, plan, ctx, clock);
-  if (!gate.ok) {
-    if (gate.wait) return wait(job, clock, gate.code, gate.message);
-    return finalize(job, clock, gate.final, gate.code, gate);
-  }
+  if (!plan.ok) return finalize(job, clock, 'partially_completed', plan.code);
   const index = Number(job.checkpoint && job.checkpoint.batchIndex || 0);
-  // Atomic reservation: the batch cap is claimed against the authorization before any provider request exists.
+  // Atomic claim of the next batch: one batch is in flight per collection. No amount is reserved or checked.
   const reserved = await UgcHistoricalCollection.findOneAndUpdate(
     {
       ...owned(job),
       status: { $in: ['authorized', 'queued'] },
       currentChunk: null,
       cancelRequestedAt: null,
-      $expr: {
-        $lte: [
-          { $add: ['$budget.spentUsd', '$budget.unresolvedUsd', '$budget.reservedUsd', plan.capUsd] },
-          { $add: ['$authorization.maxAuthorizedUsd', 1e-9] },
-        ],
-      },
     },
     {
       $set: {
@@ -178,19 +129,18 @@ async function planAndReserve(job, ctx, clock) {
         currentChunk: {
           index,
           limit: plan.limit,
-          capUsd: plan.capUsd,
+          capUsd: 0,
           olderThanDate: (job.checkpoint && job.checkpoint.olderThanDate) || null,
           executionId: null,
           reservedAt: clock(),
         },
         error: { code: null, message: null },
       },
-      $inc: { 'budget.reservedUsd': plan.capUsd },
-      $push: { stageHistory: stage('queued', `Batch ${index + 1} reserved up to $${plan.capUsd.toFixed(4)}.`) },
+      $push: { stageHistory: stage('queued', `Batch ${index + 1} queued.`) },
     },
     { new: true }
   ).lean();
-  if (!reserved) return finalize(job, clock, 'budget_exhausted', 'budget_exhausted');
+  if (!reserved) return { ok: false, outcome: 'waiting', jobId: String(job._id), code: 'stale_worker' };
   return startExecution(reserved, ctx, clock);
 }
 
@@ -202,8 +152,10 @@ async function startExecution(job, ctx, clock) {
     creatorId: job.creatorId,
     accountId: job.accountId,
     actorId: job.authorization.approvedBy,
-    maxApprovedUsd: chunk.capUsd,
-    idempotencyKey: `hist-${job._id}-${chunk.index}`,
+    unrestricted: true,
+    idempotencyKey: Number(job.rateLimitRetries || 0) === 0
+      ? `hist-${job._id}-${chunk.index}`
+      : `hist-${job._id}-${chunk.index}:r${job.rateLimitRetries}`,
     resultsLimit: chunk.limit,
     olderThanDate: chunk.olderThanDate,
     trackedAccountId: account ? account.platformAccountId : null,
@@ -279,9 +231,10 @@ async function settleSuccess(job, execution, ingested, clock) {
   const stats = await readStats(job, execution, ingested);
   const known = execution.chargeState === 'known' && typeof execution.actualUsd === 'number';
   const spent = known ? round6(execution.actualUsd) : 0;
-  const unresolved = known ? 0 : chunk.capUsd;
-  const hitChargeLimit = known && round6(chunk.capUsd - spent) < POST_EVENT_USD - 1e-9;
-  const exhausted = known && stats.returned < chunk.limit && !hitChargeLimit;
+  // An unreported charge is recorded as an estimate for the ledger. It never stops or delays collection.
+  const unresolved = known ? 0 : round6(Number(execution.estimatedUsd) || 0);
+  // A short batch means the feed ended. An unreported charge does not change that: it is a ledger fact, not a stop.
+  const exhausted = stats.returned < chunk.limit;
   const nextDate = stats.tailOldest ? checkpointDate(stats.tailOldest) : null;
   const previousDate = (job.checkpoint && job.checkpoint.olderThanDate) || null;
   const stalled = !exhausted && (!nextDate || (previousDate && nextDate >= previousDate) || (stats.returned === chunk.limit && stats.fresh === 0));
@@ -295,9 +248,6 @@ async function settleSuccess(job, execution, ingested, clock) {
   } else if (job.cancelRequestedAt) {
     status = 'cancelled';
     stopReason = 'cancelled_by_operator';
-  } else if (!known) {
-    status = 'partially_completed';
-    stopReason = 'charge_unverified';
   } else if (stalled) {
     status = 'partially_completed';
     stopReason = !nextDate ? 'checkpoint_unavailable' : 'checkpoint_stalled';
@@ -340,7 +290,6 @@ async function settleSuccess(job, execution, ingested, clock) {
     {
       $set: set,
       $inc: {
-        'budget.reservedUsd': -chunk.capUsd,
         'budget.spentUsd': spent,
         'budget.unresolvedUsd': unresolved,
         'progress.batchesCompleted': 1,
@@ -379,7 +328,33 @@ async function settleFailure(job, execution, clock) {
   const known = execution.chargeState === 'known' && typeof execution.actualUsd === 'number';
   const rejected = execution.error && execution.error.submission === 'rejected';
   const spent = known ? round6(execution.actualUsd) : 0;
-  const unresolved = known || rejected ? 0 : chunk.capUsd;
+  const unresolved = known || (rejected && !execution.providerRunId) ? 0 : round6(Number(execution.estimatedUsd) || 0);
+  if (
+    rejected
+    && execution.error.code === 'rate_limited'
+    && !execution.providerRunId
+    && !job.cancelRequestedAt
+    && Number(job.rateLimitRetries || 0) < MAX_RATE_LIMIT_RETRIES
+  ) {
+    // The provider answered 429 and created nothing. The same batch is tried again later under a new key.
+    const retried = await UgcHistoricalCollection.findOneAndUpdate(
+      { ...owned(job), 'currentChunk.index': chunk.index, 'currentChunk.executionId': execution._id },
+      {
+        $set: {
+          status: 'queued',
+          currentChunk: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          nextRunAt: new Date(clock().getTime() + RATE_LIMIT_WAIT_MS),
+          error: { code: 'rate_limited', message: 'The provider is rate limiting requests. The batch will be tried again.' },
+        },
+        $inc: { rateLimitRetries: 1 },
+        $push: { stageHistory: stage('queued', 'Provider rate limit. Batch will be retried.') },
+      },
+      { new: true }
+    ).lean();
+    if (retried) return { ok: true, outcome: 'waiting', jobId: String(job._id), status: 'queued', code: 'rate_limited' };
+  }
   const stored = Number(job.progress && job.progress.retrievedUnique || 0) > 0;
   const status = job.cancelRequestedAt ? 'cancelled' : (stored ? 'partially_completed' : 'failed');
   const reason = job.cancelRequestedAt ? 'cancelled_by_operator' : (execution.status === 'ambiguous_submission' ? 'ambiguous_submission' : `batch_${execution.status}`);
@@ -401,7 +376,6 @@ async function settleFailure(job, execution, clock) {
         'checkpoint.batchIndex': chunk.index,
       },
       $inc: {
-        'budget.reservedUsd': -chunk.capUsd,
         'budget.spentUsd': spent,
         'budget.unresolvedUsd': unresolved,
         'progress.batchesFailed': 1,
@@ -443,9 +417,8 @@ async function ingestAndSettle(job, execution, ctx, clock) {
           'checkpoint.batchIndex': current.currentChunk.index,
         },
         $inc: {
-          'budget.reservedUsd': -current.currentChunk.capUsd,
           'budget.spentUsd': execution.chargeState === 'known' && typeof execution.actualUsd === 'number' ? round6(execution.actualUsd) : 0,
-          'budget.unresolvedUsd': execution.chargeState === 'known' && typeof execution.actualUsd === 'number' ? 0 : current.currentChunk.capUsd,
+          'budget.unresolvedUsd': 0,
           'progress.batchesFailed': 1,
         },
         $push: { stageHistory: stage('failed', 'ingestion_failed') },
@@ -518,7 +491,7 @@ async function advanceHistoricalCollections(input = {}) {
   const clock = () => (input.now instanceof Date ? new Date(input.now) : (typeof input.now === 'function' ? new Date(input.now()) : new Date()));
   const started = Date.now();
   const budgetMs = Number.isFinite(input.budgetMs) ? input.budgetMs : 20000;
-  const ctx = { engine: input.engine, financial: input.financial || null, workerId: input.workerId || 'ugc-historical' };
+  const ctx = { engine: input.engine, workerId: input.workerId || 'ugc-historical' };
   const results = [];
   while (Date.now() - started < budgetMs && results.length < (input.maxSteps || 6)) {
     const job = await claimJob(clock, input);

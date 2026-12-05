@@ -1,7 +1,6 @@
 'use strict';
 
 const crypto = require('crypto');
-const UgcBudgetDay = require('../../../models/UgcBudgetDay');
 const UgcContent = require('../../../models/UgcContent');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
@@ -13,11 +12,34 @@ const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { createPoller } = require('../execution/poller');
 const { ingestExecution } = require('../ingestion/orchestrator');
+const { findAttempts, keyForAttempt } = require('../execution/attemptKeys');
 const { assertOffline, loadEligibleAccount } = require('./policy');
-const { verifyProviderPreflight } = require('../execution/providerPreflight');
-const { assertCumulativeAllowance, assertStagePreflight, evaluateOperationBinding } = require('../execution/operationBinding');
 
 const TERMINAL_EXECUTION = new Set(['succeeded', 'failed', 'cancelled', 'ambiguous_submission', 'timed_out']);
+
+const MAX_SUBMIT_ATTEMPTS = 3;
+const RATE_LIMIT_WAIT_MS = [2 * 60 * 1000, 10 * 60 * 1000];
+
+function isRateLimitedRejection(execution) {
+  return Boolean(execution
+    && execution.status === 'failed'
+    && execution.error
+    && execution.error.code === 'rate_limited'
+    && execution.error.submission === 'rejected'
+    && !execution.providerRunId);
+}
+
+function retryDecision(execution, attempts, sync, now) {
+  if (attempts >= MAX_SUBMIT_ATTEMPTS) return { action: 'give_up' };
+  const closes = sync && sync.occurrenceClosesAt ? new Date(sync.occurrenceClosesAt).getTime() : null;
+  if (closes != null && now.getTime() >= closes) return { action: 'give_up' };
+  const completed = new Date(execution.completedAt || execution.updatedAt || now).getTime();
+  const earliest = completed + RATE_LIMIT_WAIT_MS[Math.min(attempts - 1, RATE_LIMIT_WAIT_MS.length - 1)];
+  if (now.getTime() < earliest) {
+    return { action: 'wait', message: 'The provider is rate limiting new runs. The same collection tries again shortly. Nothing was charged.' };
+  }
+  return { action: 'retry' };
+}
 
 function failure(code, message, extra) {
   return { ok: false, code, message, ...extra };
@@ -38,10 +60,6 @@ function contentLimit(policy) {
   return Math.min(value, 5);
 }
 
-function providerName(platform) {
-  return platform === 'instagram' ? 'instagram-data-api/instagram-scraper' : 'youtube-data-api-v3';
-}
-
 function contentIdentity(item) {
   const field = item && item.platformContentId;
   if (!field) return null;
@@ -54,19 +72,6 @@ async function knownContentIds(accountId) {
   if (links.length === 0) return new Set();
   const rows = await UgcContent.find({ _id: { $in: links.map((link) => link.contentId) } }).select('platformContentId').lean();
   return new Set(rows.map((row) => row.platformContentId));
-}
-
-async function openUnknownCharge(accountId) {
-  return UgcProviderExecution.findOne({
-    accountId,
-    status: { $in: ['failed', 'cancelled', 'timed_out', 'ambiguous_submission'] },
-    chargeState: 'unknown',
-    budgetStatus: { $in: ['reserved', 'unsettled'] },
-  }).lean();
-}
-
-async function spendingBlocked(provider) {
-  return UgcBudgetDay.findOne({ provider, spendingRestricted: true }).lean();
 }
 
 async function claimSync(input) {
@@ -231,18 +236,19 @@ async function runSynchronization(input) {
   const accountId = input.accountId;
   const active = await UgcSynchronization.findOne({ accountId, status: { $in: ACTIVE_SYNC_STATUSES } }).lean();
   const eligible = await loadEligibleAccount(accountId);
-  const policy = await UgcSyncPolicy.findOne({ accountId }).lean();
+  let policy = await UgcSyncPolicy.findOne({ accountId }).lean();
+  // An administrator can refresh any verified account by hand. The policy only decides what runs automatically,
+  // so an account without one gets a disabled policy that keeps its history and cooldown.
+  if (!policy && input.intent === 'manual' && eligible.ok) {
+    const { ensureDisabledPolicy } = require('./policy');
+    const ensured = await ensureDisabledPolicy(accountId);
+    policy = ensured.ok ? ensured.policy : null;
+  }
   if (!active) {
     if (!eligible.ok) return { ok: false, status: 'skipped', code: eligible.code, message: eligible.message };
-    if (!policy || policy.enabled !== true) return failure('synchronization_disabled', 'Synchronization is disabled for this account.');
+    if (!policy || (policy.enabled !== true && input.intent !== 'manual')) return failure('synchronization_disabled', 'Synchronization is disabled for this account.');
     if (input.intent === 'manual' && policy.lastAttemptedAt && now.getTime() < new Date(policy.lastAttemptedAt).getTime() + policy.cooldownMs) {
       return failure('cooldown', 'This account is still inside its synchronization cooldown.');
-    }
-    if (await spendingBlocked(providerName(eligible.account.platform))) {
-      return failure('spending_restricted', 'Spending is restricted for this provider.');
-    }
-    if (await openUnknownCharge(accountId) && !input.syncAuthorizationKey) {
-      return failure('unknown_charge', 'An unknown provider charge is still unresolved.');
     }
     const scope = input.scope || 'full';
     if (operationsFor(eligible.account.platform, scope).includes('youtube_uploads') && !policy.uploadsPlaylistId) {
@@ -251,25 +257,9 @@ async function runSynchronization(input) {
   }
   const account = eligible.ok ? eligible.account : await UgcCreatorAccount.findById(accountId).lean();
   if (!account || !policy) return failure('account_unavailable', 'The tracked account does not have a synchronization policy.');
-  let operationPermit = null;
-  let blockNewSubmission = null;
-  if (active && active.intent === 'scheduled' && !input.syncAuthorizationKey) {
-    const binding = await evaluateOperationBinding({ synchronizationId: active._id, now });
-    if (!binding.ok) {
-      if (!active.executionIds || active.executionIds.length === 0) {
-        return { ok: false, code: binding.code, message: binding.message, status: active.status, providerRequests: 0 };
-      }
-      blockNewSubmission = binding.code;
-    } else {
-      operationPermit = { ...binding.permit, scheduled: true };
-    }
-  } else if (active && !input.syncAuthorizationKey && await openUnknownCharge(account._id)) {
-    const binding = await evaluateOperationBinding({ synchronizationId: active._id, now });
-    if (!binding.ok) {
-      return { ok: false, code: binding.code, message: binding.message, status: active.status, providerRequests: 0 };
-    }
-    operationPermit = binding.permit;
-  }
+  // Permanent automation: no authorization binding, no exposure allowance, no unknown-charge or spending block.
+  // What still protects the provider is one active synchronization per account, one execution per operation, and
+  // an ambiguous submission that stays quarantined until it is reconciled.
   const scope = active ? active.scope : (input.scope || 'full');
   const claim = await claimSync({
     accountId: account._id,
@@ -284,9 +274,7 @@ async function runSynchronization(input) {
   });
   if (!claim.ok) return claim;
   if (!claim.resumed) await UgcSyncPolicy.updateOne({ _id: policy._id }, { $set: { lastAttemptedAt: now } });
-  const unresolved = await openUnknownCharge(account._id);
-  const exposurePermitted = !unresolved || Boolean(input.syncAuthorizationKey) || Boolean(operationPermit && operationPermit.exposureAccepted);
-  const allowSubmit = eligible.ok && policy.enabled === true && !(await spendingBlocked(providerName(account.platform))) && exposurePermitted;
+  const allowSubmit = eligible.ok && (policy.enabled === true || input.intent === 'manual' || claim.resumed === true);
   try {
     return await executeClaim(claim.synchronization, {
       ...input,
@@ -295,8 +283,6 @@ async function runSynchronization(input) {
       policy,
       scope,
       allowSubmit,
-      operationPermit,
-      blockNewSubmission,
       resumed: claim.resumed,
     });
   } catch (err) {
@@ -345,7 +331,22 @@ async function executeClaim(sync, input) {
       );
       return failure('invocation_budget', 'The synchronization invocation budget ended before another operation.', { status: 'awaiting_provider' });
     }
-    let execution = await UgcProviderExecution.findOne({ idempotencyKey: `${sync._id}:${operation}` }).lean();
+    const baseKey = `${sync._id}:${operation}`;
+    const attempts = await findAttempts(baseKey);
+    let execution = attempts.length ? attempts[attempts.length - 1] : null;
+    let attemptNumber = 0;
+    if (execution && !input.syncAuthorizationKey && isRateLimitedRejection(execution)) {
+      // The provider answered 429 and created nothing, so nothing was charged. The same occurrence tries again
+      // after a short wait, inside its window, a bounded number of times, with a new execution key each time.
+      const retry = retryDecision(execution, attempts.length, sync, input.now);
+      if (retry.action === 'wait') {
+        return releaseClaim(sync, 'rate_limited', retry.message, 'awaiting_provider');
+      }
+      if (retry.action === 'retry') {
+        execution = null;
+        attemptNumber = attempts.length;
+      }
+    }
     if (!execution) {
       if (input.policy && input.policy.paused === true) {
         return releaseClaim(
@@ -355,35 +356,9 @@ async function executeClaim(sync, input) {
           (sync.executionIds || []).length ? 'awaiting_provider' : 'pending'
         );
       }
-      if (input.blockNewSubmission) {
-        return releaseClaim(
-          sync,
-          input.blockNewSubmission,
-          'A new provider run was not submitted.',
-          (sync.executionIds || []).length ? 'awaiting_provider' : 'pending'
-        );
-      }
       if (!input.allowSubmit) {
         outcomes.push({ operation, ok: false, code: 'submission_blocked' });
         break;
-      }
-      if (input.operationPermit && (input.operationPermit.exposureAccepted || input.operationPermit.scheduled === true)) {
-        const fresh = typeof input.rereadPreflight === 'function' ? await input.rereadPreflight() : null;
-        const snapshot = fresh && fresh.snapshot ? fresh.snapshot : null;
-        const cap = operation === 'instagram_profile' ? input.operationPermit.profileCapUsd : operation === 'instagram_content' ? input.operationPermit.contentCapUsd : 0;
-        let preflight = failure('preflight_failed', 'The provider preflight could not be read.');
-        if (snapshot && input.operationPermit.exposureAccepted) {
-          preflight = await assertStagePreflight(input.operationPermit, snapshot, cap, input.now);
-        } else if (snapshot && verifyProviderPreflight(snapshot).ok) {
-          preflight = await assertCumulativeAllowance(input.operationPermit);
-        }
-        if (!preflight.ok) {
-          if (outcomes.length === 0 && (sync.executionIds || []).length === 0) {
-            return releaseClaim(sync, preflight.code, preflight.message, 'pending');
-          }
-          return releaseClaim(sync, preflight.code, preflight.message, 'awaiting_provider');
-        }
-        input.preflight = snapshot;
       }
       if (operation === 'instagram_content' && input.syncAuthorizationKey && typeof input.rereadPreflight === 'function') {
         const fresh = await input.rereadPreflight();
@@ -393,22 +368,20 @@ async function executeClaim(sync, input) {
         }
         input.preflight = fresh.snapshot;
       }
+      const unrestricted = !input.syncAuthorizationKey;
       const capped = operation === 'instagram_profile' ? 0.1 : operation === 'instagram_content' ? 0.4 : 0;
       const created = await input.engine.createExecution({
         creatorId: input.account.creatorId,
         accountId: input.account._id,
         operation,
-        idempotencyKey: `${sync._id}:${operation}`,
-        maxApprovedUsd: capped,
-        resultsLimit: operation === 'instagram_content'
-          ? (input.operationPermit ? input.operationPermit.maxContentItems : contentLimit(input.policy))
-          : undefined,
+        idempotencyKey: keyForAttempt(baseKey, attemptNumber),
+        ...(unrestricted ? { unrestricted: true } : { maxApprovedUsd: capped }),
+        resultsLimit: operation === 'instagram_content' ? contentLimit(input.policy) : undefined,
         maxResults: operation.startsWith('youtube') ? contentLimit(input.policy) : undefined,
         uploadsPlaylistId: operation === 'youtube_uploads' ? input.policy.uploadsPlaylistId : undefined,
         trackedAccountId: input.account.platformAccountId,
         actorId: input.actorId,
         syncAuthorizationKey: input.syncAuthorizationKey,
-        operationPermit: input.operationPermit,
         preflight: input.preflight,
       });
       if (!created.ok) {
@@ -441,8 +414,19 @@ async function executeClaim(sync, input) {
       throw Object.assign(new Error('Synchronization stopped before ingestion.'), { code: 'interrupted', step: 'provider' });
     }
     if (!execution || execution.status !== 'succeeded') {
+      if (!input.syncAuthorizationKey && isRateLimitedRejection(execution)) {
+        const total = (await findAttempts(baseKey)).length;
+        if (retryDecision(execution, total, sync, input.now).action !== 'give_up') {
+          return releaseClaim(
+            sync,
+            'rate_limited',
+            'The provider is rate limiting new runs. The same collection tries again shortly. Nothing was charged.',
+            'awaiting_provider'
+          );
+        }
+      }
       outcomes.push({ operation, ok: false, code: execution ? execution.status : 'missing_execution' });
-      if ((execution && execution.chargeState === 'unknown') || input.syncAuthorizationKey || input.operationPermit) break;
+      if ((execution && execution.chargeState === 'unknown') || input.syncAuthorizationKey) break;
       continue;
     }
     await UgcSynchronization.updateOne({ _id: sync._id, claimToken: sync.claimToken }, { $set: { status: 'awaiting_ingestion' } });

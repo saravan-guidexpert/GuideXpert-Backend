@@ -108,7 +108,6 @@ const ROUTES = [
   ['POST', `/influencers/${ID}/historical/approve`],
   ['POST', `/influencers/${ID}/historical/cancel`],
   ['POST', `/influencers/${ID}/collection-mode`],
-  ['GET', '/influencers/budget'],
 ];
 
 const EXECUTION_ROUTES = ROUTES.filter(([method, route]) => method === 'POST' && route.startsWith('/operations/accounts/'));
