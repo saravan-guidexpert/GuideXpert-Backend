@@ -1,22 +1,10 @@
 const FdpTeacherAttendance = require('../models/FdpTeacherAttendance');
 const { FDP_TEACHING_SUBJECTS } = FdpTeacherAttendance;
 const { ADMIN_LIST_MAX_LIMIT } = require('../constants/listPagination');
+const { str, normalizeMobile, buildDateRange, buildSearchQuery } = require('../utils/fdpFormHelpers');
 
 /** A repeat submission from the same number inside this window is treated as an accidental double-submit. */
 const DUPLICATE_WINDOW_MS = 5 * 60 * 1000;
-
-const str = (v) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ') : '');
-
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function normalizeMobile(value) {
-  let digits = String(value || '').replace(/\D/g, '');
-  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
-  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
-  return digits;
-}
 
 function validate(body) {
   const name = str(body.name);
@@ -67,29 +55,6 @@ exports.submitFdpTeacherAttendance = async (req, res) => {
   }
 };
 
-const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-
-/** `from` / `to` are YYYY-MM-DD calendar days in IST, so day boundaries don't shift with the server timezone. */
-function buildDateRange(from, to) {
-  const range = {};
-  if (typeof from === 'string' && DATE_ONLY.test(from)) {
-    const start = new Date(`${from}T00:00:00.000+05:30`);
-    if (!Number.isNaN(start.getTime())) range.$gte = start;
-  }
-  if (typeof to === 'string' && DATE_ONLY.test(to)) {
-    const end = new Date(`${to}T23:59:59.999+05:30`);
-    if (!Number.isNaN(end.getTime())) range.$lte = end;
-  }
-  return Object.keys(range).length ? range : null;
-}
-
-function buildSearchQuery(q) {
-  const term = str(q);
-  if (!term) return null;
-  const rx = { $regex: escapeRegex(term), $options: 'i' };
-  return { $or: [{ name: rx }, { mobileNumber: rx }, { schoolOrCollege: rx }, { city: rx }] };
-}
-
 function mapRow(r) {
   return {
     id: r._id,
@@ -113,7 +78,7 @@ exports.getFdpTeacherAttendance = async (req, res) => {
     if (dateRange) match.submittedAt = dateRange;
     const subject = str(req.query.subject);
     if (subject && FDP_TEACHING_SUBJECTS.includes(subject)) match.teachingSubject = subject;
-    const search = buildSearchQuery(req.query.q);
+    const search = buildSearchQuery(req.query.q, ['name', 'mobileNumber', 'schoolOrCollege', 'city']);
     if (search) Object.assign(match, search);
 
     const uniqueByMobile = String(req.query.uniqueByMobile || '').toLowerCase() === 'true';
