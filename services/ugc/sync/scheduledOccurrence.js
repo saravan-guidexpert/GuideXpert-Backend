@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const UgcOperationRequest = require('../../../models/UgcOperationRequest');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
+const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
 const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { authorizePolicy, loadEligibleAccount } = require('./policy');
@@ -210,7 +211,7 @@ async function reserveDueOccurrences(input = {}) {
 
 // Automatic collection always follows the 06:00 and 16:00 IST windows. The only choices are on or off, paused or
 // not, and how many latest posts to refresh (1 to 5). There is no authorization to match and no cadence to buy.
-async function updateAutomaticSchedule(accountId, patch = {}, actorId) {
+async function updateAutomaticSchedule(accountId, patch = {}, actorId, options = {}) {
   if (patch && (patch.budget || patch.authorization || patch.spendingLimit || patch.preflight)) {
     return failure('ignored_client_budget', 'Schedule controls do not accept financial evidence from the browser.');
   }
@@ -246,7 +247,7 @@ async function updateAutomaticSchedule(accountId, patch = {}, actorId) {
   const paused = patch.paused === true;
   const policy = await UgcSyncPolicy.findOneAndUpdate(
     { accountId },
-    { $set: { paused, pauseReason: paused ? 'paused_by_administrator' : null } },
+    { $set: { paused, pauseReason: paused ? 'paused_by_administrator' : null, preferenceSource: options.source === 'default' ? 'default' : 'administrator' } },
     { new: true }
   ).lean();
   return {
@@ -261,17 +262,59 @@ async function updateAutomaticSchedule(accountId, patch = {}, actorId) {
   };
 }
 
+// A policy written by the legacy registration wizard (it always saved enabled:false with a cadence) carries no
+// marker. It counts as a legacy default only when nothing shows a person chose it: it is off, not paused, was
+// never edited after it was created, and the automation audit has no change for this account.
+const LEGACY_DEFAULT_WINDOW_MS = 5000;
+
+async function hasAdministratorAuditEntry(accountId) {
+  const Settings = require('../../../models/UgcAutomationSettings');
+  const doc = await Settings.findOne({ key: 'global' }).select('audit').lean();
+  const id = String(accountId);
+  return Boolean(doc && Array.isArray(doc.audit) && doc.audit.some((entry) => (
+    entry && entry.action === 'account_sync_changed' && entry.after && String(entry.after.accountId) === id
+  )));
+}
+
+async function isLegacyDefaultPolicy(policy) {
+  if (!policy) return true;
+  if (policy.paused === true || policy.enabled === true) return false;
+  if (policy.preferenceSource === 'administrator') return false;
+  if (policy.preferenceSource === 'default') return true;
+  if (!policy.cadence) return true;
+  const created = policy.createdAt ? new Date(policy.createdAt).getTime() : NaN;
+  const updated = policy.updatedAt ? new Date(policy.updatedAt).getTime() : NaN;
+  if (!Number.isFinite(created) || !Number.isFinite(updated) || updated - created > LEGACY_DEFAULT_WINDOW_MS) return false;
+  return !(await hasAdministratorAuditEntry(policy.accountId));
+}
+
 /**
- * A verified influencer is collected automatically unless an administrator chose otherwise. This turns the
- * policy on only when the account has no policy yet, or has one that was never configured (no cadence). A choice
- * the administrator made, on or off, is never overwritten.
+ * A verified, active influencer is collected automatically unless an administrator chose otherwise. This turns the
+ * policy on when the account has no policy yet, or has one that was only ever a default (see isLegacyDefaultPolicy).
+ * An explicit decision, on or off, and every pause are kept. Archived, unverified and inactive accounts are refused
+ * by the eligibility check inside updateAutomaticSchedule and are never enabled.
  */
 async function enableDefaultAutomaticSync(accountId, actorId) {
   const existing = await UgcSyncPolicy.findOne({ accountId }).lean();
-  if (existing && (existing.cadence || existing.enabled === true || existing.paused === true)) {
+  if (existing && !(await isLegacyDefaultPolicy(existing))) {
     return { ok: true, changed: false, code: 'administrator_choice_kept', policy: existing, providerRequests: 0 };
   }
-  const saved = await updateAutomaticSchedule(accountId, { enabled: true, cadence: 'twice_daily_ist', paused: false, maxContentItems: 5 }, actorId);
+  const account = await UgcCreatorAccount.findById(accountId).select('onboardingStage').lean();
+  if (account && ['archived', 'paused'].includes(account.onboardingStage)) {
+    return { ok: true, changed: false, code: 'account_not_active', providerRequests: 0 };
+  }
+  const saved = await updateAutomaticSchedule(accountId, { enabled: true, cadence: 'twice_daily_ist', paused: false, maxContentItems: 5 }, actorId, { source: 'default' });
+  if (saved.ok) {
+    try {
+      await require('../automation/settings').recordAudit(
+        'default_sync_enabled',
+        { accountId: String(accountId), legacyDefault: Boolean(existing) },
+        { actorId: actorId ? String(actorId) : 'system', note: 'Verified account collected at 06:00 and 16:00 IST by default.' }
+      );
+    } catch {
+      // The audit line is informational. The preference is already saved.
+    }
+  }
   return { ...saved, changed: saved.ok === true };
 }
 

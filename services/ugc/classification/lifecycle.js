@@ -19,6 +19,14 @@ const CONFIDENCE_REVIEW_THRESHOLD = 0.85;
 const MAX_ATTEMPTS = 1;
 const DEFAULT_LEASE_MS = 30 * 1000;
 
+// Names only (never values from the model text): which coverage flags the model turned on that were not supplied.
+function overclaimedCoverageFlags(payload, evidence) {
+  const claimed = payload && payload.evidenceCoverage && typeof payload.evidenceCoverage === 'object' ? payload.evidenceCoverage : null;
+  if (!claimed || !evidence) return [];
+  const supplied = suppliedCoverage(evidence);
+  return ['caption', 'frames', 'slides', 'transcript', 'audio'].filter((key) => claimed[key] === true && supplied[key] !== true);
+}
+
 function failure(code, message) {
   return { ok: false, code, message };
 }
@@ -757,6 +765,7 @@ async function processAttempt(attempt, evidence, options = {}) {
         outputState: result.outputState || null,
         keys: payload ? Object.keys(payload).slice(0, 40) : [],
         rejectedValues: rejectedEnumValues(payload, evidence),
+        overclaimedCoverage: overclaimedCoverageFlags(payload, evidence),
         missingEvidenceType: payload.missingEvidence == null ? 'absent' : Array.isArray(payload.missingEvidence) ? 'array' : typeof payload.missingEvidence,
         blankMissingEvidenceRemoved: Array.isArray(result.output && result.output.missingEvidence)
           && Array.isArray(payload.missingEvidence)
