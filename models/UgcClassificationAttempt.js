@@ -51,6 +51,11 @@ const ugcClassificationAttemptSchema = new mongoose.Schema({
   provider: { type: String, default: null, maxlength: 20 },
   modelCalled: { type: Boolean, default: null },
   failureReason: { type: String, default: null, maxlength: 80 },
+  // Historical queue pacing: a post that fails is retried later, so it cannot hold up the posts behind it.
+  queueAttempts: { type: Number, default: 0, min: 0 },
+  queueLastCode: { type: String, default: null, maxlength: 80 },
+  queueLastAt: { type: Date, default: null },
+  queueNextAt: { type: Date, default: null },
   // reported: provider returned usage. unreported: paid submission, no usage returned. not_submitted / not_applicable.
   usageState: { type: String, default: null, maxlength: 20 },
   // none | confirmed_usage (provider-reported usage at verified rates, not an invoice) | unknown (unresolved exposure)
