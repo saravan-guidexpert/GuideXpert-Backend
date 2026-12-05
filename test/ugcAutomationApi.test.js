@@ -238,6 +238,19 @@ describe('permanent automation API', { timeout: 120000 }, () => {
       assert.equal(settings.body.audit[0].after.accountId, String(account._id));
     });
 
+    test('the influencer directory reports an account as paused, enabled or off', async () => {
+      const { listInfluencers } = require('../services/ugc/onboarding/registration');
+      const account = await verifiedAccount();
+      const stateOf = async () => (await listInfluencers({})).influencers.find((row) => row.id === String(account._id)).automaticSynchronization;
+      assert.equal(await stateOf(), 'disabled');
+      await request('PUT', `/automation/accounts/${account._id}`, manager, { enabled: true });
+      assert.equal(await stateOf(), 'enabled');
+      await request('PUT', `/automation/accounts/${account._id}`, manager, { paused: true });
+      assert.equal(await stateOf(), 'paused');
+      await request('PUT', `/automation/accounts/${account._id}`, manager, { paused: false });
+      assert.equal(await stateOf(), 'enabled');
+    });
+
     test('refuses an unverified or missing account, bad input, and a viewer', async () => {
       const account = await verifiedAccount();
       await UgcCreatorAccount.updateOne({ _id: account._id }, { $set: { identityStatus: 'unverified' } });
