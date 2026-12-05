@@ -12,10 +12,14 @@
  * Version 3 turns the legacy budget_blocked classification attempts into ordinary queued posts and records where each
  * queued post came from. No attempt that reached a provider (submission started or ambiguous) is touched.
  *
+ * Version 4 turns automatic sync on for verified, active influencers whose policy is only a legacy registration
+ * default (saved off by the old wizard, never edited, no administrator audit entry). An explicit administrator
+ * choice and every pause are kept, and archived, unverified and inactive accounts are never enabled.
+ *
  * It runs lazily from the dispatcher, so no terminal script or manual step is needed.
  */
 
-const MIGRATION_VERSION = 3;
+const MIGRATION_VERSION = 4;
 
 async function ensurePermanentAutomation(options = {}) {
   const env = options.env || process.env;
@@ -97,7 +101,8 @@ async function ensurePermanentAutomation(options = {}) {
     return { ok: false, migrated: false, code: 'queue_normalize_failed' };
   }
 
-  // Verified, active influencers that no administrator ever configured are collected automatically.
+  // Verified, active influencers that no administrator ever configured (including legacy registration defaults)
+  // are collected automatically. enableDefaultAutomaticSync keeps explicit choices and pauses.
   let defaulted = 0;
   try {
     const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');

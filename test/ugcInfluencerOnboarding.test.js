@@ -225,6 +225,70 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     assert.equal(kept.paused, true);
   });
 
+  test('the legacy wizard default is enabled on verification, while an explicit choice before or after verification is kept', async () => {
+    const { enableDefaultAutomaticSync } = require('../services/ugc/sync/scheduledOccurrence');
+    const accountFor = async (handle) => {
+      const row = await registerInfluencer(operator._id, { identity: handle, displayName: handle });
+      return { id: row.account.id, creatorId: (await UgcCreatorAccount.findById(row.account.id).lean()).creatorId };
+    };
+    // The old wizard saved off with a cadence and no marker right after registration.
+    const legacy = await accountFor('legacy.wizard');
+    await UgcSyncPolicy.create({ accountId: legacy.id, creatorId: legacy.creatorId, platform: 'instagram', enabled: false, cadence: 'twice_daily_ist' });
+    // The new wizard states an explicit off before verification.
+    const decided = await accountFor('decided.off');
+    const saved = await configureSchedule(operator._id, decided.id, { cadence: 'twice_daily_ist', enabled: false });
+    assert.equal(saved.ok, true);
+    assert.equal((await UgcSyncPolicy.findOne({ accountId: decided.id }).lean()).preferenceSource, 'administrator');
+    // A default saved before verification (no explicit choice) is enabled when the account verifies.
+    const unspecified = await accountFor('unspecified.pref');
+    await configureSchedule(operator._id, unspecified.id, { cadence: 'twice_daily_ist' });
+    assert.equal((await UgcSyncPolicy.findOne({ accountId: unspecified.id }).lean()).preferenceSource, 'default');
+    // An administrator turns off after verification.
+    const later = await accountFor('later.off');
+    await applyVerifiedIdentity(operator._id, later.id, { platformAccountId: '17841405822100201', username: 'later.off' });
+    assert.equal((await UgcSyncPolicy.findOne({ accountId: later.id }).lean()).enabled, true);
+    const off = await configureSchedule(operator._id, later.id, { cadence: 'twice_daily_ist', enabled: false });
+    assert.equal(off.ok, true);
+
+    let n = 0;
+    for (const row of [legacy, decided, unspecified]) {
+      n += 1;
+      await applyVerifiedIdentity(operator._id, row.id, { platformAccountId: `1784140582210030${n}`, username: `pref${n}` });
+    }
+    const enabledOf = async (row) => (await UgcSyncPolicy.findOne({ accountId: row.id }).lean());
+    const legacyPolicy = await enabledOf(legacy);
+    assert.equal(legacyPolicy.enabled, true);
+    assert.equal(legacyPolicy.preferenceSource, 'default');
+    assert.ok(legacyPolicy.nextEligibleAt instanceof Date);
+    assert.equal((await enabledOf(unspecified)).enabled, true);
+    assert.equal((await enabledOf(decided)).enabled, false, 'an explicit off before verification is kept');
+    assert.equal((await enabledOf(later)).enabled, false, 'an explicit off after verification is kept');
+    const again = await enableDefaultAutomaticSync(later.id, null);
+    assert.equal(again.changed, false);
+    assert.equal(again.code, 'administrator_choice_kept');
+    assert.equal(providerCalls, 0);
+  });
+
+  test('a default never enables an archived, unverified or inactive account', async () => {
+    const { enableDefaultAutomaticSync } = require('../services/ugc/sync/scheduledOccurrence');
+    const unverified = await registerInfluencer(operator._id, { identity: 'never.verified', displayName: 'NV' });
+    assert.equal((await enableDefaultAutomaticSync(unverified.account.id, null)).ok, false);
+
+    const archivedRow = await registerInfluencer(operator._id, { identity: 'archived.one', displayName: 'AR' });
+    await applyVerifiedIdentity(operator._id, archivedRow.account.id, { platformAccountId: '17841405822100401', username: 'archived.one' });
+    await UgcSyncPolicy.updateOne({ accountId: archivedRow.account.id }, { $set: { enabled: false, preferenceSource: 'default' } });
+    await UgcCreatorAccount.updateOne({ _id: archivedRow.account.id }, { $set: { onboardingStage: 'archived' } });
+    const archived = await enableDefaultAutomaticSync(archivedRow.account.id, null);
+    assert.equal(archived.changed, false);
+
+    const inactiveRow = await registerInfluencer(operator._id, { identity: 'inactive.one', displayName: 'IN' });
+    await applyVerifiedIdentity(operator._id, inactiveRow.account.id, { platformAccountId: '17841405822100402', username: 'inactive.one' });
+    await UgcSyncPolicy.updateOne({ accountId: inactiveRow.account.id }, { $set: { enabled: false, preferenceSource: 'default' } });
+    await UgcCreatorAccount.updateOne({ _id: inactiveRow.account.id }, { $set: { status: 'archived' } });
+    assert.equal((await enableDefaultAutomaticSync(inactiveRow.account.id, null)).changed, false);
+    assert.equal(await UgcSyncPolicy.countDocuments({ accountId: { $in: [archivedRow.account.id, inactiveRow.account.id] }, enabled: true }), 0);
+  });
+
   test('verification persists the platform id and refuses a conflicting account', async () => {
     const created = await registerInfluencer(operator._id, { identity: 'alpha.creator', displayName: 'Alpha' });
     const prepared = await prepareVerification(operator._id, created.account.id, { persist: false });

@@ -23,7 +23,9 @@ async function configureSchedule(actorId, accountId, input = {}) {
     if (input.enabled === true && input.paused !== true) {
       return failure('identity_unverified', 'An unverified influencer cannot be scheduled.');
     }
-    return saveDisabledPreference(account, cadence);
+    // An explicit off (or manual only) is an administrator's decision. Anything else before verification is a default.
+    const decided = input.enabled === false || cadence === 'manual_only';
+    return saveDisabledPreference(account, cadence, decided ? 'administrator' : 'default');
   }
   const paused = input.paused === true;
   const enabled = input.enabled === true && !paused && cadence !== 'manual_only';
@@ -51,7 +53,7 @@ async function configureSchedule(actorId, accountId, input = {}) {
   };
 }
 
-async function saveDisabledPreference(account, cadence) {
+async function saveDisabledPreference(account, cadence, source) {
   const saved = await authorizePolicy(account._id, {
     enabled: false,
     cadence,
@@ -61,7 +63,7 @@ async function saveDisabledPreference(account, cadence) {
   if (!saved.ok) return { ...saved, providerRequests: 0 };
   const policy = await UgcSyncPolicy.findOneAndUpdate(
     { accountId: account._id },
-    { $set: { paused: false, pauseReason: null, enabled: false, nextEligibleAt: null } },
+    { $set: { paused: false, pauseReason: null, enabled: false, nextEligibleAt: null, preferenceSource: source } },
     { new: true }
   ).lean();
   return {

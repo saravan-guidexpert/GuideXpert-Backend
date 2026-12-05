@@ -33,7 +33,7 @@ describe('permanent unrestricted automation foundation', () => {
   });
 
   beforeEach(async () => {
-    await Promise.all([Settings.deleteMany({}), UgcBudgetDay.deleteMany({}), UgcSyncPolicy.deleteMany({})]);
+    await Promise.all([Settings.deleteMany({}), UgcBudgetDay.deleteMany({}), UgcSyncPolicy.deleteMany({}), require('../models/UgcCreatorAccount').collection.deleteMany({}), require('../models/UgcCreator').collection.deleteMany({})]);
   });
 
   describe('mode', () => {
@@ -198,6 +198,49 @@ describe('permanent unrestricted automation foundation', () => {
       assert.equal(second.code, 'already_migrated');
       assert.equal(await Settings.countDocuments(), 1);
       assert.equal((await Settings.findOne({ key: 'global' }).lean()).audit.length, 1);
+    });
+
+    test('version 4 enables legacy registration defaults on verified active accounts only, and keeps every explicit choice', async () => {
+      const UgcCreator = require('../models/UgcCreator');
+      const UgcCreatorAccount = require('../models/UgcCreatorAccount');
+      const now = new Date('2026-12-05T03:00:00.000Z');
+      const make = () => new mongoose.Types.ObjectId();
+      const seed = async (name, account, policy) => {
+        const creatorId = make();
+        const accountId = make();
+        await UgcCreator.collection.insertOne({ _id: creatorId, displayName: name, status: 'active' });
+        await UgcCreatorAccount.collection.insertOne({
+          _id: accountId, creatorId, platform: 'instagram', handle: name, status: 'active', identityStatus: 'verified',
+          platformAccountId: `id-${name}`, normalizedAccountKey: `key-${name}`, onboardingStage: 'active', ...account,
+        });
+        const [row] = await UgcSyncPolicy.create([{ accountId, creatorId, platform: 'instagram', enabled: false, cadence: 'twice_daily_ist', maxContentItems: 5, ...policy }]);
+        return { accountId, policyId: row._id };
+      };
+      const legacy = await seed('legacy', {}, {});
+      const adminOff = await seed('adminoff', {}, { preferenceSource: 'administrator' });
+      const paused = await seed('paused', {}, { paused: true, pauseReason: 'paused_by_administrator' });
+      const edited = await seed('edited', {}, {});
+      await UgcSyncPolicy.collection.updateOne({ _id: edited.policyId }, { $set: { updatedAt: new Date(Date.now() + 60000) } });
+      const audited = await seed('audited', {}, {});
+      await automation.recordAudit('account_sync_changed', { accountId: String(audited.accountId), enabled: false, paused: false }, { actorId: 'a1' });
+      const archived = await seed('archived', { onboardingStage: 'archived' }, {});
+      const unverified = await seed('unverified', { identityStatus: 'unverified' }, {});
+      const inactive = await seed('inactive', { status: 'archived' }, {});
+
+      const first = await ensurePermanentAutomation({ env, now });
+      assert.equal(first.migrated, true);
+      const read = async (row) => UgcSyncPolicy.findById(row.policyId).lean();
+      const enabled = await read(legacy);
+      assert.equal(enabled.enabled, true);
+      assert.equal(enabled.preferenceSource, 'default');
+      assert.ok(enabled.nextEligibleAt instanceof Date);
+      for (const kept of [adminOff, paused, edited, audited, archived, unverified, inactive]) {
+        assert.equal((await read(kept)).enabled, false);
+      }
+      assert.equal((await read(paused)).paused, true);
+      const second = await ensurePermanentAutomation({ env, now });
+      assert.equal(second.code, 'already_migrated');
+      assert.equal((await read(legacy)).enabled, true);
     });
 
     test('moves every enabled recurring policy onto the two daily windows and keeps earlier historical collections classified', async () => {

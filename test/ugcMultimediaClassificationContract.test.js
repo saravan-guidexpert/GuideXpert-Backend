@@ -231,6 +231,23 @@ describe('evidenceTypes contract (prompt, strict schema, validator agree)', () =
     assert.ok(validateClassification(baseOutput(evidence, { evidenceTypes: 'caption' }), evidence).errors.includes('evidence_types'));
   });
 
+  test('a single image is a slide: the request states the exact coverage flags and a frames claim is still rejected', () => {
+    const image = buildEvidence({ platform: 'instagram', platformContentId: 'img1', caption: 'A study desk setup', images: ['slide:0'], contentFormat: 'image', source: 't' }).evidence;
+    const userText = buildResponsesRequest(image).input[1].content;
+    assert.match(userText, /evidenceCoverage flags to report \(copy exactly\): caption=true, frames=false, slides=true, transcript=false, audio=false\./);
+    assert.match(SYSTEM_PROMPT, /single image or a carousel image is a slide/);
+    assert.match(SYSTEM_PROMPT, /frames means sampled video frames only/);
+    // Validation is not relaxed: claiming frames for an image-only post is still unsupported coverage.
+    const claimsFrames = validateClassification(baseOutput(image, {
+      evidenceCoverage: { caption: true, frames: true, slides: false, transcript: false, audio: false, note: null },
+    }), image);
+    assert.ok(claimsFrames.errors.includes('evidence_coverage_unsupported'));
+    const claimsSlides = validateClassification(baseOutput(image, {
+      evidenceCoverage: { caption: true, frames: false, slides: true, transcript: false, audio: false, note: null },
+    }), image);
+    assert.equal(claimsSlides.errors.includes('evidence_coverage_unsupported'), false);
+  });
+
   test('multimodal request labels every attached image with the evidence id it may cite', () => {
     const evidence = reelEvidence();
     const request = buildMultimodalResponsesRequest(evidence, [
@@ -625,6 +642,17 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
       entry: await SpendEntry.findOne({ platformContentId }).lean(),
     };
   }
+
+  test('an over-claimed coverage flag is recorded by name only, is not retried and is still rejected', async () => {
+    const outcome = await run({
+      transcription: { status: 200, body: { text: '' } },
+      openai: (request) => modelReply(request, { evidenceCoverage: { caption: true, frames: true, slides: false, transcript: false, audio: true, note: 'x' } }),
+    });
+    assert.equal(calls.openai, 1);
+    assert.equal(outcome.result.code, 'invalid_model_response');
+    assert.equal(outcome.attempt.invalidResponseSummary.validationErrors.includes('evidence_coverage_unsupported'), true);
+    assert.deepEqual(outcome.attempt.invalidResponseSummary.overclaimedCoverage, ['audio']);
+  });
 
   test('original failure class: invalid evidenceTypes still records usage, spend, and the real model', async () => {
     const outcome = await run({

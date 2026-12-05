@@ -22,6 +22,9 @@ const ugcSyncPolicySchema = new mongoose.Schema({
   paused: { type: Boolean, default: false },
   pauseReason: { type: String, default: null, maxlength: 120 },
   cadence: { type: String, default: null, maxlength: 40 },
+  // Who set the on/off preference: an administrator's explicit choice, or a default. Only an administrator's
+  // choice is kept when a verified influencer is switched on by default.
+  preferenceSource: { type: String, enum: ['administrator', 'default', null], default: null },
 }, {
   collection: 'ugc_sync_policies',
   timestamps: true,

@@ -13,7 +13,7 @@ const {
 } = require('./taxonomy');
 const { PROMPT_VERSION, SYSTEM_PROMPT } = require('./prompt');
 const { classificationEnabled } = require('./switches');
-const { TEXT_KINDS, AUDIO_KINDS, VISUAL_KINDS, presentItems, allowedEvidenceTypes, presentKinds } = require('./evidence');
+const { TEXT_KINDS, AUDIO_KINDS, VISUAL_KINDS, presentItems, allowedEvidenceTypes, presentKinds, suppliedCoverage } = require('./evidence');
 const { EVIDENCE_TYPE_IDS } = require('./validate');
 
 const path = require('path');
@@ -163,6 +163,10 @@ function suppliedStatusText(evidence, imageCount = 0) {
   const lines = [];
   lines.push(`Allowed evidenceTypes: ${allowedEvidenceTypes(evidence).join(', ') || 'none'}.`);
   lines.push(`Frame or slide images attached: ${imageCount}.`);
+  // The exact evidenceCoverage flags this request supports. A single image or carousel image is a slide, never a
+  // frame. Frames are sampled video frames only. The response must copy these flags and may not turn one on.
+  const coverage = suppliedCoverage(evidence);
+  lines.push(`evidenceCoverage flags to report (copy exactly): ${Object.keys(coverage).map((key) => `${key}=${coverage[key]}`).join(', ')}.`);
   if (kinds.has('transcript')) lines.push('Transcript: supplied.');
   else if (transcription && transcription.state) lines.push(`Transcript: ${TRANSCRIPT_STATUS_TEXT[transcription.state] || 'not supplied'}.`);
   else lines.push('Transcript: not supplied.');
