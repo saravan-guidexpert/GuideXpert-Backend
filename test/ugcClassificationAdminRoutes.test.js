@@ -13,13 +13,11 @@ const mongoose = require('mongoose');
 const Admin = require('../models/Admin');
 const UgcOperatorGrant = require('../models/UgcOperatorGrant');
 const UgcMultimediaAuthorization = require('../models/UgcMultimediaAuthorization');
-const Policy = require('../models/UgcRecurringClassificationPolicy');
+const UgcContent = require('../models/UgcContent');
+const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
 const Entry = require('../models/UgcClassificationSpendEntry');
 const Period = require('../models/UgcClassificationUsagePeriod');
 const BudgetDay = require('../models/UgcBudgetDay');
-const { PROMPT_VERSION } = require('../services/ugc/classification/prompt');
-const { TAXONOMY_VERSION } = require('../services/ugc/classification/taxonomy');
-const svc = require('../services/ugc/media/recurringPolicy');
 const { buildOperationsRouter } = require('../routes/ugcOperationsRoutes');
 
 const SECRET = 'classification-admin-routes-secret';
@@ -46,7 +44,7 @@ describe('classification administration routes', { timeout: 120000 }, () => {
   before(async () => {
     mongo = await MongoMemoryServer.create();
     await mongoose.connect(mongo.getUri(), { dbName: 'ugc_classification_admin_routes_test' });
-    await Promise.all([Policy.createIndexes(), Entry.createIndexes(), Period.createIndexes(), BudgetDay.createIndexes(), UgcOperatorGrant.createIndexes()]);
+    await Promise.all([Entry.createIndexes(), Period.createIndexes(), BudgetDay.createIndexes(), UgcOperatorGrant.createIndexes()]);
     for (const admin of [ugcAdmin, superAdmin, outsider]) admins.set(String(admin._id), admin);
     Admin.findById = (id) => Promise.resolve(admins.get(String(id)) || null);
     savedEnabled = process.env.UGC_ENABLED;
@@ -70,7 +68,7 @@ describe('classification administration routes', { timeout: 120000 }, () => {
 
   beforeEach(async () => {
     await Promise.all([
-      Policy.deleteMany({}), Entry.deleteMany({}), Period.deleteMany({}), BudgetDay.deleteMany({}),
+      Entry.deleteMany({}), UgcContent.deleteMany({}), UgcClassificationAttempt.deleteMany({}), Period.deleteMany({}), BudgetDay.deleteMany({}),
       UgcOperatorGrant.deleteMany({}), UgcMultimediaAuthorization.deleteMany({}),
     ]);
   });
@@ -115,66 +113,77 @@ describe('classification administration routes', { timeout: 120000 }, () => {
     assert.equal((await svc.activatePolicy({ explicitOwnerApproval: true })).ok, true);
   }
 
-  test('status requires administrator access and never executes anything', async () => {
+  test('status requires administrator access, reports unrestricted authority and never executes anything', async () => {
     assert.equal((await request('GET', '/classification-status', null)).status, 401);
     assert.equal((await request('GET', '/classification-status', outsider)).status, 403);
-    await activePolicy();
-    const before = await Policy.findOne({}).lean();
     const response = await request('GET', '/classification-status', ugcAdmin);
     assert.equal(response.status, 200);
-    assert.equal(response.body.automatic.authority, 'recurring');
+    assert.equal(response.body.automatic.authority, 'unrestricted');
     assert.equal(response.body.automatic.aiComparison.runsAutomatically, false);
+    assert.equal(response.body.policy, undefined, 'no recurring policy exists any more');
+    assert.equal(response.body.capacity, undefined, 'no spending capacity exists any more');
     assert.equal(response.body.providerRequests, 0);
-    assert.equal(String((await Policy.findOne({}).lean()).updatedAt), String(before.updatedAt), 'a read changes nothing');
   });
 
   test('amounts are withheld without the financial grant and shown with it', async () => {
-    await activePolicy();
     const plain = await request('GET', '/classification-status', ugcAdmin);
     assert.equal(plain.body.financialsIncluded, false);
     assert.equal(plain.body.expenditure, undefined);
-    assert.equal(plain.body.policy.limits.monthlyCeilingUsd, undefined);
-    assert.equal(typeof plain.body.capacity.authorizedItemsRemaining, 'number');
     assert.equal((await request('GET', '/multimedia-expenditure', ugcAdmin)).status, 403);
     await UgcOperatorGrant.create({ adminId: ugcAdmin._id, permissions: ['view_financials'], issuedBy: superAdmin._id });
     const full = await request('GET', '/classification-status', ugcAdmin);
     assert.equal(full.body.financialsIncluded, true);
-    assert.equal(full.body.expenditure.limits.monthlyCeilingUsd, 1.54);
+    assert.equal(typeof full.body.expenditure.today.totalUsd, 'number');
+    assert.equal(full.body.expenditure.limits, undefined, 'there are no limits to report');
     const expenditure = await request('GET', '/multimedia-expenditure', ugcAdmin);
     assert.equal(expenditure.status, 200);
     assert.equal(expenditure.body.providerRequests, 0);
   });
 
-  test('pause and revoke require an explicit grant and confirmation, and only ever stop spending', async () => {
-    await activePolicy();
-    assert.equal((await request('POST', '/classification-policy/pause', null, { confirm: true })).status, 401);
-    const noGrant = await request('POST', '/classification-policy/pause', ugcAdmin, { confirm: true });
-    assert.equal(noGrant.status, 403);
-    assert.equal((await request('POST', '/classification-policy/pause', superAdmin, { confirm: true })).status, 403, 'section access or super-admin alone is not enough');
-    assert.equal((await Policy.findOne({}).lean()).status, 'active');
+  test('the recurring-policy routes no longer exist', async () => {
     await UgcOperatorGrant.create({ adminId: ugcAdmin._id, permissions: ['manage_classification_policy'], issuedBy: superAdmin._id });
-    assert.equal((await request('POST', '/classification-policy/pause', ugcAdmin, { reason: 'x' })).status, 400, 'confirmation is required');
-    const paused = await request('POST', '/classification-policy/pause', ugcAdmin, { confirm: true, reason: 'checking spend' });
-    assert.equal(paused.status, 200);
-    assert.equal(paused.body.status, 'paused');
-    assert.equal(paused.body.openaiRequests, 0);
-    assert.equal((await svc.assertRecurringAuthorized({})).ok, false);
-    const revoked = await request('POST', '/classification-policy/revoke', ugcAdmin, { confirm: true });
-    assert.equal(revoked.status, 200);
-    assert.equal(revoked.body.status, 'revoked');
-    // Nothing in the HTTP surface can start or resume spending.
-    const again = await request('POST', '/classification-policy/pause', ugcAdmin, { confirm: true });
-    assert.equal(again.status, 409);
-    for (const route of ['/classification-policy/activate', '/classification-policy/resume']) {
-      assert.equal((await request('POST', route, ugcAdmin, { confirm: true })).status, 404, route);
+    for (const route of ['pause', 'revoke', 'activate', 'resume']) {
+      assert.equal((await request('POST', `/classification-policy/${route}`, ugcAdmin, { confirm: true })).status, 404, route);
     }
-    assert.equal((await Policy.findOne({}).lean()).status, 'revoked');
+    assert.equal((await request('GET', '/classification-policy', ugcAdmin)).status, 404);
   });
 
-  test('the dedicated approval grant for multimedia upgrades also permits an emergency stop', async () => {
-    await activePolicy();
-    await UgcOperatorGrant.create({ adminId: ugcAdmin._id, permissions: ['approve_multimedia_upgrade'], issuedBy: superAdmin._id });
-    const paused = await request('POST', '/classification-policy/pause', ugcAdmin, { confirm: true });
-    assert.equal(paused.status, 200);
+  test('the inventory is read-only, categorises every post and starts no request', async () => {
+    assert.equal((await request('GET', '/classification-inventory', null)).status, 401);
+    assert.equal((await request('GET', '/classification-inventory', outsider)).status, 403);
+    const make = async (id, extra) => {
+      const doc = { _id: new mongoose.Types.ObjectId(), platform: 'instagram', platformContentId: id, contentType: 'reel', creatorId: new mongoose.Types.ObjectId(), collectionSource: null, ...extra };
+      await UgcContent.collection.insertOne(doc);
+      return doc;
+    };
+    const fresh = await make('fresh-1');
+    const historical = await make('hist-1', { collectionSource: 'historical_backfill' });
+    const lost = await make('lost-1');
+    const bare = await make('bare-1');
+    await make('story-1', { contentType: 'story' });
+    const attempt = (content, fields) => UgcClassificationAttempt.collection.insertOne({
+      idempotencyKey: `k-${content.platformContentId}`, contentId: content._id, platform: 'instagram', platformContentId: content.platformContentId,
+      evidenceFingerprint: 'f', taxonomyVersion: 't', promptVersion: 'p', modelId: 'm', attemptCount: 0, maxAttempts: 3, ambiguous: false,
+      createdAt: new Date(), updatedAt: new Date(), ...fields,
+    });
+    await attempt(fresh, { status: 'awaiting_evidence', failureReason: 'historical_video_queue', queueSource: 'new_post' });
+    await attempt(historical, { status: 'awaiting_evidence', failureReason: 'historical_video_queue', queueSource: 'historical', queueNextAt: new Date(Date.now() + 3600000), queueLastCode: 'openai_rate_limited' });
+    await attempt(lost, { status: 'skipped', error: { code: 'media_expired' } });
+    const before = await UgcClassificationAttempt.countDocuments({});
+    const response = await request('GET', '/classification-inventory', ugcAdmin);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.providerRequests, 0);
+    assert.equal(response.body.writes, false);
+    const c = response.body.categories;
+    assert.equal(c.queuedMediaRecoverable, 1);
+    assert.equal(c.queuedWaitingForRetry, 1);
+    assert.equal(c.mediaExpired, 1);
+    assert.equal(c.eligibleNotQueued, 1);
+    assert.equal(c.unsupported, 1);
+    assert.equal(response.body.queue.total, 2);
+    assert.equal(response.body.queue.bySource.new_post, 1);
+    assert.equal(response.body.origin.historical.total, 1);
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), before, 'a read changes nothing');
+    assert.ok(bare);
   });
 });

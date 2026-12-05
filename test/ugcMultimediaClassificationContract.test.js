@@ -49,7 +49,8 @@ const {
   activateMultimediaAuthorization,
 } = require('../services/ugc/media');
 const { processSameInvocationMultimedia, buildSettlement, paidSubmissionOccurred } = require('../services/ugc/media/sameInvocation');
-const { reserveMultimediaAuthorization } = require('../services/ugc/media/multimediaAuthorization');
+const ledger = require('../services/ugc/classification/spendLedger');
+const SpendEntry = require('../models/UgcClassificationSpendEntry');
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x00]);
 const MP4 = Buffer.concat([Buffer.alloc(4), Buffer.from('ftypisom'), Buffer.alloc(32)]);
@@ -468,6 +469,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
       UgcContentClassification.createIndexes(),
       UgcClassificationAttempt.createIndexes(),
       UgcMultimediaAuthorization.createIndexes(),
+      SpendEntry.createIndexes(),
       UgcMediaHandoff.createIndexes(),
     ]);
     for (const key of Object.keys(ENV)) saved[key] = process.env[key];
@@ -490,6 +492,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
       UgcContentClassification.deleteMany({}),
       UgcClassificationAttempt.deleteMany({}),
       UgcMultimediaAuthorization.deleteMany({}),
+      SpendEntry.deleteMany({}),
     ]);
     await resetMediaHandoffsForTests();
     await prepareProductionMultimediaAuthorization({ retireLocal: false });
@@ -619,7 +622,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
       leftoverJobs: jobDirectories().length - before,
       classification: await UgcContentClassification.findOne({ contentId, active: true }).lean(),
       attempt: await UgcClassificationAttempt.findOne({ contentId }).lean(),
-      authorization: await UgcMultimediaAuthorization.findOne({ code: 'ugc-production-multimedia-1' }).lean(),
+      entry: await SpendEntry.findOne({ platformContentId }).lean(),
     };
   }
 
@@ -663,12 +666,12 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     assert.equal(outcome.classification.modelOutput.modelId, 'gpt-6-luna');
 
     // Ledger: transcription is an estimate, classification is confirmed usage, nothing unresolved.
-    assert.equal(outcome.authorization.status, 'consumed');
-    assert.equal(outcome.authorization.settlement.transcription.state, 'estimated_upper_bound');
-    assert.equal(outcome.authorization.settlement.transcription.transcriptState, 'received_empty');
-    assert.equal(outcome.authorization.settlement.classification.state, 'confirmed_usage');
-    assert.equal(outcome.authorization.settlement.unresolvedExposureUsd, 0);
-    assert.equal(outcome.authorization.spentUsd, 0.00495);
+    assert.equal(outcome.entry.state, 'settled');
+    assert.equal(outcome.entry.transcription.transcriptState, 'received_empty');
+    assert.equal(outcome.entry.classification.state, 'confirmed_usage');
+    assert.equal(outcome.entry.unresolvedUnits, 0);
+    assert.equal(outcome.entry.confirmedUnits, ledger.toUnits(0.00045));
+    assert.equal(outcome.entry.estimatedUnits, ledger.toUnits(0.0045));
   });
 
   test('the real request carries frames, labels, allowed types, and the empty-transcript status', async () => {
@@ -821,10 +824,10 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     assert.equal(outcome.attempt.usage.usageDerivedCostUsd, null, 'no invented charge');
     assert.equal(outcome.attempt.invalidResponseSummary.outputState, 'invalid_json');
     assert.equal(outcome.classification.modelId, 'gpt-6-luna');
-    assert.equal(outcome.authorization.status, 'consumed');
-    assert.equal(outcome.authorization.settlement.classification.state, 'unknown');
-    assert.ok(outcome.authorization.settlement.unresolvedExposureUsd > 0);
-    assert.equal(outcome.authorization.settlement.confirmedUsd, 0);
+    assert.equal(outcome.entry.state, 'settled');
+    assert.equal(outcome.entry.classification.state, 'unknown');
+    assert.ok(outcome.entry.unresolvedUnits > 0, 'the estimate stays visible as unresolved exposure');
+    assert.equal(outcome.entry.confirmedUnits, 0);
   });
 
   test('an incomplete (truncated) response is classified as such and still accounts for reported usage', async () => {
@@ -857,16 +860,13 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     assert.equal(outcome.attempt.modelCalled, true);
     assert.equal(outcome.attempt.chargeState, 'unknown');
     assert.equal(outcome.attempt.failureReason, 'provider_failure');
-    assert.equal(outcome.authorization.status, 'consumed', 'reservation retained after an ambiguous paid submission');
-    assert.equal(outcome.authorization.remainingQuota, 0);
-    assert.equal(outcome.authorization.settlement.classification.state, 'unknown');
-    assert.ok(outcome.authorization.settlement.unresolvedExposureUsd > 0);
-    assert.equal(outcome.authorization.settlement.transcription.state, 'estimated_upper_bound');
+    assert.equal(outcome.entry.state, 'settled', 'the estimate is retained after an ambiguous paid submission');
+    assert.equal(outcome.entry.classification.state, 'unknown');
+    assert.ok(outcome.entry.unresolvedUnits > 0);
+    assert.equal(outcome.entry.transcription.submitted, true);
 
     // Duplicate execution prevention.
     assert.equal(await claimAttempt({ owner: 'second-worker' }), null);
-    const again = await reserveMultimediaAuthorization({ contentId: outcome.contentId, platformContentId: REEL_ID });
-    assert.equal(again.ok, false);
     assert.equal(calls.openai, 1);
     assert.equal(calls.transcription, 1);
   });
@@ -875,8 +875,8 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     const outcome = await run({ seed: false, openai: () => { throw new Error('must not be called'); } });
     assert.equal(outcome.result.ok, false);
     assert.equal(outcome.result.code, 'media_handoff_missing');
-    assert.equal(outcome.authorization.status, 'active');
-    assert.equal(outcome.authorization.remainingQuota, 1);
+    assert.equal(outcome.entry.state, 'released');
+    assert.equal(outcome.entry.confirmedUnits + outcome.entry.estimatedUnits, 0);
     assert.deepEqual(calls, { media: 0, transcription: 0, openai: 0 });
   });
 

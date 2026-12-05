@@ -594,9 +594,10 @@ describe('UGC multimedia preparation', () => {
       contentType: 'reel',
       caption: { value: 'enough caption text here', availability: 'present' },
     });
-    assert.equal(waiting.reason, 'awaiting_multimedia_evidence');
-    assert.equal(waiting.state, 'waiting_for_evidence');
-    assert.equal(waiting.recorded, false);
-    assert.equal(pending.reason === 'media_permanently_unavailable' || pending.reason === 'persistent_validation_database', true);
+    // A new visual post is queued at once; the worker obtains the media. Nothing is classified from the caption.
+    assert.equal(waiting.reason, 'new_post_queued');
+    assert.equal(waiting.state, 'queued');
+    assert.equal(waiting.recorded, true);
+    assert.equal(pending.reason === 'new_post_queued' || pending.reason === 'persistent_validation_database', true);
   });
 });

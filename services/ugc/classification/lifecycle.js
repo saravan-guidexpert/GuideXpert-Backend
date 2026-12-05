@@ -8,7 +8,7 @@ const { sanitizeError } = require('../execution/sanitize');
 const { approvedModelId, classifyEvidence } = require('./gemini');
 const { sanitizeClassification, validateClassification, rejectedEnumValues } = require('./validate');
 const { PROMPT_VERSION } = require('./prompt');
-const { TAXONOMY_VERSION, UNCLASSIFIED } = require('./taxonomy');
+const { TAXONOMY_VERSION, OUTPUT_SCHEMA_VERSION, UNCLASSIFIED } = require('./taxonomy');
 const { assessEvidence, evidenceFromStoredContent, prepareMediaAcquisition, prepareTranscriptAcquisition, suppliedCoverage, summarizeSupplied } = require('./evidence');
 const { admitClassification } = require('./budget');
 const { classificationWritesBlocked } = require('./writeGate');
@@ -37,6 +37,7 @@ function storedFields(output, evidence) {
     reviewRequired: output.reviewRequired === true,
     contentTitle: typeof output.contentTitle === 'string' ? output.contentTitle.slice(0, 100) : null,
     detailedGenre: typeof output.detailedGenre === 'string' ? output.detailedGenre.slice(0, 100) : null,
+    subgenre: typeof output.subgenre === 'string' ? output.subgenre.slice(0, 100) : null,
     contentSummary: typeof output.contentSummary === 'string' ? output.contentSummary.slice(0, 800) : null,
     contentIntent: output.contentIntent || null,
     keyTakeaways: Array.isArray(output.keyTakeaways) ? output.keyTakeaways.slice(0, 5) : [],
@@ -62,7 +63,7 @@ function abstainOutput(evidence, assessment, attribution = {}) {
     : 'unknown';
   const missing = (assessment && assessment.missingEvidence) || [];
   return {
-    schemaVersion: 'ugc-classification-1',
+    schemaVersion: OUTPUT_SCHEMA_VERSION,
     taxonomyVersion: TAXONOMY_VERSION,
     promptVersion: PROMPT_VERSION,
     modelId: attribution.modelId || approvedModelId(),
@@ -87,6 +88,7 @@ function abstainOutput(evidence, assessment, attribution = {}) {
     reviewRequired: true,
     contentTitle: null,
     detailedGenre: null,
+    subgenre: null,
     contentSummary: null,
     contentIntent: 'unknown',
     keyTakeaways: [],
@@ -482,7 +484,10 @@ async function claimAttempt(options = {}) {
       // An attempt reopened by an upgrade grant is only ever processed by that grant's own run.
       'upgrade.grantCode': { $in: [null] },
       ...(options.platform ? { platform: options.platform } : {}),
-      $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
+      $and: [
+        { $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }] },
+        { $or: [{ queueNextAt: null }, { queueNextAt: { $lte: now } }] },
+      ],
     },
     {
       $set: {
@@ -505,6 +510,48 @@ async function finishAttempt(attempt, leaseToken, patch) {
   ).lean();
   if (!updated) return failure('stale_worker', 'The classification lease is no longer current.');
   return { ok: true, attempt: updated };
+}
+
+/**
+ * The provider answered with a rejection that proves nothing was processed (rate limit, quota, brief outage). The
+ * attempt goes back to its queue with a retry time. It is not an ambiguous submission, it does not use up one of the
+ * post's attempts, and the classification slot is not burned.
+ */
+async function deferRejectedAttempt(attempt, err, now) {
+  const retryAfterMs = Math.max(1000, Number(err.retryAfterMs) || 60000);
+  const rateLimitedCount = Number(attempt.rateLimitedCount) || 0;
+  // Repeated rejections wait longer each time, up to the largest wait the provider asked for or six hours.
+  const delay = Math.min(6 * 60 * 60 * 1000, retryAfterMs * Math.pow(2, Math.min(rateLimitedCount, 4)));
+  const queued = attempt.failureReason === 'historical_video_queue';
+  const updated = await UgcClassificationAttempt.findOneAndUpdate(
+    { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing' },
+    {
+      $set: {
+        status: queued ? 'awaiting_evidence' : 'pending',
+        leaseToken: null,
+        leaseExpiresAt: null,
+        leaseOwner: null,
+        submissionStarted: false,
+        ambiguous: false,
+        queueNextAt: new Date(now.getTime() + delay),
+        queueLastCode: String(err.code).slice(0, 80),
+        queueLastAt: now,
+        error: { code: err.code, message: String(err.message || '').slice(0, 300), retryable: true, submission: 'rejected' },
+      },
+      $inc: { attemptCount: -1, rateLimitedCount: 1 },
+    },
+    { new: true }
+  ).lean();
+  return {
+    ok: false,
+    code: err.code,
+    rateLimited: true,
+    retryable: true,
+    retryAfterMs: delay,
+    submitted: false,
+    modelCalled: false,
+    attempt: updated,
+  };
 }
 
 async function processAttempt(attempt, evidence, options = {}) {
@@ -624,6 +671,9 @@ async function processAttempt(attempt, evidence, options = {}) {
       });
     }
   } catch (err) {
+    if (provider === 'openai' && err && err.submission === 'rejected' && err.retryable === true) {
+      return deferRejectedAttempt(attempt, err, options.now || new Date());
+    }
     const sanitized = sanitizeError(err);
     const submitted = context.submitted === true;
     const charge = chargeFor(provider, submitted, err && err.usage);
@@ -801,7 +851,8 @@ function publicClassificationState(attempt, classification) {
   if (classification && classification.reviewStatus === 'insufficient') return 'human_unclassified';
   if (attempt && (attempt.status === 'submission_unknown' || attempt.ambiguous === true)) return 'submission_unknown';
   if (attempt && attempt.status === 'provider_failed') return 'provider_failed';
-  if (attempt && attempt.status === 'budget_blocked') return 'budget_blocked';
+  // A legacy budget_blocked row is waiting like any other queued post.
+  if (attempt && attempt.status === 'budget_blocked') return 'queued';
   if (attempt && attempt.status === 'provider_unavailable') return 'provider_unavailable';
   if (attempt && attempt.status === 'failed') return 'provider_failed';
   if (attempt && (attempt.status === 'pending' || attempt.status === 'awaiting_evidence')) return 'queued';
@@ -861,19 +912,14 @@ function governedSettlement(result, ceilingUsd) {
 }
 
 /**
- * The only automatic path that can send a stored-content (caption) classification to a paid provider.
- * Each attempt needs a live recurring policy and a reservation under its monthly, daily, per-content,
- * request and concurrency limits. With the policy missing, prepared, paused, revoked, expired or out of
- * budget the pass sends nothing. Single-use authorizations and historical upgrade grants are never used here.
+ * The automatic path that sends a stored-content (caption) classification to the provider. Every attempt takes a
+ * record-only reservation, so the ledger shows the estimate and then the confirmed, estimated and unresolved
+ * amounts. Nothing here is capped or approved. The pass stops early only when the provider asks it to slow down.
  */
 async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
-  const recurring = require('../media/recurringPolicy');
-  const base = { ok: true, provider: 'openai', admission, authority: 'recurring_policy' };
-  const authorized = await recurring.assertRecurringAuthorized({ env, now });
-  if (!authorized.ok) {
-    return { ...base, liveSubmission: 'disabled', providerCalls: 0, processed: 0, results: [], code: authorized.code || 'recurring_policy_inactive' };
-  }
-  const policy = authorized.policy;
+  const ledger = require('./spendLedger');
+  const base = { ok: true, provider: 'openai', admission, authority: 'unrestricted' };
+  const worstCaseUsd = ledger.defaultEstimateUsd();
   const results = [];
   let providerCalls = 0;
   let stopped = null;
@@ -900,40 +946,33 @@ async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
     }
     if (contentType && VISUAL_TYPES.has(contentType)) {
       // Visual content is classified only from its media. A caption-only request would use up its one classification.
-      results.push(await restoreClaim(attempt, 'awaiting_evidence', 'awaiting_multimedia_evidence', 'Waiting for authorized media evidence. No caption-only request was sent.'));
+      results.push(await restoreClaim(attempt, 'awaiting_evidence', 'awaiting_multimedia_evidence', 'Waiting for media evidence. No caption-only request was sent.'));
       continue;
     }
     if (!assessEvidence(evidence).sufficient) {
-      // Abstention involves no provider, so it needs no financial authority.
+      // Abstention involves no provider, so nothing is recorded in the ledger.
       results.push(await processAttempt(attempt, evidence, { ...options, now, provider: 'openai', admission }));
       continue;
     }
-    const reservation = await recurring.reserveRecurringClassification({
-      env,
+    const reservation = await ledger.reserveSpend({
       now,
       contentId: attempt.contentId,
       platformContentId: attempt.platformContentId,
-      note: 'Reserved before an automatic stored-content classification request.',
+      note: 'Recorded before an automatic stored-content classification request.',
     });
     if (!reservation.ok) {
-      const code = reservation.code || 'recurring_not_reservable';
-      if (code === 'content_already_admitted') {
-        results.push(await finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code, message: 'This content already used recurring classification spending.', retryable: false, submission: null } }));
-        continue;
-      }
-      const budget = ['recurring_monthly_ceiling', 'recurring_daily_ceiling', 'recurring_transcription_daily_limit', 'recurring_request_daily_limit'].includes(code)
-        || String(code).includes('ceiling') || String(code).includes('daily_limit');
-      results.push(await restoreClaim(attempt, budget ? 'budget_blocked' : 'pending', budget ? code : null, 'The recurring classification policy did not admit this request. Nothing was sent.'));
-      stopped = code;
+      // Another worker holds this item. Put it back and try the next one on the following pass.
+      results.push(await restoreClaim(attempt, 'pending', null, 'Another worker is processing this item.'));
+      stopped = reservation.code;
       break;
     }
-    await recurring.markPaidRisk({ reservationToken: reservation.reservationToken });
+    await ledger.markPaidRisk({ reservationToken: reservation.reservationToken });
     let result;
     try {
       result = await processAttempt(attempt, evidence, { ...options, now, provider: 'openai', admission, financialAuthority: true });
     } catch (error) {
-      // The outcome is unknown, so the whole reservation stays committed as unresolved exposure.
-      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained after an exception during a paid classification path.' });
+      // The outcome is unknown, so the worst-case estimate stays recorded as unresolved.
+      await ledger.settleSpend({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained after an exception during a paid classification path.' });
       throw error;
     }
     const stored = await UgcClassificationAttempt.findById(attempt._id).select('submissionStarted').lean();
@@ -941,15 +980,19 @@ async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
     const paid = result && (result.submitted === true || result.modelCalled === true);
     if (paid) {
       providerCalls += 1;
-      const settlement = governedSettlement(result, policy.maxPerContentUsd);
-      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: settlement.spentUsd, settlement, note: 'Settled after an automatic stored-content classification request.' });
+      const settlement = governedSettlement(result, worstCaseUsd);
+      await ledger.settleSpend({ reservationToken: reservation.reservationToken, spentUsd: settlement.spentUsd, settlement, note: 'Settled after an automatic stored-content classification request.' });
     } else if (provenUnpaid || (stored && stored.submissionStarted !== true && result && result.ok === false)) {
-      await recurring.releaseRecurringReservation({ reservationToken: reservation.reservationToken, note: 'Released: no provider request was started.', reason: (result && result.code) || 'not_submitted', provenUnpaid: true });
+      await ledger.releaseSpend({ reservationToken: reservation.reservationToken, note: 'Released: no provider request was started.', reason: (result && result.code) || 'not_submitted', provenUnpaid: true });
     } else {
-      // Submission state cannot be proven either way: nothing is released.
-      await recurring.settleRecurringReservation({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained because it could not be proven that no provider request began.' });
+      // Submission state cannot be proven either way: the estimate stays recorded as unresolved.
+      await ledger.settleSpend({ reservationToken: reservation.reservationToken, spentUsd: 0, settlement: null, ambiguous: true, note: 'Retained because it could not be proven that no provider request began.' });
     }
     results.push(result);
+    if (result && (result.code === 'rate_limited' || result.rateLimited === true)) {
+      stopped = 'rate_limited';
+      break;
+    }
   }
   return {
     ...base,
@@ -971,54 +1014,17 @@ async function runClassificationPass(options = {}) {
   const admission = admitClassification({ blocked: options.budgetBlocked === true }, options.env || process.env);
   const requested = options.provider || (admission.admitted ? 'openai' : 'mock');
   if (requested !== 'mock' && requested !== 'openai') {
-    const status = options.budgetBlocked === true ? 'budget_blocked' : 'provider_unavailable';
-    const pending = await UgcClassificationAttempt.find({ status: 'pending', ambiguous: { $ne: true } }).sort({ createdAt: 1 }).limit(limit).lean();
-    const results = [];
-    for (const attempt of pending) {
-      const updated = await UgcClassificationAttempt.findOneAndUpdate(
-        { _id: attempt._id, status: 'pending' },
-        { $set: {
-          status,
-          error: {
-            code: status,
-            message: status === 'budget_blocked'
-              ? 'Classification budget admission refused a live call.'
-              : 'The classification provider is not available. No live request was sent.',
-            retryable: false,
-            submission: null,
-          },
-        } },
-        { new: true }
-      ).lean();
-      if (updated) results.push(updated);
-    }
-    return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: results.length, results, admission };
+    // An unknown provider sends nothing. Queued attempts stay as they are and wait.
+    return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: 0, results: [], code: 'provider_unavailable', admission };
   }
   if (requested === 'openai' && admission.admitted !== true) {
-    const pending = await UgcClassificationAttempt.find({ status: 'pending', ambiguous: { $ne: true } }).sort({ createdAt: 1 }).limit(limit).lean();
-    const results = [];
-    for (const attempt of pending) {
-      const updated = await UgcClassificationAttempt.findOneAndUpdate(
-        { _id: attempt._id, status: 'pending' },
-        { $set: {
-          status: 'budget_blocked',
-          error: {
-            code: 'budget_blocked',
-            message: 'Classification budget admission refused a live call.',
-            retryable: false,
-            submission: null,
-          },
-        } },
-        { new: true }
-      ).lean();
-      if (updated) results.push(updated);
-    }
-    return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: results.length, results, admission };
+    // The key is missing, the emergency pause is on or a conflicting provider mode is set. Attempts keep their place
+    // in the queue instead of being marked blocked, so they resume as soon as the cause is cleared.
+    return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: 0, results: [], code: 'provider_unavailable', admission };
   }
   const provider = requested;
   if (provider === 'openai') {
-    // Every automatic paid request, caption-only included, is admitted by the recurring policy. Environment
-    // admission alone never starts paid inference.
+    // Every automatic paid request, caption-only included, takes a record-only ledger reservation.
     return runGovernedOpenAiPass({ options, env: options.env || process.env, now, limit, admission });
   }
   let claimed = 0;

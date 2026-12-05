@@ -47,6 +47,7 @@ function classificationView(row, collectionSource, attempt) {
     primaryGenre: row.primaryGenre,
     secondaryGenres: row.secondaryGenres || [],
     detailedGenre: row.detailedGenre || null,
+    subgenre: row.subgenre || null,
     contentTitle: row.contentTitle || null,
     contentIntent: row.contentIntent || null,
     topics: row.topics || [],
@@ -401,7 +402,7 @@ async function relatedContentFor(contentId, platform, limit = 8) {
   const rows = await UgcContentClassification.find(query)
     .sort({ classifiedAt: -1 })
     .limit(40)
-    .select('contentId primaryGenre topics contentTitle detailedGenre status reviewStatus')
+    .select('contentId primaryGenre topics contentTitle detailedGenre subgenre status reviewStatus')
     .lean();
   const ids = rows.map((row) => row.contentId);
   const contents = ids.length
@@ -422,6 +423,7 @@ async function relatedContentFor(contentId, platform, limit = 8) {
       primaryGenre: row.primaryGenre,
       contentTitle: row.contentTitle || null,
       detailedGenre: row.detailedGenre || null,
+      subgenre: row.subgenre || null,
       overlappingTopics: overlap,
       permalink: related.value,
       permalinkAvailability: related.availability,
@@ -590,6 +592,7 @@ async function readContentLibrary(input) {
           primaryGenre: classification.primaryGenre,
           secondaryGenres: classification.secondaryGenres || [],
           detailedGenre: classification.detailedGenre || null,
+          subgenre: classification.subgenre || null,
           contentTitle: classification.contentTitle || null,
           contentIntent: classification.contentIntent || null,
           topics: classification.topics || [],

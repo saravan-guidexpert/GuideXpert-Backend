@@ -89,11 +89,13 @@ async function processSameInvocationMultimedia(content, options = {}) {
       authorization: bound,
     };
   }
-  // The exposure ceiling is the authorization's own reservation, never a looser default.
-  const authorizedUsd = authority.authorizedUsd || Number(bound.authorization && bound.authorization.reservationUsd) || RESERVATION_USD;
-  const envCeiling = Number(env.UGC_MULTIMEDIA_MAX_USD);
-  const ceilingUsd = Number.isFinite(envCeiling) && envCeiling > 0 ? Math.min(authorizedUsd, envCeiling) : authorizedUsd;
-  const guardEnv = { ...env, UGC_MULTIMEDIA_MAX_USD: String(ceilingUsd) };
+  // The single-use legacy authorization keeps its own exposure bound. The permanent mode records an estimate and
+  // has no ceiling.
+  const guardEnv = authority.kind === 'single_use'
+    ? { ...env, UGC_MULTIMEDIA_MAX_USD: String(authority.authorizedUsd || Number(bound.authorization && bound.authorization.reservationUsd) || RESERVATION_USD) }
+    : env;
+  // Only the legacy single-use authorization has a ceiling. The permanent mode has none: it keeps an estimate.
+  const ceilingUsd = authority.kind === 'single_use' ? Number(guardEnv.UGC_MULTIMEDIA_MAX_USD) : null;
 
   const budget = mayRunSameInvocation({
     remainingMs: options.remainingMs,
@@ -128,7 +130,8 @@ async function processSameInvocationMultimedia(content, options = {}) {
         ok: false,
         code: reservation.code || 'multimedia_authorization_not_reservable',
         processed: false,
-        budgetBlocked: String(reservation.code || '').startsWith('recurring_') && !String(reservation.code).startsWith('recurring_policy'),
+        // Another worker holds this post. It is not a financial refusal.
+        busy: reservation.code === 'content_in_progress',
         admission,
         authorization: bound,
       };
@@ -185,7 +188,6 @@ async function processSameInvocationMultimedia(content, options = {}) {
     timings.downloadMs = Date.now() - downloadStarted;
 
     const contentType = content.contentType || claimed.contentType || 'reel';
-    const policyMaxSeconds = authority.kind === 'recurring' && authority.policy ? Number(authority.policy.maxDurationSeconds) : null;
     const prepareStarted = Date.now();
     // From here a paid provider request may start; any later exception is treated as ambiguous.
     progress.paidRisk = true;
@@ -204,20 +206,11 @@ async function processSameInvocationMultimedia(content, options = {}) {
       approvedDownload: true,
       approvedTranscription: options.allowTranscription === true && transcriptionEnabled(),
       timeoutMs: processTimeoutMs,
-      maxDurationSeconds: policyMaxSeconds || undefined,
-      maxFrames: authority.kind === 'recurring' && authority.policy ? Number(authority.policy.maxFrames) || undefined : undefined,
     });
     timings.prepareMs = Date.now() - prepareStarted;
     progress.prepared = prepared;
 
-    if (!prepared.evidence && prepared.reason === 'duration_exceeds_limit' && policyMaxSeconds && Number(prepared.durationSeconds) > policyMaxSeconds) {
-      prepared.reason = 'duration_exceeds_policy';
-    }
     if (!prepared.ok || !prepared.evidence) {
-      if (prepared.reason === 'duration_exceeds_policy') {
-        if (claimed.claimToken) await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
-        else await discardMediaHandoff('instagram', content.platformContentId);
-      }
       await releaseOrDiscard(content, claimed, prepared.reason || prepared.code || 'multimedia_prepare_failed');
       if (providerSubmissionAmbiguousOrSpent(prepared)) {
         await retainReservation(reservation, prepared, content, admission, 0, 'Retained after ambiguous or submitted provider path during prepare failure.');
@@ -232,25 +225,6 @@ async function processSameInvocationMultimedia(content, options = {}) {
         admission,
         prepare: summarizePrepare(prepared, timings, videoBytes),
         reservationRetained: providerSubmissionAmbiguousOrSpent(prepared),
-      };
-    }
-
-    // A recurring policy states its own duration bound. Longer media is left unclassified, never classified on partial evidence.
-    if (policyMaxSeconds && prepared.probe && Number(prepared.probe.durationSeconds) > policyMaxSeconds) {
-      if (claimed.claimToken) await markDurableConsumed('instagram', content.platformContentId, claimed.claimToken);
-      else await discardMediaHandoff('instagram', content.platformContentId);
-      if (providerSubmissionAmbiguousOrSpent(prepared)) {
-        await retainReservation(reservation, prepared, content, admission, transcriptionSpend(prepared, admission), 'Retained: a provider request started before the duration bound was checked.', buildSettlement(prepared, null, { admission, modelId: 'gpt-6-luna' }));
-      } else {
-        await reservation.release('Released: media is longer than the recurring policy duration bound.', 'duration_exceeds_policy', { provenUnpaid: true });
-      }
-      return {
-        ok: false,
-        code: 'duration_exceeds_policy',
-        processed: false,
-        skipped: true,
-        admission,
-        prepare: summarizePrepare(prepared, timings, videoBytes),
       };
     }
 
@@ -312,11 +286,11 @@ async function processSameInvocationMultimedia(content, options = {}) {
       };
     }
 
-    // Under the recurring policy the classification is always made in the invocation that holds the reservation, so
-    // paid transcription is never left waiting for a separate, ungoverned classification pass.
+    // In the permanent mode the classification is always made in the invocation that holds the reservation, so
+    // paid transcription is never left waiting for a separate classification pass.
     const shouldClassifyInProcess = options.classifyInProcess === true
       || options.multimediaUpgrade === true
-      || authority.kind === 'recurring'
+      || authority.kind === 'unrestricted'
       || (Array.isArray(prepared.images) && prepared.images.length > 0);
 
     let classificationResult = null;
@@ -363,11 +337,33 @@ async function processSameInvocationMultimedia(content, options = {}) {
         deadlineMs: options.deadlineMs || 45000,
         fetch: options.fetch,
         classify: options.classify,
-        // A single-use authorization or the recurring policy reserved this request above.
+        // The reservation above satisfies the structural financial-authority guard.
         financialAuthority: reservation !== null && reservation.ok === true,
       });
       timings.classifyMs = Date.now() - classifyStarted;
       progress.classificationResult = classificationResult;
+
+      if (classificationResult && classificationResult.rateLimited === true) {
+        // The provider answered before processing. Keep the media for the retry, record only what was really spent
+        // (a transcription that already ran), and let the queue try again after the provider's wait.
+        await releaseOrDiscard(content, claimed, 'rate_limited');
+        if (providerSubmissionAmbiguousOrSpent(prepared)) {
+          await retainReservation(reservation, prepared, content, admission, spentUsd, 'Settled: transcription ran and the classification was rate limited.', buildSettlement(prepared, null, { admission, modelId: 'gpt-6-luna' }));
+        } else {
+          await releaseReservation(reservation, 'Released: the provider rate limited the classification before processing it.', 'rate_limited');
+        }
+        return {
+          ok: false,
+          code: classificationResult.code,
+          processed: false,
+          deferred: true,
+          rateLimited: true,
+          retryAfterMs: classificationResult.retryAfterMs || null,
+          attempt: classificationResult.attempt || enqueued.attempt,
+          admission,
+          prepare: summarizePrepare(prepared, timings, videoBytes),
+        };
+      }
 
       settlement = buildSettlement(prepared, classificationResult, { admission, modelId: 'gpt-6-luna' });
       spentUsd = settlement.spentUsd;
@@ -474,8 +470,8 @@ async function processSameInvocationMultimedia(content, options = {}) {
           settlement: {
             ...ambiguous,
             exception: String(error.code || 'multimedia_processing_failed').slice(0, 80),
-            // Outcome of any in-flight paid request is unknown: carry the authorization ceiling as unresolved exposure.
-            unresolvedExposureUsd: Number(Math.max(ambiguous.unresolvedExposureUsd, authorizedUsd - ambiguous.spentUsd).toFixed(8)),
+            // Outcome of any in-flight paid request is unknown: carry the reserved estimate as unresolved exposure.
+            unresolvedExposureUsd: Number(Math.max(ambiguous.unresolvedExposureUsd, (ceilingUsd || Number(reservation.estimatedUsd) || 0) - ambiguous.spentUsd).toFixed(8)),
           },
           note: 'Retained/consumed after ambiguous multimedia processing exception.',
         });

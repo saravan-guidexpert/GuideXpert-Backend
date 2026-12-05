@@ -17,7 +17,6 @@ const durableHandoff = require('./durableHandoff');
 const budgetMs = require('./budgetMs');
 const multimediaAuthorization = require('./multimediaAuthorization');
 const runtimeDiagnostic = require('./runtimeDiagnostic');
-const deferred = require('./deferred');
 const sameInvocation = require('./sameInvocation');
 
 module.exports = {
@@ -38,6 +37,5 @@ module.exports = {
   ...budgetMs,
   ...multimediaAuthorization,
   ...runtimeDiagnostic,
-  ...deferred,
   ...sameInvocation,
 };

@@ -56,6 +56,10 @@ const ugcClassificationAttemptSchema = new mongoose.Schema({
   queueLastCode: { type: String, default: null, maxlength: 80 },
   queueLastAt: { type: Date, default: null },
   queueNextAt: { type: Date, default: null },
+  // Where the post entered the queue: new_post (found by a sync), historical (collection or backfill).
+  queueSource: { type: String, default: null, maxlength: 20 },
+  // Provider rate limits or outages that were waited out. They are not failures and never use up the post's attempts.
+  rateLimitedCount: { type: Number, default: 0, min: 0 },
   // reported: provider returned usage. unreported: paid submission, no usage returned. not_submitted / not_applicable.
   usageState: { type: String, default: null, maxlength: 20 },
   // none | confirmed_usage (provider-reported usage at verified rates, not an invoice) | unknown (unresolved exposure)

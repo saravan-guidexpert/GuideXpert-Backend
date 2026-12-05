@@ -221,6 +221,47 @@ describe('permanent unrestricted automation foundation', () => {
       assert.equal(again.code, 'already_migrated');
     });
 
+    test('version 3 turns legacy budget_blocked attempts into queued posts, tags their source and never touches a paid attempt', async () => {
+      const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
+      const UgcContent = require('../models/UgcContent');
+      const attemptBase = (contentId, extra) => ({
+        idempotencyKey: `k-${contentId}`, contentId, platform: 'instagram', platformContentId: `p-${contentId}`, evidenceFingerprint: 'f',
+        taxonomyVersion: 't', promptVersion: 'p', modelId: 'm', attemptCount: 0, maxAttempts: 1, ambiguous: false, submissionStarted: false,
+        createdAt: new Date(), updatedAt: new Date(), ...extra,
+      });
+      const content = (collectionSource) => {
+        const _id = new mongoose.Types.ObjectId();
+        return UgcContent.collection.insertOne({ _id, platform: 'instagram', platformContentId: `c-${_id}`, contentType: 'reel', collectionSource }).then(() => _id);
+      };
+      const blockedId = await content(null);
+      const queuedFresh = await content(null);
+      const queuedHistorical = await content('historical_backfill');
+      const paidId = await content(null);
+      await UgcClassificationAttempt.collection.insertMany([
+        attemptBase(blockedId, { status: 'budget_blocked' }),
+        attemptBase(queuedFresh, { status: 'awaiting_evidence', failureReason: 'historical_video_queue' }),
+        attemptBase(queuedHistorical, { status: 'awaiting_evidence', failureReason: 'historical_video_queue' }),
+        attemptBase(paidId, { status: 'budget_blocked', submissionStarted: true, ambiguous: true }),
+      ]);
+      // An installation already migrated to version 2.
+      await Settings.create({ key: 'global', migration: { version: 2, migratedAt: new Date() } });
+      const result = await ensurePermanentAutomation({ env });
+      assert.equal(result.migrated, true);
+      assert.equal(result.legacyQueueReleased, 1);
+      const byContent = async (id) => UgcClassificationAttempt.collection.findOne({ contentId: id });
+      const blocked = await byContent(blockedId);
+      assert.equal(blocked.status, 'awaiting_evidence');
+      assert.equal(blocked.failureReason, 'historical_video_queue');
+      assert.equal(blocked.queueSource, 'new_post');
+      assert.equal((await byContent(queuedFresh)).queueSource, 'new_post');
+      assert.equal((await byContent(queuedHistorical)).queueSource, 'historical');
+      const paid = await byContent(paidId);
+      assert.equal(paid.status, 'budget_blocked', 'an attempt that reached a provider is left exactly as it was');
+      assert.equal(paid.ambiguous, true);
+      const again = await ensurePermanentAutomation({ env });
+      assert.equal(again.code, 'already_migrated');
+    });
+
     test('concurrent runs apply it once and keep an operator change', async () => {
       await automation.updateSettings({ automaticSyncEnabled: false }, { actorId: 'admin' });
       const results = await Promise.all([
@@ -282,7 +323,7 @@ describe('permanent unrestricted automation foundation', () => {
         assert.equal(paused.body.automation.sync, 'automation_paused');
         assert.equal(paused.body.automation.classification, 'automation_paused');
         assert.equal(paused.body.recovered, 0);
-        assert.equal(paused.body.multimedia, null);
+        assert.equal(paused.body.historicalQueue.processed, 0, 'a pause stops the classification queue');
         assert.equal(paused.body.classification, null);
         assert.equal(paused.body.historicalQueue.queued, 0);
       } finally {

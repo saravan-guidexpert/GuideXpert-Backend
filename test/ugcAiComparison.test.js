@@ -187,13 +187,19 @@ describe('UGC AI comparison', { timeout: 180000, concurrency: 1 }, () => {
     return [String(creatorA._id), String(creatorB._id)];
   }
 
-  test('admission stays closed and ledger is openai-comparison', () => {
-    const admission = admitAiComparison();
-    assert.equal(admission.admitted, false);
-    assert.equal(admission.ledgerProvider, 'openai-comparison');
+  test('comparison is manual only, needs only its key, and its ledger is separate', () => {
+    const closed = admitAiComparison({}, {});
+    assert.equal(closed.admitted, false, 'closed without the key');
+    assert.equal(closed.ledgerProvider, 'openai-comparison');
+    const open = admitAiComparison({}, { UGC_OPENAI_API_KEY: 'test-key-not-used' });
+    assert.equal(open.admitted, true, 'no approval flag, quota or spend ceiling is needed');
+    assert.equal(open.manualOnly, true);
+    assert.equal(open.configuredMaxExposureUsd, null);
+    assert.equal(admitAiComparison({}, { UGC_OPENAI_API_KEY: 'k', UGC_EMERGENCY_PAUSE: 'true' }).admitted, false);
     assert.equal(LEDGER_PROVIDER, 'openai-comparison');
     assert.equal(isComparisonEnabled({}), false);
-    assert.equal(isComparisonEnabled({ UGC_AI_COMPARISON_ENABLED: 'true' }), true);
+    assert.equal(isComparisonEnabled({ UGC_OPENAI_API_KEY: 'k' }), true);
+    assert.equal(isComparisonEnabled({ UGC_AI_COMPARISON_ENABLED: 'true' }), false, 'the former flag alone grants nothing');
     assert.ok(worstCaseComparisonUsd(MAX_INPUT_TOKENS) >= 0.0025);
     assert.equal(MAX_OUTPUT_TOKENS, 2048);
   });
@@ -321,7 +327,7 @@ describe('UGC AI comparison', { timeout: 180000, concurrency: 1 }, () => {
     assert.ok(prior);
   });
 
-  test('budget-blocked openai path makes zero provider calls', async () => {
+  test('an unavailable provider makes zero provider calls and records no spend', async () => {
     const blocked = await runAiComparison({
       subjects: subjects(),
       objective: 'overall_performance',
@@ -331,7 +337,7 @@ describe('UGC AI comparison', { timeout: 180000, concurrency: 1 }, () => {
       now: NOW,
     });
     assert.equal(blocked.ok, false);
-    assert.equal(blocked.code, 'budget_blocked');
+    assert.equal(blocked.code, 'comparison_unavailable');
     assert.equal(getProviderCallCount(), 0);
     assert.equal(await UgcBudgetDay.countDocuments({}), 0);
   });

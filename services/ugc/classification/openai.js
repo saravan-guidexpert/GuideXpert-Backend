@@ -95,6 +95,7 @@ function responseSchema(evidence) {
     reviewRequired: { type: 'boolean' },
     contentTitle: nullable({ type: 'string' }),
     detailedGenre: nullable({ type: 'string' }),
+    subgenre: nullable({ type: 'string' }),
     contentSummary: nullable({ type: 'string' }),
     contentIntent: nullable({ type: 'string', enum: CONTENT_INTENTS }),
     keyTakeaways: { type: 'array', maxItems: 5, items: { type: 'string', minLength: 1, maxLength: 120 } },
@@ -357,7 +358,7 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
     };
   }
   // Structural guard: a network request is possible only when the caller holds a financial authority that was
-  // reserved for this content (a single-use authorization or the recurring policy). Environment admission,
+  // reserved for this content (a ledger reservation, or a single-use authorization for an explicit upgrade). Environment admission,
   // a flag or a budget number alone can never start paid inference.
   if (options.financialAuthority !== true) {
     throw Object.assign(new Error('A reserved financial authority is required before any paid classification request.'), {
@@ -419,6 +420,8 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
     // Usage is captured from whatever the provider reported, before any output validation.
     const usage = body && body.usage && typeof body.usage === 'object' ? usageCost(body.usage) : null;
     if (!response.ok || !body) {
+      const rejected = rejectedHttpFailure(response, body);
+      if (rejected) throw Object.assign(new Error(rejected.message), { ...rejected, usage, responseMeta: meta });
       throw Object.assign(new Error('OpenAI did not return a completed classification.'), {
         code: 'provider_failure',
         retryable: false,
@@ -452,7 +455,7 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
       httpStatus: response.status,
     };
   } catch (err) {
-    if (err && (err.submission === 'ambiguous' || err.code === 'invalid_model_response' || err.code === 'provider_failure')) throw err;
+    if (err && (err.submission === 'ambiguous' || err.submission === 'rejected' || err.code === 'invalid_model_response' || err.code === 'provider_failure')) throw err;
     const aborted = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
     throw Object.assign(new Error(aborted ? 'The OpenAI deadline elapsed after submission.' : 'The OpenAI submission outcome is unknown.'), {
       code: aborted ? 'timeout' : 'submission_unknown',
@@ -462,6 +465,36 @@ async function classifyLiveWithAdmission(evidence, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const RATE_LIMIT_DEFAULT_MS = 60 * 1000;
+const RATE_LIMIT_MAX_MS = 60 * 60 * 1000;
+const BILLING_RETRY_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * An HTTP answer that proves the request was not processed. The provider answered, so the outcome is known and the
+ * post can be tried again later. This is not an ambiguous submission and it never uses up the post's classification.
+ *   429 rate limit     rate_limited, retried after Retry-After (or one minute), up to an hour.
+ *   429 quota/billing  billing_rejected, retried every few hours and reported to the administrator.
+ *   502/503            provider_unavailable, retried like a rate limit.
+ * Timeouts, 500 and 504 stay ambiguous because the provider may have processed the request.
+ */
+function rejectedHttpFailure(response, body) {
+  const status = Number(response && response.status);
+  const detail = body && body.error ? String(body.error.code || body.error.type || '') : '';
+  const header = response && response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null;
+  const seconds = Number(header);
+  const waitMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(RATE_LIMIT_MAX_MS, Math.ceil(seconds * 1000)) : RATE_LIMIT_DEFAULT_MS;
+  if (status === 429 && /insufficient_quota|billing/i.test(detail)) {
+    return { code: 'billing_rejected', message: 'OpenAI rejected the request because of the account quota or billing. It will be tried again later.', retryable: true, submission: 'rejected', retryAfterMs: BILLING_RETRY_MS, httpStatus: status };
+  }
+  if (status === 429) {
+    return { code: 'rate_limited', message: 'OpenAI is rate limiting requests. The post will be tried again later.', retryable: true, submission: 'rejected', retryAfterMs: waitMs, httpStatus: status };
+  }
+  if (status === 502 || status === 503) {
+    return { code: 'provider_unavailable', message: 'OpenAI was unavailable before processing the request. The post will be tried again later.', retryable: true, submission: 'rejected', retryAfterMs: waitMs, httpStatus: status };
+  }
+  return null;
 }
 
 function responseMeta(response, body) {
@@ -679,6 +712,7 @@ async function submitMultimodalClassification() {
 }
 
 module.exports = {
+  rejectedHttpFailure,
   MODEL_ID,
   INPUT_USD_PER_MILLION,
   CACHED_INPUT_USD_PER_MILLION,

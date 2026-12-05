@@ -8,7 +8,6 @@ const CACHED_INPUT_USD_PER_MILLION = 0.01;
 const CACHE_WRITE_30M_USD_PER_MILLION = 0.125;
 const CACHE_WRITE_12H_USD_PER_MILLION = 0.25;
 const OUTPUT_USD_PER_MILLION = 0.5;
-const DEFAULT_MAX_EXPOSURE_USD = 0.002524;
 
 function estimateComparisonUsd(inputTokens, outputTokens) {
   const input = Math.min(Math.max(0, Number(inputTokens) || 0), MAX_INPUT_TOKENS);
@@ -31,20 +30,17 @@ function comparisonLedgerState() {
   };
 }
 
+/**
+ * AI comparison runs only when an administrator asks for it. There is no spend ceiling and no approval flag: it is
+ * admitted when the provider key is present and the emergency pause is off. The estimate is recorded, not enforced.
+ */
 function admitAiComparison(input = {}, env = process.env) {
-  const ceiling = worstCaseComparisonUsd(MAX_INPUT_TOKENS);
-  const configuredCeiling = Number(env.UGC_AI_COMPARISON_MAX_USD);
-  const maxExposure = Number.isFinite(configuredCeiling) && configuredCeiling > 0
-    ? configuredCeiling
-    : DEFAULT_MAX_EXPOSURE_USD;
+  const estimate = worstCaseComparisonUsd(MAX_INPUT_TOKENS);
   const keyPresent = Boolean(String(env.UGC_OPENAI_API_KEY || '').trim());
-  const enabled = env.UGC_AI_COMPARISON_ENABLED === 'true';
-  const approved = env.UGC_AI_COMPARISON_APPROVAL === 'owner-approved';
   const blocked = input.blocked === true
     || env.UGC_EMERGENCY_PAUSE === 'true'
     || env.UGC_PROVIDER_FALLBACK_ENABLED === 'true';
-  const underCeiling = ceiling <= maxExposure + 1e-9;
-  const admitted = enabled && approved && keyPresent && underCeiling && !blocked;
+  const admitted = keyPresent && !blocked;
 
   return {
     admitted,
@@ -55,18 +51,17 @@ function admitAiComparison(input = {}, env = process.env) {
     keyVariable: 'UGC_OPENAI_API_KEY',
     fallbackToSharedKey: false,
     estimateUsd: estimateComparisonUsd(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS),
-    maxEstimatedExposureUsd: ceiling,
-    configuredMaxExposureUsd: maxExposure,
+    maxEstimatedExposureUsd: estimate,
+    configuredMaxExposureUsd: null,
     actualUsageUsd: null,
     actualBilledUsd: null,
-    dailyComparisonBudgetUsd: null,
-    monthlyComparisonBudgetUsd: null,
     freeTierQuota: 'unknown',
     providerSpendingGuarantee: false,
+    manualOnly: true,
     blocked,
     message: admitted
-      ? 'Live OpenAI comparison is admitted for one explicit user-triggered request under the configured ceiling.'
-      : 'Live OpenAI comparison is disabled until UGC_AI_COMPARISON_ENABLED=true, UGC_AI_COMPARISON_APPROVAL=owner-approved, UGC_OPENAI_API_KEY, and the exposure ceiling are satisfied.',
+      ? 'Live OpenAI comparison is available for one explicit administrator request. Spend is recorded, not capped.'
+      : 'Live OpenAI comparison is unavailable because UGC_OPENAI_API_KEY is missing, the emergency pause is on, or a provider fallback flag is set.',
   };
 }
 
@@ -79,7 +74,6 @@ module.exports = {
   CACHE_WRITE_30M_USD_PER_MILLION,
   CACHE_WRITE_12H_USD_PER_MILLION,
   OUTPUT_USD_PER_MILLION,
-  DEFAULT_MAX_EXPOSURE_USD,
   estimateComparisonUsd,
   worstCaseComparisonUsd,
   comparisonLedgerState,

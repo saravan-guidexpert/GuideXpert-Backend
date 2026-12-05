@@ -4,7 +4,7 @@ const {
   CLASSIFICATION_OUTCOMES,
   CONTENT_FORMATS,
   CONTENT_INTENTS,
-  OUTPUT_SCHEMA_VERSION,
+  ACCEPTED_SCHEMA_VERSIONS,
   PRESENTATION_STYLES,
   PROMOTIONAL_INTENTS,
   TAXONOMY_VERSION,
@@ -34,6 +34,7 @@ const OPTIONAL = [
   'reviewRequired',
   'contentTitle',
   'detailedGenre',
+  'subgenre',
   'contentSummary',
   'contentIntent',
   'keyTakeaways',
@@ -101,6 +102,7 @@ function sanitizeClassification(payload) {
   }
   if (typeof next.contentTitle === 'string') next.contentTitle = next.contentTitle.trim() || null;
   if (typeof next.detailedGenre === 'string') next.detailedGenre = next.detailedGenre.trim() || null;
+  if (typeof next.subgenre === 'string') next.subgenre = next.subgenre.trim() || null;
   if (typeof next.contentSummary === 'string') next.contentSummary = next.contentSummary.trim() || null;
   return next;
 }
@@ -128,7 +130,7 @@ function validateClassification(payload, evidence) {
   for (const key of Object.keys(payload)) {
     if (!REQUIRED.includes(key) && key !== 'modelConfidence' && !OPTIONAL.includes(key)) errors.push(`unknown_field_${key}`);
   }
-  if (payload.schemaVersion !== OUTPUT_SCHEMA_VERSION) errors.push('schema_version');
+  if (!ACCEPTED_SCHEMA_VERSIONS.includes(payload.schemaVersion)) errors.push('schema_version');
   if (payload.taxonomyVersion !== TAXONOMY_VERSION) errors.push('taxonomy_version');
   if (payload.promptVersion !== PROMPT_VERSION) errors.push('prompt_version');
   if (typeof payload.modelId !== 'string' || !payload.modelId || payload.modelId.length > 80) errors.push('model_id');
@@ -203,6 +205,9 @@ function validateClassification(payload, evidence) {
   if (Object.prototype.hasOwnProperty.call(payload, 'detailedGenre') && !nullableString(payload.detailedGenre, MAX_DETAILED_GENRE) && payload.detailedGenre !== null) {
     errors.push('detailed_genre');
   }
+  if (Object.prototype.hasOwnProperty.call(payload, 'subgenre') && !nullableString(payload.subgenre, MAX_DETAILED_GENRE) && payload.subgenre !== null) {
+    errors.push('subgenre');
+  }
   if (Object.prototype.hasOwnProperty.call(payload, 'contentSummary') && !nullableString(payload.contentSummary, MAX_SUMMARY) && payload.contentSummary !== null) {
     errors.push('content_summary');
   }
@@ -250,6 +255,7 @@ function validateClassification(payload, evidence) {
     payload.contentTitle || '',
     payload.contentSummary || '',
     payload.detailedGenre || '',
+    payload.subgenre || '',
   ].join(' ');
   if (SENSITIVE_ATTRIBUTE.test(sensitiveSource)) errors.push('sensitive_attribute');
   if (evidence && evidence.mode === 'metadata_only' && /\b(watched|viewed) the video\b|\blistened to the audio\b|\bsaw the frames\b/i.test(payload.explanation || '')) {
