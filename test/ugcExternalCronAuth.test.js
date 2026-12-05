@@ -143,8 +143,9 @@ describe('UGC external cron authentication', { timeout: 120000, concurrency: 1 }
         headers: { Authorization: `Bearer ${EXTERNAL}` },
       });
       const body = await accepted.json();
-      assert.equal(accepted.status, 403);
-      assert.equal(body.code, 'preflight_failed');
+      // The schedule needs no provider preflight: with nothing due it answers 200 and reserves nothing.
+      assert.equal(accepted.status, 200);
+      assert.equal(body.code, 'no_work');
       assert.equal(body.providerRequests, 0);
       assert.equal(body.executed, false);
     } finally {
@@ -193,8 +194,8 @@ describe('UGC external cron authentication', { timeout: 120000, concurrency: 1 }
         headers: { 'x-cron-key': SHARED },
       });
       const scheduleBody = await schedule.json();
-      assert.equal(schedule.status, 403);
-      assert.equal(scheduleBody.code, 'preflight_failed');
+      assert.equal(schedule.status, 200);
+      assert.equal(scheduleBody.code, 'no_work');
       assert.equal(scheduleBody.providerRequests, 0);
 
       const dispatch = await fetch(`http://127.0.0.1:${port}/api/cron/ugc-dispatch`, {
@@ -203,7 +204,7 @@ describe('UGC external cron authentication', { timeout: 120000, concurrency: 1 }
       });
       const dispatchBody = await dispatch.json();
       assert.equal(dispatch.status, 403);
-      assert.ok(['dispatcher_not_activated', 'preflight_failed', 'provider_execution_disabled'].includes(dispatchBody.code));
+      assert.ok(['dispatcher_not_activated', 'provider_execution_disabled'].includes(dispatchBody.code));
       assert.equal(dispatchBody.providerRequests, 0);
 
       assert.equal(isValidCronSecret(SHARED), true);

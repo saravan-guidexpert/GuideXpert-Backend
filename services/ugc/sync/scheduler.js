@@ -6,8 +6,6 @@ const UgcSynchronization = require('../../../models/UgcSynchronization');
 const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { assertOffline } = require('./policy');
 const { runSynchronization } = require('./run');
-const { evaluateScheduleEligibility } = require('./scheduleEligibility');
-const { evaluateFinancialReadiness } = require('../execution/financialLimits');
 
 async function runSchedulerOnce(input = {}) {
   assertOffline(input);
@@ -52,23 +50,9 @@ async function runSchedulerOnce(input = {}) {
       results.push({ ok: false, code: 'invocation_budget', accountId: policy.accountId });
       break;
     }
-    if (input.requireRecurringAuthorization === true) {
-      const UgcOperationalAuthorization = require('../../../models/UgcOperationalAuthorization');
-      const authorization = await UgcOperationalAuthorization.findOne({
-        accountId: policy.accountId,
-        status: 'active',
-        scope: 'recurring',
-      }).lean();
-      const decision = evaluateScheduleEligibility(policy, authorization, now);
-      if (!decision.ok) {
-        results.push({ ok: false, code: decision.code, accountId: policy.accountId, providerRequests: 0 });
-        continue;
-      }
-      const financial = evaluateFinancialReadiness(input.financial || {});
-      if (!financial.ok) {
-        results.push({ ok: false, code: financial.code, accountId: policy.accountId, providerRequests: 0 });
-        break;
-      }
+    if (policy.platform !== 'instagram') {
+      results.push({ ok: false, code: 'youtube_operational_restricted', accountId: policy.accountId, providerRequests: 0 });
+      continue;
     }
     const claimed = await UgcSyncPolicy.findOneAndUpdate(
       {
@@ -98,14 +82,4 @@ async function runSchedulerOnce(input = {}) {
   };
 }
 
-async function runAuthorizedScheduler(input = {}) {
-  if (input.live === true || (input.engine && input.engine.live === true)) {
-    return { ok: false, code: 'provider_execution_disabled', providerRequests: 0, results: [] };
-  }
-  if (!input.financial) {
-    return { ok: false, code: 'preflight_failed', providerRequests: 0, results: [] };
-  }
-  return runSchedulerOnce({ ...input, requireRecurringAuthorization: true, live: false });
-}
-
-module.exports = { runSchedulerOnce, runAuthorizedScheduler };
+module.exports = { runSchedulerOnce };

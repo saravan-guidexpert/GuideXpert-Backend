@@ -10,13 +10,6 @@ function reportedCoverage(reported, collected) {
   return delta < 0 ? 'fewer' : 'more';
 }
 
-function remainingUsd(job) {
-  const budget = job.budget || {};
-  const authorized = job.authorization && job.authorization.maxAuthorizedUsd;
-  if (typeof authorized !== 'number') return null;
-  return Math.max(0, round6(authorized - Number(budget.spentUsd || 0) - Number(budget.unresolvedUsd || 0) - Number(budget.reservedUsd || 0)));
-}
-
 /**
  * Coverage is reported as evidence, never as a bare percentage. A feed that ended is described against the
  * provider-reported count; a collection that stopped early is described as incomplete.
@@ -78,9 +71,7 @@ function present(job, options = {}) {
   if (!job) return null;
   const progress = job.progress || {};
   const budget = job.budget || {};
-  const authorized = job.authorization && typeof job.authorization.maxAuthorizedUsd === 'number'
-    ? job.authorization.maxAuthorizedUsd
-    : null;
+  const confirmed = Boolean(job.authorization && job.authorization.approvedAt);
   const scope = job.estimate && Number.isInteger(job.estimate.scopeItems) ? job.estimate.scopeItems : null;
   const collected = Number(progress.retrievedUnique || 0);
   const alreadyCollected = job.estimate && Number(job.estimate.alreadyCollected || 0);
@@ -94,21 +85,15 @@ function present(job, options = {}) {
     providerReportedPosts: job.providerReportedPosts == null ? null : job.providerReportedPosts,
     reportedAt: job.reportedAt || null,
     estimate: job.estimate || null,
-    credit: job.credit || null,
-    authorization: authorized == null
-      ? null
-      : {
-        maxAuthorizedUsd: authorized,
-        maxItems: job.authorization.maxItems,
-        approvedAt: job.authorization.approvedAt || null,
-        creditRemainingUsdAtApproval: job.authorization.creditRemainingUsd == null ? null : job.authorization.creditRemainingUsd,
-      },
+    confirmed,
+    classifyAfterCollection: job.classifyAfterCollection === true,
+    authorization: confirmed
+      ? { maxItems: job.authorization.maxItems, approvedAt: job.authorization.approvedAt || null }
+      : null,
     spend: {
       currentUsd: round6(Number(budget.spentUsd || 0)),
       unresolvedUsd: round6(Number(budget.unresolvedUsd || 0)),
-      reservedUsd: round6(Number(budget.reservedUsd || 0)),
-      remainingAuthorizedUsd: remainingUsd(job),
-      basis: 'Provider-reported charges for finished batches. An unknown charge is counted at its cap, not as zero.',
+      basis: 'Informational. Provider-reported charges for finished batches. Spend never limits or stops a collection.',
     },
     progress: {
       retrieved: Number(progress.retrieved || 0),
@@ -139,10 +124,9 @@ function present(job, options = {}) {
     stopReason: job.stopReason || null,
     error: job.error && job.error.code ? { code: job.error.code, message: job.error.message } : null,
     cancelRequested: Boolean(job.cancelRequestedAt),
-    classification: {
-      state: 'queued',
-      message: 'Historical posts are stored first, then queued for video genre classification. The genre screen shows the status. Classification runs under the existing spend caps.',
-    },
+    classification: job.classifyAfterCollection === true
+      ? { state: 'queued', message: 'Collected posts are stored first, then queued for genre classification. The genre screen shows the status.' }
+      : { state: 'not_requested', message: 'Collected posts are stored without classification. Classify them later from the genre screen.' },
     createdAt: job.createdAt || null,
     updatedAt: job.updatedAt || null,
     completedAt: job.completedAt || null,
@@ -150,4 +134,4 @@ function present(job, options = {}) {
   };
 }
 
-module.exports = { present, describeCoverage, remainingUsd, reportedCoverage };
+module.exports = { present, describeCoverage, reportedCoverage };

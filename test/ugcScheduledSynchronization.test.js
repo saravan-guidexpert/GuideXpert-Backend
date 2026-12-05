@@ -415,6 +415,13 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(await UgcSynchronization.countDocuments({ intent: 'scheduled', status: 'completed' }), 2);
     const missed = await UgcSyncPolicy.updateOne({ accountId: row._id }, { $set: { nextEligibleAt: new Date(current.getTime() - (5 * 86400000)) } });
     assert.equal(missed.modifiedCount, 1);
+    // The window that is open already has its occurrence, so a stale due time cannot create a second one.
+    const sameWindow = await handleScheduleRequest({ env: process.env });
+    assert.equal(sameWindow.body.created, 0);
+    assert.equal(sameWindow.body.results[0].duplicate, true);
+    // The next window gets exactly one occurrence.
+    current = new Date('2026-12-05T10:31:00.000Z');
+    await UgcSyncPolicy.updateOne({ accountId: row._id }, { $set: { nextEligibleAt: new Date(current.getTime() - 1000) } });
     const catchup = await handleScheduleRequest({ env: process.env });
     assert.equal(catchup.body.created, 1);
     assert.equal(await UgcSynchronization.countDocuments({ intent: 'scheduled' }), 3);
@@ -425,10 +432,9 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(idle.body.providerRequests, 0);
   });
 
-  test('blocks unsafe schedule conditions before any provider submission', async () => {
+  test('only the emergency stop, a pause or an active synchronization holds a window back', async () => {
     const row = await account();
     const historical = await charges(row);
-    const authorization = await authorize(row, historical);
     await duePolicy(row);
     armSimulation();
     process.env.UGC_EMERGENCY_PAUSE = 'true';
@@ -439,50 +445,28 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     const paused = await handleScheduleRequest({ env: process.env });
     assert.equal(paused.body.created, 0);
     await UgcSyncPolicy.updateOne({ accountId: row._id }, { $set: { paused: false } });
-    await UgcProviderExecution.create({
-      creatorId: row.creatorId,
-      accountId: row._id,
-      platform: 'instagram',
-      provider: PROVIDER,
-      operation: 'instagram_profile',
-      idempotencyKey: `changed-${new mongoose.Types.ObjectId().toString()}`,
-      providerRunId: null,
-      status: 'failed',
-      estimatedUsd: 0.1,
-      reservedUsd: 0.1,
-      actualUsd: null,
-      maxApprovedUsd: 0.1,
-      chargeState: 'unknown',
-      estimatedQuotaUnits: 0,
-      budgetStatus: 'unsettled',
-      request: { profileUrl: row.canonicalProfileUrl },
-      createdBy: adminId,
-      updatedBy: adminId,
-    });
-    const changed = await handleScheduleRequest({ env: process.env });
-    assert.equal(changed.body.results[0].code, 'exposure_changed');
-    await UgcProviderExecution.deleteOne({ idempotencyKey: /^changed-/ });
-    await UgcOperationalAuthorization.updateOne({ _id: authorization._id }, { $set: { expiresAt: new Date(current.getTime() - 1000) } });
-    const expired = await handleScheduleRequest({ env: process.env });
-    assert.equal(expired.body.results[0].code, 'authorization_expired');
-    await UgcOperationalAuthorization.updateOne({ _id: authorization._id }, { $set: { expiresAt: new Date(current.getTime() + 86400000), status: 'active' } });
-    await revokeOperationalAuthorization(authorization.authorizationKey, adminId, current);
-    const revoked = await handleScheduleRequest({ env: process.env });
-    assert.equal(revoked.body.results[0].code, 'authorization_revoked');
+    // An earlier unknown charge, an expired or revoked authorization and a changed exposure are not conditions of
+    // the schedule any more. Only the emergency stop, a pause and an active synchronization hold a window back.
+    const unrelated = await handleScheduleRequest({ env: process.env });
+    assert.equal(unrelated.body.created, 1);
+    assert.equal(unrelated.body.results[0].code, 'scheduled');
     assert.equal(state.posts, 0);
-    assert.equal(await UgcSynchronization.countDocuments({}), 0);
+    assert.equal(await UgcOperationalAuthorization.countDocuments({}), 0);
   });
 
-  test('does not submit when money, manual work, ambiguity, or rejection blocks the run', async () => {
+  test('low credit never blocks a window, while manual work and an ambiguous submission still do', async () => {
     const row = await account();
     const historical = await charges(row);
     await authorize(row, historical);
     await duePolicy(row);
     armSimulation();
+    // Low provider credit is shown to the administrator and never blocks a window.
     setScheduledSimulation({ financial: financial(1), engine: engine(), now: () => current });
     const poor = await handleScheduleRequest({ env: process.env });
-    assert.equal(poor.body.created, 0);
-    assert.equal(poor.body.results[0].code, 'insufficient_included_credit');
+    assert.equal(poor.body.created, 1);
+    await UgcSynchronization.deleteMany({});
+    await UgcSyncPolicy.updateOne({ accountId: row._id }, { $set: { nextEligibleAt: new Date(current.getTime() - 1000) } });
+    await UgcOperationRequest.deleteMany({});
     setScheduledSimulation({ financial: financial(), engine: engine(), now: () => current });
     await UgcSynchronization.create({
       accountId: row._id,
@@ -518,11 +502,11 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     const saved = await updateAutomaticSchedule(row._id, { enabled: true, paused: false, budget: { amount: 5 } }, adminId);
     assert.equal(saved.code, 'ignored_client_budget');
     const policyOnly = await updateAutomaticSchedule(row._id, { enabled: true, paused: true }, adminId);
-    assert.equal(policyOnly.executionAvailable, false);
     assert.equal(policyOnly.providerRequests, 0);
+    assert.equal(policyOnly.policy.paused, true);
   });
 
-  test('rejects a second use of a completed one-time authorization and an unaccepted exposure', async () => {
+  test('consumed single-use and recurring authorization records neither block nor are needed by the schedule', async () => {
     const row = await account();
     await issueOperatorGrant({ adminId, issuedBy: adminId, permissions: ['request_synchronization'] });
     const single = await issueOperationalAuthorization({
@@ -541,29 +525,13 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(single.ok, true);
     await UgcOperationalAuthorization.updateOne({ _id: single.authorization._id }, { $set: { status: 'consumed', remainingProfile: 0, remainingContent: 0 } });
     await duePolicy(row);
-    const blocked = await reserveDueOccurrences({ now: current, ...financial(), preflight: financial().preflight });
-    assert.equal(blocked.results[0].code, 'recurring_authorization_required');
     const historical = await charges(row);
-    const open = await issueOperationalAuthorization({
-      authorizationKey: 'recurring-without-exposure-01',
-      accountId: row._id,
-      provider: PROVIDER,
-      platform: 'instagram',
-      operations: ['profile', 'content'],
-      maxContentItems: 5,
-      maxProfileExecutions: 1,
-      maxContentExecutions: 1,
-      maxExposureUsd: 0.5,
-      profileCapUsd: 0.1,
-      contentCapUsd: 0.4,
-      expiresAt: new Date(current.getTime() + 86400000),
-      scope: 'recurring',
-      intervalMs: 86400000,
-    }, adminId, current);
-    assert.equal(open.ok, true);
-    const unapproved = await reserveDueOccurrences({ now: current, ...financial(), preflight: financial().preflight });
-    assert.equal(unapproved.results[0].code, 'exposure_unapproved');
+    const reserved = await reserveDueOccurrences({ now: current });
+    assert.equal(reserved.results[0].code, 'scheduled');
+    // The old records are untouched history.
     assert.equal(await UgcProviderExecution.countDocuments({ _id: { $in: historical.map((charge) => charge._id) }, actualUsd: null }), 2);
+    const stored = await UgcOperationalAuthorization.findById(single.authorization._id).lean();
+    assert.equal(stored.status, 'consumed');
     assert.equal(state.posts, 0);
   });
 
@@ -583,8 +551,8 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
       assert.equal(denied.status, 401);
       const accepted = await fetch(`http://127.0.0.1:${port}/api/cron/ugc-schedule`, { method: 'POST', headers: { 'x-cron-key': process.env.CRON_SECRET } });
       const body = await accepted.json();
-      assert.equal(accepted.status, 403);
-      assert.equal(body.code, 'preflight_failed');
+      assert.equal(accepted.status, 200);
+      assert.equal(body.code, 'no_work');
       assert.equal(body.providerRequests, 0);
     } finally {
       await new Promise((resolve) => server.close(resolve));

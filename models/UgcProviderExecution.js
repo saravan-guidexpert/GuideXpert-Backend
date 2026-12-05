@@ -47,6 +47,9 @@ const ugcProviderExecutionSchema = new mongoose.Schema({
   reservedUsd: { type: Number, default: 0, min: 0 },
   actualUsd: { type: Number, default: null },
   maxApprovedUsd: { type: Number, required: true, min: 0 },
+  // False for permanent automation: maxApprovedUsd then only records the estimate and no per-run cap is sent to
+  // the provider or enforced afterwards. Older documents have no value and keep the cap they were approved with.
+  capEnforced: { type: Boolean, default: true },
   chargeState: { type: String, enum: ['unknown', 'known'], default: 'unknown' },
   estimatedQuotaUnits: { type: Number, required: true, min: 0 },
   reservedQuotaUnits: { type: Number, default: 0, min: 0 },

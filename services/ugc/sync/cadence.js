@@ -93,7 +93,11 @@ function nextWindowOpen(now) {
   return found[0];
 }
 
+// Permanent automation has no authorization, so its occurrence key is account + IST date + window. The older
+// pilot key (which also carried an authorization key) is still produced when one is supplied, so a window the
+// pilot already collected is recognised as done.
 function windowOccurrenceKey(accountId, authorizationKey, istDate, windowName) {
+  if (!authorizationKey) return `scheduled:${accountId}:${istDate}:${windowName}`;
   return `scheduled:${accountId}:${authorizationKey}:${istDate}:${windowName}`;
 }
 

@@ -5,7 +5,8 @@ const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const { ingestExecution } = require('../ingestion/orchestrator');
 const { prepareVerification, applyVerifiedIdentity } = require('./verification');
 const { issueInitialAuthorization, markBaselineRecorded } = require('./initialCollection');
-const { failure, refuseProtected } = require('./protection');
+const { currentAttemptKey } = require('../execution/attemptKeys');
+const { failure } = require('./protection');
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'ambiguous_submission', 'timed_out']);
 
@@ -28,17 +29,18 @@ function identityFromProfile(profile) {
   };
 }
 
-async function runProfile(engine, account, actorId, idempotencyKey, maxApprovedUsd) {
+async function runProfile(engine, account, actorId, baseKey) {
   if (!engine || engine.live === true || typeof engine.createExecution !== 'function' || typeof engine.submitExecution !== 'function') {
     return failure('execution_engine_unavailable', 'The durable execution engine is not available for this request.');
   }
+  const attempt = await currentAttemptKey(baseKey);
   const created = await engine.createExecution({
     operation: 'instagram_profile',
     creatorId: account.creatorId,
     accountId: account._id,
     actorId,
-    maxApprovedUsd,
-    idempotencyKey,
+    unrestricted: true,
+    idempotencyKey: attempt.key,
     resultsLimit: null,
   });
   if (!created.ok) return { ...created, providerRequests: 0, submitted: false };
@@ -76,14 +78,9 @@ async function runProfile(engine, account, actorId, idempotencyKey, maxApprovedU
 }
 
 async function approveVerification(actorId, accountId, options = {}) {
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   const issued = await prepareVerification(actorId, accountId, { persist: true, now: options.now });
-  const existingAuthorization = !issued.ok && issued.code === 'authorization_exists' && issued.authorization && issued.authorization.status === 'active'
-    ? issued.authorization
-    : null;
-  if (!issued.ok && !existingAuthorization) return issued;
-  const authorization = issued.ok ? issued.authorization : existingAuthorization;
+  if (!issued.ok) return issued;
+  const authorization = issued.authorization;
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!options.engine) {
     return {
@@ -93,17 +90,11 @@ async function approveVerification(actorId, accountId, options = {}) {
       providerRequests: 0,
       authorization,
       stage: 'verification_authorized',
-      message: 'The verification authorization was issued. Provider execution has not started.',
+      message: 'Verification was accepted. Provider execution has not started.',
     };
   }
   await UgcCreatorAccount.updateOne({ _id: accountId }, { $set: { onboardingStage: 'verifying', updatedBy: actorId } });
-  const ran = await runProfile(
-    options.engine,
-    account,
-    actorId,
-    `${authorization.authorizationKey}:profile`,
-    0.1
-  );
+  const ran = await runProfile(options.engine, account, actorId, `${authorization.authorizationKey}:profile`);
   if (!ran.ok) {
     if (ran.code !== 'verification_pending') {
       await UgcCreatorAccount.updateOne({ _id: accountId }, { $set: { onboardingStage: 'verification_failed', updatedBy: actorId } });
@@ -128,8 +119,6 @@ async function approveVerification(actorId, accountId, options = {}) {
 }
 
 async function approveInitialCollection(actorId, accountId, options = {}) {
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   const issued = await issueInitialAuthorization(actorId, accountId, { persist: true, now: options.now });
   if (!issued.ok) return { ...issued, submitted: false };
   if (!options.engine) {
@@ -140,21 +129,22 @@ async function approveInitialCollection(actorId, accountId, options = {}) {
       providerRequests: 0,
       authorization: issued.authorization,
       stage: 'initial_collection_pending',
-      message: 'The collection authorization was issued. Provider execution has not started.',
+      message: 'The initial collection was accepted. Provider execution has not started.',
     };
   }
   const account = await UgcCreatorAccount.findById(accountId).lean();
-  const profile = await runProfile(options.engine, account, actorId, `${issued.authorization.authorizationKey}:profile`, 0.1);
+  const profile = await runProfile(options.engine, account, actorId, `${issued.authorization.authorizationKey}:profile`);
   if (!profile.ok) return { ...profile, persisted: true, authorization: issued.authorization };
   const profileStored = await ingestExecution(profile.execution._id);
   if (!profileStored.ok) return { ...profileStored, persisted: true, submitted: true, providerRequests: profile.providerRequests, authorization: issued.authorization };
+  const contentAttempt = await currentAttemptKey(`${issued.authorization.authorizationKey}:content`);
   const content = await options.engine.createExecution({
     operation: 'instagram_content',
     creatorId: account.creatorId,
     accountId: account._id,
     actorId,
-    maxApprovedUsd: 0.4,
-    idempotencyKey: `${issued.authorization.authorizationKey}:content`,
+    unrestricted: true,
+    idempotencyKey: contentAttempt.key,
     resultsLimit: 5,
   });
   if (!content.ok) return { ...content, persisted: true, submitted: true, providerRequests: profile.providerRequests };
@@ -183,7 +173,7 @@ async function approveInitialCollection(actorId, accountId, options = {}) {
     authorization: issued.authorization,
     stage: marked.onboardingStage || 'active',
     baseline: true,
-    message: 'The baseline observation was stored. Recurring collection remains unauthorized.',
+    message: 'The baseline observation was stored. Automatic collection follows the influencer setting.',
   };
 }
 

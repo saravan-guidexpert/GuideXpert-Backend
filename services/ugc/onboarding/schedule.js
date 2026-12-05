@@ -2,19 +2,19 @@
 
 const mongoose = require('mongoose');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
-const UgcOperationalAuthorization = require('../../../models/UgcOperationalAuthorization');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const { updateAutomaticSchedule } = require('../sync/scheduledOccurrence');
 const { authorizePolicy } = require('../sync/policy');
 const { CADENCES } = require('../sync/cadence');
-const { failure, refuseProtected } = require('./protection');
+const { failure } = require('./protection');
 
+// Automatic collection is on or off. The only cadence is twice daily (06:00 and 16:00 IST), or manual only. Any
+// other cadence a client sends is read as twice daily, so an older screen keeps working.
 async function configureSchedule(actorId, accountId, input = {}) {
-  const blocked = refuseProtected(accountId) || refuseProtected(input.authorizationKey);
-  if (blocked) return blocked;
   if (!actorId || !mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
-  const cadence = input.cadence;
-  if (!CADENCES.includes(cadence)) return failure('schedule_outside_authorization', 'That collection cadence is not available.');
+  const requested = input.cadence;
+  if (requested != null && !CADENCES.includes(requested)) return failure('cadence_unavailable', 'That collection cadence is not available.');
+  const cadence = requested === 'manual_only' ? 'manual_only' : 'twice_daily_ist';
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.status === 'archived' || account.onboardingStage === 'archived') {
     return failure('account_unavailable', 'An archived influencer cannot be scheduled.');
@@ -25,14 +25,13 @@ async function configureSchedule(actorId, accountId, input = {}) {
     }
     return saveDisabledPreference(account, cadence);
   }
-  const authorization = await UgcOperationalAuthorization.findOne({ accountId, scope: 'recurring', status: 'active' }).lean();
   const paused = input.paused === true;
-  const enabled = input.enabled === true && !paused && Boolean(authorization) && authorization.cadence === cadence;
+  const enabled = input.enabled === true && !paused && cadence !== 'manual_only';
   const saved = await updateAutomaticSchedule(accountId, {
     enabled,
     cadence,
     paused,
-    maxContentItems: 5,
+    maxContentItems: input.maxContentItems == null ? 5 : input.maxContentItems,
   }, actorId);
   if (!saved.ok) return { ...saved, providerRequests: 0 };
   const stage = paused ? 'paused' : (enabled ? 'active' : account.onboardingStage);
@@ -44,12 +43,11 @@ async function configureSchedule(actorId, accountId, input = {}) {
     providerRequests: 0,
     persisted: true,
     enabled: saved.policy ? saved.policy.enabled === true : false,
-    recurringAuthorization: Boolean(authorization),
-    code: cadence === 'manual_only' ? 'manual_only' : (enabled ? 'scheduled' : 'recurring_authorization_required'),
+    code: cadence === 'manual_only' ? 'manual_only' : (enabled ? 'scheduled' : (paused ? 'paused' : 'disabled')),
     policy: saved.policy,
-    message: authorization
-      ? 'The policy was saved. Provider execution still requires the scheduler and a financial check.'
-      : 'The policy was saved disabled. A recurring authorization is required before automatic collection.',
+    message: enabled
+      ? 'Automatic collection is on. The latest posts are collected at 06:00 and 16:00 IST.'
+      : 'Automatic collection is off for this influencer.',
   };
 }
 
@@ -71,19 +69,19 @@ async function saveDisabledPreference(account, cadence) {
     providerRequests: 0,
     persisted: true,
     enabled: false,
-    recurringAuthorization: false,
-    code: cadence === 'manual_only' ? 'manual_only' : 'recurring_authorization_required',
+    code: cadence === 'manual_only' ? 'manual_only' : 'identity_unverified',
     policy,
-    message: 'The preference was saved disabled. Verification and a recurring authorization are required before collection.',
+    message: 'The preference was saved off. The influencer must be verified before automatic collection starts.',
   };
 }
 
 async function resumeSchedule(actorId, accountId) {
-  const blocked = refuseProtected(accountId);
-  if (blocked) return blocked;
   const policy = await UgcSyncPolicy.findOne({ accountId }).lean();
-  if (!policy || !policy.cadence) return failure('policy_disabled', 'This influencer has no saved cadence.');
-  return configureSchedule(actorId, accountId, { cadence: policy.cadence, enabled: true, paused: false });
+  return configureSchedule(actorId, accountId, {
+    cadence: policy && policy.cadence && policy.cadence !== 'manual_only' ? policy.cadence : 'twice_daily_ist',
+    enabled: true,
+    paused: false,
+  });
 }
 
 module.exports = { configureSchedule, resumeSchedule };

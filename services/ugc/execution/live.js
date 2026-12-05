@@ -5,7 +5,7 @@ const { assertLiveProviderAllowed } = require('../providers/shared/execution');
 const { createLiveInstagramAdapter } = require('../providers/instagram/adapter');
 const { createExecutionEngine } = require('./engine');
 
-function createLiveExecutionEngine(env = process.env, overrides = {}) {
+function createLiveExecutionEngine(env = process.env) {
   assertLiveProviderAllowed(env);
   if (env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true' || env.UGC_GEMINI_BATCH_ENABLED === 'true') {
     throw providerError('provider_execution_disabled', 'YouTube derived analytics and Gemini stay disabled for this deploy.', {
@@ -16,15 +16,12 @@ function createLiveExecutionEngine(env = process.env, overrides = {}) {
     throw providerError('provider_execution_disabled', 'Instagram provider configuration is incomplete.', { retryable: false });
   }
   const instagram = createLiveInstagramAdapter(env);
-  const dailyLimitUsd = Number(env.UGC_DAILY_LIMIT_USD);
-  const dailyQuotaUnits = Number(env.UGC_DAILY_QUOTA_UNITS);
+  // Permanent unrestricted-financial mode: no daily limit or quota is read from the environment. The ledger
+  // records every reservation and settlement, and the provider's own account limits are the only external bound.
   const engine = createExecutionEngine({
     instagram,
     youtube: null,
-    dailyLimitUsd: Number.isFinite(overrides.dailyLimitUsd) && overrides.dailyLimitUsd > 0
-      ? overrides.dailyLimitUsd
-      : (Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0 ? dailyLimitUsd : 0.5),
-    dailyQuotaUnits: Number.isFinite(dailyQuotaUnits) && dailyQuotaUnits >= 0 ? dailyQuotaUnits : 0,
+    unrestricted: true,
     invocationBudgetMs: 55000,
   });
   // Durable Apify path marks live:false internally (same as local dispatch). The factory is "live" only

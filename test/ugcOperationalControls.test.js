@@ -29,7 +29,7 @@ const { createInstagramAdapter } = require('../services/ugc/providers/instagram/
 const { createExecutionEngine } = require('../services/ugc/execution/engine');
 const { createBudgetPolicy } = require('../services/ugc/execution/policy');
 const { authorizePolicy } = require('../services/ugc/sync/policy');
-const { runSchedulerOnce, runAuthorizedScheduler } = require('../services/ugc/sync/scheduler');
+const { runSchedulerOnce } = require('../services/ugc/sync/scheduler');
 const { schedulerHttpResult, evaluateScheduleEligibility } = require('../services/ugc/sync/scheduleEligibility');
 const { PRIMARY_ACTOR } = require('../services/ugc/providers/instagram/adapter');
 
@@ -446,7 +446,7 @@ describe('UGC operational controls', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(state.posts, 4);
   });
 
-  test('requires a recurring authorization before a due policy can run', async () => {
+  test('runs a due policy without any authorization and stops at the invocation budget', async () => {
     const account = await verifiedAccount('scheduled');
     await authorizePolicy(account._id, {
       enabled: true,
@@ -457,47 +457,32 @@ describe('UGC operational controls', { timeout: 180000, concurrency: 1 }, () => 
       now: () => current,
     });
     const state = { calls: [], posts: 0, profile: profile(), items: [] };
-    const blocked = await runAuthorizedScheduler({
-      engine: engineFor(state),
-      actorId: adminId,
-      now: () => current,
-      scope: 'profile',
-      financial: financial(4, 0.1),
-    });
-    assert.equal(blocked.results[0].code, 'recurring_authorization_required');
-    assert.equal(state.posts, 0);
     assert.equal(evaluateScheduleEligibility({ enabled: false, platform: 'instagram' }, null, current).code, 'policy_disabled');
-
-    await grant(account, 'phase-6c-recurring', 'recurring', 2);
     const budgetStop = await runSchedulerOnce({
       engine: engineFor(state),
       actorId: adminId,
       now: () => current,
       invocationBudgetMs: 0,
-      requireRecurringAuthorization: true,
-      financial: financial(4, 0.1),
       scope: 'profile',
     });
     assert.equal(budgetStop.results[0].code, 'invocation_budget');
     assert.equal(state.posts, 0);
 
-    const ran = await runAuthorizedScheduler({
+    const ran = await runSchedulerOnce({
       engine: engineFor(state),
       actorId: adminId,
       now: () => current,
       scope: 'profile',
       budget: budget(),
-      financial: financial(4, 0.1),
     });
     assert.equal(ran.results.some((result) => result.status === 'completed'), true);
     assert.equal(state.posts, 1);
-    const again = await runAuthorizedScheduler({
+    const again = await runSchedulerOnce({
       engine: engineFor(state),
       actorId: adminId,
       now: () => current,
       scope: 'profile',
       budget: budget(),
-      financial: financial(4, 0.1),
     });
     assert.equal(again.results.some((result) => result.status === 'completed'), false);
     assert.equal(state.posts, 1);
@@ -519,7 +504,6 @@ describe('UGC operational controls', { timeout: 180000, concurrency: 1 }, () => 
       engine: engineFor(state),
       actorId: adminId,
       now: () => current,
-      requireRecurringAuthorization: true,
       financial: financial(4, 0.1),
       scope: 'profile',
     });
@@ -531,8 +515,5 @@ describe('UGC operational controls', { timeout: 180000, concurrency: 1 }, () => 
     const prepared = schedulerHttpResult({ UGC_SCHEDULER_ENABLED: 'true' });
     assert.equal(prepared.body.code, 'provider_execution_disabled');
     assert.equal(prepared.body.providerRequests, 0);
-    const missingPreflight = await runAuthorizedScheduler({ engine: engineFor(state), actorId: adminId, now: () => current });
-    assert.equal(missingPreflight.code, 'preflight_failed');
-    assert.equal(missingPreflight.providerRequests, 0);
   });
 });

@@ -4,16 +4,13 @@ const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
-const UgcBudgetDay = require('../../../models/UgcBudgetDay');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
-const UgcOperationalAuthorization = require('../../../models/UgcOperationalAuthorization');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
-const { describeCollectionAdmission } = require('./budget');
 const { parseInstagramIdentity } = require('./identity');
-const { failure, protectedTarget, refuseProtected, PROTECTED_AUTHORIZATION_ID, PROTECTED_POLICY_ID } = require('./protection');
+const { failure, protectedTarget, refuseProtected } = require('./protection');
 const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
 
 const PRIORITIES = new Set(['low', 'normal', 'high']);
@@ -257,24 +254,16 @@ function summaryFor(rows) {
   };
 }
 
-async function collectionAdmission(now) {
-  const dayKey = now.toISOString().slice(0, 10);
-  const [day, policy, authorization] = await Promise.all([
-    UgcBudgetDay.findOne({ dayKey, provider: PRIMARY_ACTOR }).select('limitUsd reservedUsd settledUsd').lean(),
-    UgcSyncPolicy.findById(PROTECTED_POLICY_ID).select('enabled paused nextEligibleAt').lean(),
-    UgcOperationalAuthorization.findById(PROTECTED_AUTHORIZATION_ID).select('status remainingProfile remainingContent').lean(),
-  ]);
-  const pilotScheduled = Boolean(policy && policy.enabled === true && policy.paused !== true && policy.nextEligibleAt
-    && authorization && authorization.status === 'active'
-    && Number(authorization.remainingProfile) > 0 && Number(authorization.remainingContent) > 0);
-  return describeCollectionAdmission({
-    now,
-    limitUsd: day && Number.isFinite(day.limitUsd) ? day.limitUsd : undefined,
-    settledUsd: day ? day.settledUsd : 0,
-    reservedUsd: day ? day.reservedUsd : 0,
-    pilotScheduled,
-    pilotNextEligibleAt: policy ? policy.nextEligibleAt : null,
-  });
+// Initial collection is never queued behind a daily provider allowance. Every verified influencer is eligible now.
+async function collectionAdmission() {
+  return {
+    eligible: true,
+    reason: null,
+    nextEligibleAt: null,
+    message: 'Initial collection runs as soon as the influencer is verified.',
+    financialDetails: 'informational',
+    providerRequests: 0,
+  };
 }
 
 function historicalSummary(row) {
@@ -342,7 +331,7 @@ async function listInfluencers(query = {}) {
         updatedAt: { $first: '$updatedAt' },
       } },
     ]) : [],
-    collectionAdmission(now),
+    collectionAdmission(),
   ]);
   const creatorById = new Map(creators.map((row) => [String(row._id), row]));
   const policyByAccount = new Map(policies.map((row) => [String(row.accountId), row]));
@@ -406,30 +395,25 @@ async function readOnboardingStatus(accountId) {
   if (!mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
-  const [creator, policy, authorizations, synchronization, snapshots, historicalJob] = await Promise.all([
+  const [creator, policy, synchronization, snapshots, historicalJob] = await Promise.all([
     loadCreator(account.creatorId),
     UgcSyncPolicy.findOne({ accountId: account._id }).lean(),
-    UgcOperationalAuthorization.find({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
     UgcSynchronization.findOne({ accountId: account._id }).sort({ updatedAt: -1 }).select('status scope intent startedAt completedAt error').lean(),
     UgcAccountMetricSnapshot.countDocuments({ accountId: account._id }),
     require('../../../models/UgcHistoricalCollection').findOne({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
   ]);
-  const verification = authorizations.find((row) => String(row.authorizationKey || '').startsWith('verify-')) || null;
-  const collection = authorizations.find((row) => String(row.authorizationKey || '').startsWith('collect-')) || null;
-  const recurring = authorizations.find((row) => row.scope === 'recurring' && row.status === 'active') || null;
   const blockers = [];
   if (stageOf(account) === 'pending_verification' || stageOf(account) === 'verification_authorized') blockers.push('Identity is not verified.');
   if (stageOf(account) === 'verification_failed') blockers.push('Verification failed. No automatic retry was started.');
-  if (!collection && account.identityStatus === 'verified') blockers.push('Initial collection has no authorization.');
   if (snapshots === 0) blockers.push('No baseline observation is stored.');
-  if (!recurring) blockers.push('Recurring collection is not authorized.');
   if (account.status === 'archived' || policy && policy.paused) blockers.push('New scheduled collections are stopped.');
   return {
     ok: true,
     providerRequests: 0,
     account: present(account, creator, policy),
-    verificationAuthorization: verification ? { status: verification.status, persisted: true, expiresAt: verification.expiresAt } : { status: 'missing', persisted: false },
-    collectionAuthorization: collection ? { status: collection.status, persisted: true, expiresAt: collection.expiresAt } : { status: 'missing', persisted: false },
+    // Authorization is no longer a step. The fields stay so older screens keep reading a stable shape.
+    verificationAuthorization: { status: 'not_required', persisted: false },
+    collectionAuthorization: { status: 'not_required', persisted: false },
     operation: synchronization ? { status: synchronization.status, scope: synchronization.scope, completedAt: synchronization.completedAt, error: synchronization.error || null } : { status: 'not_started' },
     identity: {
       verified: account.identityStatus === 'verified' && Boolean(account.platformAccountId),
@@ -439,7 +423,7 @@ async function readOnboardingStatus(accountId) {
     baselineAvailable: account.onboardingStage === 'active' && snapshots > 0,
     initialCollectionMode: account.initialCollectionMode || 'latest_five',
     historical: historicalJob ? require('../historical/present').present(historicalJob) : null,
-    recurringAuthorization: recurring ? { status: recurring.status, expiresAt: recurring.expiresAt } : { status: 'missing' },
+    recurringAuthorization: { status: 'not_required' },
     blockers,
   };
 }

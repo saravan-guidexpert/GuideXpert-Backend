@@ -11,7 +11,7 @@ const { presentInstagramItem } = require('../normalizers/instagram');
 const { assertTransition, TERMINAL } = require('./states');
 const { sanitizeError } = require('./sanitize');
 const { pollingDelay } = require('./poller');
-const { createBudgetPolicy, assertBudgetPolicy } = require('./policy');
+const { createBudgetPolicy, assertBudgetPolicy, unrestrictedBudgetPolicy } = require('./policy');
 const budget = require('./budget');
 const { consumeRetryAuthorization, recordConsumedExecution, restoreRetryAuthorization } = require('./retryAuthorization');
 
@@ -55,10 +55,10 @@ function sameIntent(existing, input) {
 }
 
 function createExecutionEngine(options = {}) {
-  const policy = assertBudgetPolicy(options.policy || createBudgetPolicy({
+  const policy = assertBudgetPolicy(options.policy || (options.unrestricted === true ? unrestrictedBudgetPolicy() : createBudgetPolicy({
     dailyLimitUsd: options.dailyLimitUsd,
     dailyQuotaUnits: options.dailyQuotaUnits,
-  }));
+  })));
   const now = typeof options.now === 'function' ? options.now : () => new Date();
   const leaseMs = options.leaseMs || 30000;
   const requestTimeoutMs = options.requestTimeoutMs || Math.min(20000, leaseMs - 1);
@@ -111,7 +111,10 @@ function createExecutionEngine(options = {}) {
     if (creator.status !== 'active') return failure('creator_archived', 'Archived creators cannot start an execution.');
     if (account.status !== 'active') return failure('account_archived', 'Archived accounts cannot start an execution.');
     if (account.platform !== platform) return failure('invalid_configuration', 'The account platform does not match the operation.');
-    const openCharge = await UgcProviderExecution.findOne({
+    const unrestricted = input.unrestricted === true;
+    // Permanent automation does not stop on a failed run whose charge was never reported. A run that may still be
+    // billing is an ambiguous submission, which stays active and blocks a duplicate on its own.
+    const openCharge = unrestricted ? null : await UgcProviderExecution.findOne({
       accountId: account._id,
       operation,
       status: { $in: ['failed', 'cancelled'] },
@@ -156,8 +159,8 @@ function createExecutionEngine(options = {}) {
       if (request.olderThanDate && !/^\d{4}-\d{2}-\d{2}$/.test(request.olderThanDate)) {
         return failure('invalid_configuration', 'The historical checkpoint must be a calendar date.');
       }
-      // A historical batch exists only while its own authorized job holds a matching reservation. This is what
-      // keeps the larger batch size away from every other caller.
+      // A historical batch exists only for its own confirmed job and current batch. This is what keeps the larger
+      // batch size away from every other caller.
       const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
       const job = request.historicalCollectionId && request.historicalChunkIndex != null
         ? await UgcHistoricalCollection.findOne({
@@ -168,21 +171,22 @@ function createExecutionEngine(options = {}) {
         }).lean()
         : null;
       if (!job || !job.currentChunk || job.currentChunk.limit !== request.resultsLimit
-        || (job.currentChunk.olderThanDate || null) !== request.olderThanDate
-        || typeof input.maxApprovedUsd !== 'number' || input.maxApprovedUsd - job.currentChunk.capUsd > 1e-9) {
-        return failure('historical_authorization_required', 'A historical batch requires its own authorized collection and reservation.');
+        || (job.currentChunk.olderThanDate || null) !== request.olderThanDate) {
+        return failure('historical_authorization_required', 'A historical batch requires its own confirmed collection.');
       }
     }
     if ((operation === 'youtube_uploads') && !request.uploadsPlaylistId) {
       return failure('invalid_configuration', 'An uploads playlist id is required.');
     }
     const estimatedUsd = estimateFor(operation, request);
-    const maxApprovedUsd = input.maxApprovedUsd;
-    if (typeof maxApprovedUsd !== 'number' || !Number.isFinite(maxApprovedUsd) || maxApprovedUsd < estimatedUsd) {
-      return failure('budget_restriction', 'The approved expenditure does not cover the estimate.');
-    }
-    if (platform === 'instagram' && (maxApprovedUsd <= 0 || maxApprovedUsd > 1)) {
-      return failure('budget_restriction', 'The Instagram charge cap must be greater than 0 and at most 1.');
+    const maxApprovedUsd = unrestricted ? estimatedUsd : input.maxApprovedUsd;
+    if (!unrestricted) {
+      if (typeof maxApprovedUsd !== 'number' || !Number.isFinite(maxApprovedUsd) || maxApprovedUsd < estimatedUsd) {
+        return failure('budget_restriction', 'The approved expenditure does not cover the estimate.');
+      }
+      if (platform === 'instagram' && (maxApprovedUsd <= 0 || maxApprovedUsd > 1)) {
+        return failure('budget_restriction', 'The Instagram charge cap must be greater than 0 and at most 1.');
+      }
     }
     const payload = {
       creatorId: creator._id,
@@ -193,6 +197,7 @@ function createExecutionEngine(options = {}) {
       idempotencyKey: input.idempotencyKey,
       estimatedUsd,
       maxApprovedUsd,
+      capEnforced: !unrestricted,
       estimatedQuotaUnits: quotaFor(operation),
       ledgerProvider: operation === HISTORY_OPERATION ? HISTORY_LEDGER : null,
       request,
@@ -303,6 +308,7 @@ function createExecutionEngine(options = {}) {
   }
 
   function exceedsCap(execution, actualUsd) {
+    if (execution.capEnforced === false) return false;
     return typeof actualUsd === 'number' && actualUsd - Number(execution.maxApprovedUsd) > 1e-9;
   }
 
@@ -616,7 +622,7 @@ function createExecutionEngine(options = {}) {
     const bounded = await runBounded(execution, () => adapters.instagram.submitRun({
       profileUrl: execution.request.profileUrl,
       mode: execution.operation === 'instagram_profile' ? 'profile' : execution.operation === HISTORY_OPERATION ? 'history' : 'content',
-      maxTotalChargeUsd: execution.maxApprovedUsd,
+      maxTotalChargeUsd: execution.capEnforced === false ? undefined : execution.maxApprovedUsd,
       resultsLimit: execution.request.resultsLimit,
       olderThanDate: execution.request.olderThanDate || undefined,
       executionId: String(execution._id),
@@ -627,10 +633,13 @@ function createExecutionEngine(options = {}) {
       if (bounded.timedOut || (bounded.error && bounded.error.code === 'ambiguous_submission')) {
         return quarantineSubmission(bounded.execution, 'Submission timed out before a provider run id was stored. The provider may still be running. It was not resubmitted.');
       }
+      // An HTTP error answer means the provider refused the request and created no run, so nothing was charged.
+      // That is a known zero, not an unresolved charge. Only a missing answer is ambiguous.
+      const refused = Boolean(bounded.error && bounded.error.submission === 'rejected');
       return commitOutcome(bounded.execution, {
         nextStatus: 'failed',
-        actualUsd: null,
-        chargeState: 'unknown',
+        actualUsd: refused ? 0 : null,
+        chargeState: refused ? 'known' : 'unknown',
         error: sanitizeError(bounded.error, secrets),
       });
     }

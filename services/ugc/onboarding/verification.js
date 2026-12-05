@@ -3,33 +3,12 @@
 const mongoose = require('mongoose');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcOperatorGrant = require('../../../models/UgcOperatorGrant');
-const { PRIMARY_ACTOR } = require('../providers/instagram/adapter');
-const { issueBoundedAuthorization } = require('../execution/operationalAuthorization');
 const { parseInstagramIdentity } = require('./identity');
-const { failure, refuseProtected, PROTECTED_AUTHORIZATION_KEY } = require('./protection');
+const { failure, refuseProtected } = require('./protection');
 
-function verificationSpec(account, now) {
-  return {
-    authorizationKey: `verify-${account._id}`,
-    accountId: account._id,
-    provider: PRIMARY_ACTOR,
-    platform: 'instagram',
-    operations: ['profile'],
-    maxContentItems: 1,
-    maxProfileExecutions: 1,
-    maxContentExecutions: 0,
-    maxExposureUsd: 0.1,
-    profileCapUsd: 0.1,
-    contentCapUsd: 0,
-    expiresAt: new Date(now.getTime() + (24 * 60 * 60 * 1000)),
-    scope: 'single_use',
-    pendingUsername: account.handle,
-  };
-}
-
+// Checks that this administrator may verify this account and that it still needs verification. It does not issue
+// an authorization or a spending limit: verification is one profile read, recorded in the ledger like any other.
 async function prepareVerification(actorId, accountId, options = {}) {
-  const blocked = refuseProtected(accountId) || refuseProtected(options.authorizationKey);
-  if (blocked) return blocked;
   if (!actorId || !mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const grant = await UgcOperatorGrant.findOne({ adminId: actorId }).lean();
   if (!grant || !Array.isArray(grant.permissions) || !grant.permissions.includes('verify_accounts')) {
@@ -43,27 +22,18 @@ async function prepareVerification(actorId, accountId, options = {}) {
     return failure('identity_verified', 'This influencer already has a verified platform id.');
   }
   const now = options.now instanceof Date ? options.now : new Date();
-  const spec = verificationSpec(account, now);
-  if (spec.authorizationKey === PROTECTED_AUTHORIZATION_KEY) return failure('pilot_protected', 'The active recurring pilot was not changed.');
+  const key = `verify-${account._id}`;
   if (options.persist !== true) {
-    return {
-      ok: true,
-      persisted: false,
-      providerRequests: 0,
-      authorization: spec,
-      message: 'The verification scope is prepared. No authorization was stored and no provider request was sent.',
-    };
+    return { ok: true, persisted: false, providerRequests: 0, authorization: { authorizationKey: key, status: 'not_required' } };
   }
-  const issued = await issueBoundedAuthorization({ ...spec, contentCapUsd: undefined }, actorId, now);
-  if (!issued.ok) return { ...issued, providerRequests: 0, persisted: false };
   await UgcCreatorAccount.updateOne(
     { _id: account._id },
     {
       $set: { onboardingStage: 'verification_authorized', updatedBy: actorId },
-      $push: { audit: { action: 'verification_authorized', actorId, at: now, note: spec.authorizationKey } },
+      $push: { audit: { action: 'verification_started', actorId, at: now, note: key } },
     }
   );
-  return { ok: true, persisted: true, providerRequests: 0, authorization: issued.authorization };
+  return { ok: true, persisted: true, providerRequests: 0, authorization: { authorizationKey: key, status: 'not_required' } };
 }
 
 function publicCount(value) {
@@ -135,7 +105,16 @@ async function applyVerifiedIdentity(actorId, accountId, profile = {}) {
     { new: true }
   ).lean();
   if (!saved) return failure('account_unavailable', 'The influencer is not available.');
-  return { ok: true, providerRequests: 0, accountId: String(saved._id), platformAccountId: saved.platformAccountId, handle: saved.handle };
+  // A verified influencer is collected at 06:00 and 16:00 IST unless an administrator switches it off.
+  let automaticSync = null;
+  try {
+    const { enableDefaultAutomaticSync } = require('../sync/scheduledOccurrence');
+    const enabled = await enableDefaultAutomaticSync(saved._id, actorId);
+    automaticSync = enabled.ok ? (enabled.changed ? 'enabled' : 'kept') : enabled.code;
+  } catch {
+    automaticSync = 'not_enabled';
+  }
+  return { ok: true, providerRequests: 0, accountId: String(saved._id), platformAccountId: saved.platformAccountId, handle: saved.handle, automaticSync };
 }
 
-module.exports = { verificationSpec, prepareVerification, applyVerifiedIdentity };
+module.exports = { prepareVerification, applyVerifiedIdentity };

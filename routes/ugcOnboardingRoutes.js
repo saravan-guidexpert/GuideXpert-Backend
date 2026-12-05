@@ -10,7 +10,6 @@ const registration = require('../services/ugc/onboarding/registration');
 const execution = require('../services/ugc/onboarding/execute');
 const schedule = require('../services/ugc/onboarding/schedule');
 const historical = require('../services/ugc/historical/service');
-const { planSharedBudget } = require('../services/ugc/onboarding/budget');
 
 function buildOnboardingRouter() {
   const router = express.Router();
@@ -116,8 +115,8 @@ function buildOnboardingRouter() {
     }));
   }));
 
-  // Historical collection. Reading and choosing never start a provider run. Approval only records a
-  // server-validated authorization; the dispatcher performs the bounded batches afterwards.
+  // Historical collection. Reading and choosing never start a provider run. Confirmation records the admin's
+  // choice (including whether collected posts are classified); the dispatcher performs the batches afterwards.
   const HISTORICAL_STATUS = {
     historical_collection_not_activated: 403,
     emergency_disabled: 403,
@@ -149,7 +148,7 @@ function buildOnboardingRouter() {
     const admin = await permit(req, 'request_synchronization');
     const body = req.body || {};
     if (Object.keys(body).some((key) => key !== 'resume')) {
-      return sendHistorical(res, { ok: false, code: 'ignored_client_budget', message: 'Budget, credit and limits are assigned by the server, not the browser.' });
+      return sendHistorical(res, { ok: false, code: 'ignored_client_budget', message: 'Limits are assigned by the server, not the browser.' });
     }
     sendHistorical(res, await historical.prepareHistoricalCollection(admin._id, req.params.accountId, { resume: body.resume !== false }), 201);
   }));
@@ -162,22 +161,6 @@ function buildOnboardingRouter() {
   router.post('/:accountId/historical/cancel', gate, handle(async (req, res) => {
     const admin = await permit(req, 'request_synchronization');
     sendHistorical(res, await historical.cancelHistoricalCollection(admin._id, req.params.accountId));
-  }));
-
-  router.get('/budget', gate, handle(async (req, res) => {
-    await permit(req, 'manage_creators');
-    const plan = planSharedBudget({
-      accounts: [],
-      unresolvedExposureUsd: 0.5,
-      bufferUsd: 1,
-      remainingUsd: null,
-      includedUsd: 5,
-    });
-    send(res, {
-      ...plan,
-      remainingUsd: null,
-      message: 'Remaining credit is withheld until a trusted preflight is read by the operations service. This view does not call the provider.',
-    });
   }));
 
   router.get('/:accountId/status', gate, handle(async (req, res) => {

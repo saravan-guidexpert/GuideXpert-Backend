@@ -21,7 +21,7 @@ const UgcOperationRequest = require('../models/UgcOperationRequest');
 const UgcSynchronization = require('../models/UgcSynchronization');
 const { buildOperationsRouter } = require('../routes/ugcOperationsRoutes');
 const { issueOperatorGrant } = require('../services/ugc/operations/permissions');
-const { issueOperationalAuthorization } = require('../services/ugc/execution/operationalAuthorization');
+const UgcOperationalAuthorization = require('../models/UgcOperationalAuthorization');
 const { createInstagramAdapter, PRIMARY_ACTOR } = require('../services/ugc/providers/instagram/adapter');
 const { createExecutionEngine } = require('../services/ugc/execution/engine');
 const { dispatchDurableOperations, scheduleHttpResult, dispatchHttpResult } = require('../services/ugc/sync/dispatcher');
@@ -174,22 +174,6 @@ describe('UGC local admin operations', { timeout: 180000, concurrency: 1 }, () =
     });
   }
 
-  async function authorize(row) {
-    return issueOperationalAuthorization({
-      authorizationKey: `phase-6d-fixture-${row._id.toString().slice(-6)}`,
-      accountId: row._id,
-      provider: PRIMARY_ACTOR,
-      platform: 'instagram',
-      operations: ['profile', 'content'],
-      maxContentItems: 5,
-      maxProfileExecutions: 1,
-      maxContentExecutions: 1,
-      maxExposureUsd: 0.5,
-      expiresAt: new Date(Date.now() + 3600000),
-      scope: 'single_use',
-    }, operator._id, new Date());
-  }
-
   test('refuses production, the preview session, and an administrator without the grant', async () => {
     const row = await account();
     const body = { requestKey: 'request-refused-001', remainingUsd: 100, planId: 'FREE', budget: { dailyLimitUsd: 100 } };
@@ -244,7 +228,6 @@ describe('UGC local admin operations', { timeout: 180000, concurrency: 1 }, () =
     state.profile = { id: '1000000000000000888', username: 'fixture.sample', fullName: 'Fixture creator', followersCount: 12, followsCount: 3, postsCount: 1, biography: 'fixture', url: 'https://www.instagram.com/fixture.sample/' };
     state.items = [{ id: 'fixture-post-1', type: 'Image', ownerId: '1000000000000000888', caption: 'fixture sample', likes: 5, comments: 1, timestamp: '2026-07-14T13:46:31.000Z', url: 'https://www.instagram.com/p/fixture-post-1/' }];
     const row = await account({ platformAccountId: '1000000000000000888', key: 'instagram:id:fixture-sample' });
-    await authorize(row);
     const first = request(`/api/admin/ugc/operations/accounts/${row._id}/synchronize`, {
       method: 'POST',
       token: tokenFor(operator),
@@ -308,25 +291,26 @@ describe('UGC local admin operations', { timeout: 180000, concurrency: 1 }, () =
     assert.equal(engine, null);
   });
 
-  test('rejects a server preflight failure and keeps the historical exposure', async () => {
+  test('a low provider credit or an earlier unknown charge never refuses a refresh', async () => {
     state.preflight = preflight(1.2);
     const row = await account({ platformAccountId: '44314487500', handle: '___venkat.__.32', url: 'https://www.instagram.com/___venkat.__.32/', key: 'instagram:id:historical-fixture' });
-    await authorize(row);
     const response = await request(`/api/admin/ugc/operations/accounts/${row._id}/refresh-profile`, {
       method: 'POST',
       token: tokenFor(operator),
       body: { requestKey: 'historical-exposure-001', remainingUsd: 999 },
     });
-    assert.equal(response.status, 403);
-    assert.equal(response.body.code, 'insufficient_included_credit');
+    assert.equal(response.status, 202);
+    assert.equal(response.body.accepted, true);
+    assert.equal(response.body.providerRequests, 0);
     assert.equal(await UgcProviderExecution.countDocuments({ accountId: row._id }), 0);
-    assert.equal(await UgcAccountMetricSnapshot.countDocuments({ accountId: row._id }), 0);
+    assert.equal(await UgcOperationalAuthorization.countDocuments({ accountId: row._id }), 0);
+    // This test only checks acceptance. Close the pending work so the next test dispatches its own.
+    await UgcSynchronization.updateMany({ accountId: row._id }, { $set: { status: 'cancelled' } });
   });
 
   test('verifies a pending fixture account without trusting a browser identity', async () => {
     state.preflight = preflight(4);
     const row = await account({ platformAccountId: null, identityStatus: 'pending_verification', key: 'instagram:handle:pending-fixture', handle: 'pending.fixture' });
-    await authorize(row);
     const accepted = await request(`/api/admin/ugc/operations/accounts/${row._id}/verify`, {
       method: 'POST',
       token: tokenFor(operator),
