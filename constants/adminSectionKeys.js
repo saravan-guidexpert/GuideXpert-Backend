@@ -19,6 +19,7 @@ const ADMIN_SECTION_KEYS = [
   'export',
   'slots',
   'training-form-responses',
+  'fdp-teacher-attendance',
   'one-on-one-counseling',
   'jee-sessions',
   'lead-intelligence',
