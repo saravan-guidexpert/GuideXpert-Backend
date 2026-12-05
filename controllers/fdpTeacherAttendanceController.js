@@ -67,21 +67,18 @@ exports.submitFdpTeacherAttendance = async (req, res) => {
   }
 };
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** `from` / `to` are YYYY-MM-DD calendar days in IST, so day boundaries don't shift with the server timezone. */
 function buildDateRange(from, to) {
   const range = {};
-  if (from) {
-    const start = new Date(from);
-    if (!Number.isNaN(start.getTime())) {
-      start.setHours(0, 0, 0, 0);
-      range.$gte = start;
-    }
+  if (typeof from === 'string' && DATE_ONLY.test(from)) {
+    const start = new Date(`${from}T00:00:00.000+05:30`);
+    if (!Number.isNaN(start.getTime())) range.$gte = start;
   }
-  if (to) {
-    const end = new Date(to);
-    if (!Number.isNaN(end.getTime())) {
-      end.setHours(23, 59, 59, 999);
-      range.$lte = end;
-    }
+  if (typeof to === 'string' && DATE_ONLY.test(to)) {
+    const end = new Date(`${to}T23:59:59.999+05:30`);
+    if (!Number.isNaN(end.getTime())) range.$lte = end;
   }
   return Object.keys(range).length ? range : null;
 }
@@ -119,15 +116,44 @@ exports.getFdpTeacherAttendance = async (req, res) => {
     const search = buildSearchQuery(req.query.q);
     if (search) Object.assign(match, search);
 
-    const [records, total] = await Promise.all([
-      FdpTeacherAttendance.find(match).sort({ submittedAt: -1 }).skip(skip).limit(limit).lean(),
+    const uniqueByMobile = String(req.query.uniqueByMobile || '').toLowerCase() === 'true';
+    const sortDirection = String(req.query.dedupeMode || 'latest').toLowerCase() === 'oldest' ? 1 : -1;
+
+    const [totalRecords, uniqueAgg] = await Promise.all([
       FdpTeacherAttendance.countDocuments(match),
+      FdpTeacherAttendance.aggregate([
+        { $match: match },
+        { $group: { _id: '$mobileNumber' } },
+        { $count: 'uniqueAttendees' },
+      ]),
     ]);
+    const uniqueAttendees = uniqueAgg[0]?.uniqueAttendees || 0;
+    const stats = {
+      totalRecords,
+      uniqueAttendees,
+      duplicateCount: Math.max(0, totalRecords - uniqueAttendees),
+    };
+
+    // One row per mobile number (latest or oldest submission kept), like the other attendance pages.
+    const records = uniqueByMobile
+      ? await FdpTeacherAttendance.aggregate([
+          { $match: match },
+          { $sort: { submittedAt: sortDirection } },
+          { $group: { _id: '$mobileNumber', record: { $first: '$$ROOT' } } },
+          { $replaceRoot: { newRoot: '$record' } },
+          { $sort: { submittedAt: -1 } },
+          { $skip: skip },
+          { $limit: limit },
+        ])
+      : await FdpTeacherAttendance.find(match).sort({ submittedAt: -1 }).skip(skip).limit(limit).lean();
+
+    const total = uniqueByMobile ? uniqueAttendees : totalRecords;
 
     return res.status(200).json({
       success: true,
       data: records.map(mapRow),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
+      stats,
     });
   } catch (err) {
     console.error('[getFdpTeacherAttendance] Error:', err);
