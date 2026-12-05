@@ -17,7 +17,7 @@ const auditSchema = new mongoose.Schema({
  * Amounts are integer units of 1e-8 USD so concurrent increments never drift.
  */
 const ugcClassificationSpendEntrySchema = new mongoose.Schema({
-  policyCode: { type: String, required: true, maxlength: 80 },
+  policyCode: { type: String, default: 'unrestricted', maxlength: 80 },
   contentId: { type: mongoose.Schema.Types.ObjectId, required: true },
   platformContentId: { type: String, required: true, maxlength: 128 },
   dayKey: { type: String, required: true, maxlength: 10 },

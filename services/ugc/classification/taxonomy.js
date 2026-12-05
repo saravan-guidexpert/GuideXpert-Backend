@@ -1,7 +1,10 @@
 'use strict';
 
 const TAXONOMY_VERSION = 'ugc-genres-1';
-const OUTPUT_SCHEMA_VERSION = 'ugc-classification-1';
+// Version 2 adds the optional subgenre field. Stored version 1 rows stay valid; subgenre is null on them.
+const OUTPUT_SCHEMA_VERSION = 'ugc-classification-2';
+// A stored or replayed version 1 payload still validates; it simply has no subgenre.
+const ACCEPTED_SCHEMA_VERSIONS = ['ugc-classification-1', OUTPUT_SCHEMA_VERSION];
 
 const GENRE_FIELDS = [
   'id',
@@ -155,6 +158,7 @@ function applyPrecedence(candidates) {
 module.exports = {
   TAXONOMY_VERSION,
   OUTPUT_SCHEMA_VERSION,
+  ACCEPTED_SCHEMA_VERSIONS,
   GENRES,
   UNCLASSIFIED,
   PRESENTATION_STYLES,

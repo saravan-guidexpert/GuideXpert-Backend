@@ -6,7 +6,7 @@
  *
  *   node scripts/ugcVerifyRecurringIndexes.js
  *
- * Missing indexes are created by `node scripts/ugcPrepareRecurringClassification.js --apply`.
+ * Missing indexes are created by the models themselves (autoIndex) on first use.
  */
 const { run } = require('./_ugcScriptBoot');
 

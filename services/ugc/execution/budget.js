@@ -8,14 +8,6 @@ function dayKeyFrom(date) {
   return new Date(date).toISOString().slice(0, 10);
 }
 
-function ceiling(policyLimit) {
-  return { $min: ['$limitUsd', policyLimit] };
-}
-
-function quotaCeiling(policyLimit) {
-  return { $min: ['$limitQuota', policyLimit] };
-}
-
 async function findExistingReservation(provider, executionId) {
   return UgcBudgetDay.findOne({ provider, executionIds: executionId }).sort({ dayKey: 1 }).lean();
 }
@@ -48,56 +40,6 @@ async function reserveExecution({ dayKey, provider, executionId, usd, quota }) {
   const afterRace = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
   if (afterRace) return { ok: true, already: true, day: afterRace };
   return { ok: false, code: 'budget_ledger_unavailable' };
-}
-
-/**
- * LEGACY. Enforces the old daily ceilings. It exists only for the retired recurring classification policy,
- * which PR 3 removes together with this function. Nothing on the production sync path calls it.
- */
-async function reserveWithinLegacyLimits({ dayKey, provider, executionId, usd, quota, policy }) {
-  const blocked = await UgcBudgetDay.findOne({ provider, spendingRestricted: true }).lean();
-  if (blocked) return { ok: false, code: 'budget_restriction' };
-  const filter = {
-    dayKey,
-    provider,
-    executionIds: { $ne: executionId },
-    $expr: {
-      $and: [
-        { $lte: [{ $add: ['$reservedUsd', '$settledUsd', usd] }, ceiling(policy.dailyLimitUsd)] },
-        { $lte: [{ $add: ['$reservedQuota', '$consumedQuota', quota] }, quotaCeiling(policy.dailyQuotaUnits)] },
-      ],
-    },
-  };
-  const update = {
-    $inc: { reservedUsd: usd, reservedQuota: quota },
-    $addToSet: { executionIds: executionId },
-  };
-  const updated = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true });
-  if (updated) return { ok: true, day: updated };
-  const existing = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
-  if (existing) return { ok: true, already: true, day: existing };
-  if (usd > policy.dailyLimitUsd || quota > policy.dailyQuotaUnits) return { ok: false, code: 'budget_restriction' };
-  try {
-    const created = await UgcBudgetDay.create({
-      dayKey,
-      provider,
-      limitUsd: policy.dailyLimitUsd,
-      limitQuota: policy.dailyQuotaUnits,
-      reservedUsd: usd,
-      settledUsd: 0,
-      reservedQuota: quota,
-      consumedQuota: 0,
-      executionIds: [executionId],
-    });
-    return { ok: true, day: created };
-  } catch (err) {
-    if (!isMongoDuplicateKeyError(err)) throw err;
-  }
-  const raced = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true });
-  if (raced) return { ok: true, day: raced };
-  const afterRace = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
-  if (afterRace) return { ok: true, already: true, day: afterRace };
-  return { ok: false, code: 'budget_restriction' };
 }
 
 async function accountQuota(input, attempt = 0) {
@@ -267,7 +209,6 @@ module.exports = {
   dayKeyFrom,
   findExistingReservation,
   reserveExecution,
-  reserveWithinLegacyLimits,
   accountQuota,
   settleKnownCharge,
   restrictForOverCap,

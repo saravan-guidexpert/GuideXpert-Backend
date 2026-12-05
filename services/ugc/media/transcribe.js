@@ -83,7 +83,24 @@ async function transcribeAudio(file, options = {}) {
     let body = null;
     try { body = JSON.parse(raw); } catch { body = null; }
     const base = { submitted: true, model: MODEL_ID, estimate, httpStatus: response.status };
-    if (!response.ok) return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'http_error' };
+    if (!response.ok) {
+      // The provider answered before processing (rate limit or brief outage). Nothing was billed and nothing was
+      // transcribed, so the caller defers the post instead of classifying it without its audio.
+      if ([429, 502, 503].includes(response.status)) {
+        const seconds = Number(response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null);
+        return {
+          ...base,
+          submitted: false,
+          ok: false,
+          code: response.status === 429 ? 'rate_limited' : 'provider_unavailable',
+          state: 'failed',
+          failure: 'http_error',
+          transient: true,
+          retryAfterMs: Number.isFinite(seconds) && seconds > 0 ? Math.min(60 * 60 * 1000, Math.ceil(seconds * 1000)) : 60 * 1000,
+        };
+      }
+      return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'http_error' };
+    }
     if (!body) return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'response_not_json' };
     if (typeof body.text !== 'string') return { ...base, ok: false, code: 'provider_failure', state: 'failed', failure: 'text_field_missing' };
     const text = body.text.replace(/\s+/g, ' ').trim().slice(0, 8000);

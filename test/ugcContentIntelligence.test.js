@@ -308,11 +308,17 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     await observe(row, item, { likes: metric('present', 10), comments: metric('present', 2), views: metric('present', 40) });
     await followers(row, 100);
     const gated = await noteIngestedContent(item);
-    assert.equal(gated.eligible, false);
-    assert.equal(gated.reason, 'media_permanently_unavailable');
-    assert.equal(gated.state, 'human_review_required');
+    // Every eligible new visual post is queued at once. Nothing is classified from the caption alone: the worker
+    // obtains the media first.
+    assert.equal(gated.eligible, true);
+    assert.equal(gated.reason, 'new_post_queued');
+    assert.equal(gated.state, 'queued');
     assert.equal(gated.liveSubmission, 'disabled');
-    assert.equal(await UgcClassificationAttempt.countDocuments({ contentId: item._id }), 0);
+    const waiting = await UgcClassificationAttempt.findOne({ contentId: item._id }).lean();
+    assert.equal(waiting.status, 'awaiting_evidence');
+    assert.equal(waiting.queueSource, 'new_post');
+    assert.equal(waiting.modelCalled === true, false);
+    await UgcClassificationAttempt.deleteMany({ contentId: item._id });
     const queued = await enqueueStored(item);
     assert.equal(queued.ok, true);
     assert.equal(queued.attempt.status, 'pending');
@@ -552,7 +558,7 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(calls.length, 1);
   });
 
-  test('a provider outage and a budget block leave stored analytics readable', async () => {
+  test('a provider outage leaves stored analytics readable', async () => {
     const owner = await creator('Ada');
     const row = await account(owner, 'instagram', 'ada');
     const item = await content('instagram', 'kept', 'A Python tutorial for beginners', row.platformAccountId);
@@ -571,11 +577,8 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     };
     const unavailable = await runClassificationPass({ limit: 1, provider: 'gemini', now: NOW });
     assert.equal(unavailable.providerCalls, 0);
-    assert.equal(unavailable.results[0].status, 'provider_unavailable');
-    const budget = await runClassificationPass({ limit: 1, provider: 'gemini', budgetBlocked: true, now: NOW });
-    assert.equal(budget.providerCalls, 0);
-    assert.equal(budget.results[0].status, 'budget_blocked');
-    assert.equal(budget.admission.providerSpendingGuarantee, false);
+    assert.equal(unavailable.code, 'provider_unavailable');
+    assert.deepEqual(unavailable.results, [], 'queued attempts keep their place');
     global.fetch = previous;
     assert.deepEqual(calls, []);
     const report = await readContentIntelligence(item._id);
@@ -583,8 +586,7 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(report.primaryGenre, 'technology_ai');
     const queue = await readClassificationQueue();
     assert.equal(queue.geminiEnabled, false);
-    assert.equal(queue.items.some((entry) => entry.state === 'provider_unavailable'), true);
-    assert.equal(queue.items.some((entry) => entry.state === 'budget_blocked'), true);
+    assert.equal(queue.items.length >= 2, true, 'the waiting posts stay queued');
     const second = await runClassificationPass({ limit: 2, provider: 'gemini', now: NOW });
     assert.equal(second.processed, 0);
   });

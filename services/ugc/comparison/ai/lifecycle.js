@@ -320,7 +320,7 @@ async function runAiComparison(input = {}) {
   if (!mockAllowed && admission.admitted !== true) {
     return {
       ok: false,
-      code: 'budget_blocked',
+      code: 'comparison_unavailable',
       message: admission.message,
       admission,
       providerCalls: 0,

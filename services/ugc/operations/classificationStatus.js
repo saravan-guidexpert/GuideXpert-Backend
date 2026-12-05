@@ -7,7 +7,7 @@ const { classificationEnabled, mediaDownloadEnabled, transcriptionEnabled } = re
 const UgcMultimediaAuthorization = require('../../../models/UgcMultimediaAuthorization');
 const UgcClassificationSpendEntry = require('../../../models/UgcClassificationSpendEntry');
 const UgcContent = require('../../../models/UgcContent');
-const { readRecurringStatus } = require('../media/recurringPolicy');
+const { readSpendSummary } = require('../classification/spendLedger');
 const { SUPPORTED_AUTOMATIC_TYPES } = require('../classification/automaticEligibility');
 
 const FAILED = ['failed', 'provider_failed', 'provider_unavailable'];
@@ -19,15 +19,12 @@ function countBy(rows, key) {
 }
 
 const DELAYED_LABELS = Object.freeze({
-  waiting_for_budget: 'Waiting for budget',
-  waiting_for_concurrency: 'Waiting for concurrency',
   media_expired: 'Media expired',
   unsupported_duration: 'Unsupported duration',
   insufficient_evidence: 'Insufficient evidence',
-  awaiting_authorized_media_retrieval: 'Awaiting authorized media retrieval',
+  awaiting_media_retrieval: 'Awaiting media retrieval',
 });
 
-const BUDGET_OUTCOMES = ['recurring_monthly_ceiling', 'recurring_daily_ceiling', 'recurring_transcription_daily_limit'];
 const EXPIRED_OUTCOMES = ['media_expired', 'media_reference_expired', 'media_unavailable', 'media_handoff_missing'];
 const DURATION_OUTCOMES = ['duration_exceeds_policy', 'duration_exceeds_limit'];
 const SCAN_LIMIT = 5000;
@@ -39,7 +36,7 @@ const SCAN_LIMIT = 5000;
 async function readDelayedClassification({ now, attempts, insufficient }) {
   const [entryRows, contents, classified, attemptRows, entries, handoffs] = await Promise.all([
     UgcClassificationSpendEntry.aggregate([
-      { $match: { state: 'released', outcomeCode: { $in: [...BUDGET_OUTCOMES, 'recurring_concurrency_limit', ...EXPIRED_OUTCOMES, ...DURATION_OUTCOMES] } } },
+      { $match: { state: 'released', outcomeCode: { $in: [...EXPIRED_OUTCOMES, ...DURATION_OUTCOMES] } } },
       { $group: { _id: '$outcomeCode', count: { $sum: 1 } } },
     ]),
     UgcContent.find({ platform: 'instagram', contentType: { $in: [...SUPPORTED_AUTOMATIC_TYPES] } }).select('_id platformContentId').limit(SCAN_LIMIT).lean(),
@@ -58,18 +55,16 @@ async function readDelayedClassification({ now, attempts, insufficient }) {
   const ready = new Set(handoffs.map((row) => row.platformContentId));
   const awaitingRetrieval = contents.filter((row) => !known.has(String(row._id)) && !spent.has(row.platformContentId) && !ready.has(row.platformContentId)).length;
   const counts = {
-    waiting_for_budget: sum(BUDGET_OUTCOMES) + (attempts.budget_blocked || 0),
-    waiting_for_concurrency: byOutcome.recurring_concurrency_limit || 0,
     media_expired: sum(EXPIRED_OUTCOMES),
     unsupported_duration: sum(DURATION_OUTCOMES),
     insufficient_evidence: insufficient,
-    awaiting_authorized_media_retrieval: awaitingRetrieval + (attempts.awaiting_evidence || 0),
+    awaiting_media_retrieval: awaitingRetrieval + (attempts.awaiting_evidence || 0) + (attempts.budget_blocked || 0),
   };
   return {
     statuses: Object.keys(DELAYED_LABELS).map((code) => ({ code, label: DELAYED_LABELS[code], count: counts[code] })),
     counts,
     scanTruncated: contents.length >= SCAN_LIMIT,
-    mediaRecovery: 'Expired media is never recovered automatically. A new retrieval needs its own explicit authorization.',
+    mediaRecovery: 'Expired media is recovered by the classification worker, once per post, from its earlier collection or one new provider run. A post whose media cannot be recovered is never classified from its caption alone.',
     startsRetrieval: false,
   };
 }
@@ -82,8 +77,8 @@ async function readClassificationStatus(options = {}) {
   const env = options.env || process.env;
   const now = options.now || new Date();
   const includeFinancials = options.includeFinancials === true;
-  const [policy, attemptRows, classifiedRows, audioRows, readyHandoffs, recent, authorizations, blockedEntries] = await Promise.all([
-    readRecurringStatus({ now }),
+  const [spend, attemptRows, classifiedRows, audioRows, readyHandoffs, recent, authorizations] = await Promise.all([
+    includeFinancials ? readSpendSummary({ now }) : Promise.resolve(null),
     UgcClassificationAttempt.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
     UgcContentClassification.aggregate([
       { $match: { active: true } },
@@ -98,7 +93,6 @@ async function readClassificationStatus(options = {}) {
     UgcClassificationAttempt.find({}).sort({ updatedAt: -1 }).limit(10)
       .select('platform status error.code modelCalled chargeState usageState updatedAt ambiguous').lean(),
     UgcMultimediaAuthorization.find({}).select('code status spentUsd settlement boundContentId').lean(),
-    UgcClassificationSpendEntry.countDocuments({ state: 'released', outcomeCode: { $regex: '^recurring_(monthly|daily|transcription)' } }),
   ]);
   const attempts = countBy(attemptRows, 'status');
   const classified = { classified: 0, insufficient_evidence: 0, review_required: 0, other: 0 };
@@ -108,36 +102,19 @@ async function readClassificationStatus(options = {}) {
     else classified.other += row.count;
   }
   const audio = countBy(audioRows, 'state');
-  const authorityKind = policy && policy.spendable ? 'recurring' : (authorizations.some((a) => a.status === 'active' && !a.boundContentId) ? 'single_use' : 'none');
   const body = {
     automatic: {
-      authority: authorityKind,
-      spendable: Boolean(policy && policy.spendable) || authorityKind === 'single_use',
+      authority: 'unrestricted',
+      spendable: true,
       flags: {
         classificationEnabled: classificationEnabled(),
         mediaDownloadEnabled: mediaDownloadEnabled(),
         transcriptionEnabled: transcriptionEnabled(),
-        ownerApprovalAcknowledged: env.UGC_MULTIMEDIA_APPROVAL === 'owner-approved',
         emergencyPauseEnvironment: env.UGC_EMERGENCY_PAUSE === 'true',
       },
-      emergencyPaused: Boolean((policy && policy.policy && policy.policy.paused) || env.UGC_EMERGENCY_PAUSE === 'true'),
+      emergencyPaused: env.UGC_EMERGENCY_PAUSE === 'true',
       aiComparison: { runsAutomatically: false, authorizedByClassificationPolicy: false },
     },
-    policy: policy && policy.policy
-      ? {
-        ...policy.policy,
-        limits: includeFinancials ? policy.limits : { maxConcurrentJobs: policy.limits.maxConcurrentJobs, maxClassificationRequestsPerDay: policy.limits.maxClassificationRequestsPerDay, maxTranscriptionRequestsPerDay: policy.limits.maxTranscriptionRequestsPerDay, maxDurationSeconds: policy.limits.maxDurationSeconds, maxFrames: policy.limits.maxFrames },
-      }
-      : null,
-    capacity: policy && policy.remaining
-      ? {
-        authorizedItemsRemaining: policy.remaining.authorizedItems,
-        classificationRequestsRemainingToday: policy.remaining.classificationRequestsToday,
-        transcriptionRequestsRemainingToday: policy.remaining.transcriptionRequestsToday,
-        concurrentSlots: policy.remaining.concurrentSlots,
-        inFlight: policy.usage.inFlight,
-      }
-      : null,
     pipeline: {
       pendingMediaHandoffs: readyHandoffs,
       pendingClassifications: attempts.pending || 0,
@@ -147,7 +124,6 @@ async function readClassificationStatus(options = {}) {
       failed: FAILED.reduce((total, status) => total + (attempts[status] || 0), 0),
       ambiguousSubmissions: (attempts.submission_unknown || 0),
       insufficientEvidence: classified.insufficient_evidence + (attempts.insufficient_evidence || 0),
-      budgetBlocked: (attempts.budget_blocked || 0) + blockedEntries,
       attemptsByStatus: attempts,
     },
     delayed: await readDelayedClassification({ now, attempts, insufficient: classified.insufficient_evidence + (attempts.insufficient_evidence || 0) }),
@@ -170,7 +146,7 @@ async function readClassificationStatus(options = {}) {
       ambiguous: row.ambiguous === true,
       updatedAt: row.updatedAt,
     })),
-    cleanup: policy && policy.cleanup ? policy.cleanup : [],
+    cleanup: [],
     legacySingleUse: authorizations.map((auth) => ({
       code: auth.code,
       status: auth.status,
@@ -179,9 +155,7 @@ async function readClassificationStatus(options = {}) {
     })),
     providerRequests: 0,
   };
-  if (includeFinancials && policy && policy.usage) {
-    body.expenditure = { month: policy.usage.month, day: policy.usage.day, remaining: policy.remaining, limits: policy.limits };
-  }
+  if (includeFinancials && spend) body.expenditure = spend;
   return body;
 }
 

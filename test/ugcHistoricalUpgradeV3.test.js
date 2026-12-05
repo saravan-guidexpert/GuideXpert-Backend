@@ -837,30 +837,30 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
 
   describe('dispatcher wiring', () => {
     const { handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
-    const deferred = require('../services/ugc/media/deferred');
+    const queueModule = require('../services/ugc/classification/historicalQueue');
     const { MIN_SAME_INVOCATION_MS } = require('../services/ugc/media/budgetMs');
     const stubs = { engine: { live: false }, financial: { preflight: { userId: 'stub' }, expectedAccountId: 'stub' } };
     let realUpgrade;
-    let realDeferred;
+    let realQueue;
     let seen;
 
     beforeEach(() => {
       realUpgrade = upgrade.processQueuedHistoricalUpgrades;
-      realDeferred = deferred.processDeferredMultimedia;
+      realQueue = queueModule.processClassificationQueue;
       seen = { upgrade: [], deferred: [] };
       upgrade.processQueuedHistoricalUpgrades = async (input) => {
         seen.upgrade.push(input);
         return { ok: true, processed: 1, code: 'historical_upgrade_v3_promoted' };
       };
-      deferred.processDeferredMultimedia = async (input) => {
+      queueModule.processClassificationQueue = async (input) => {
         seen.deferred.push(input);
-        return { ok: true, processed: 0, code: 'nothing_deferred' };
+        return { ok: true, processed: 0, attempted: 0, code: 'none_queued', results: [] };
       };
     });
 
     afterEach(() => {
       upgrade.processQueuedHistoricalUpgrades = realUpgrade;
-      deferred.processDeferredMultimedia = realDeferred;
+      queueModule.processClassificationQueue = realQueue;
     });
 
     test('the production cron call (env only) gives multimedia the real function budget, not the 20 s polling budget', async () => {
@@ -870,7 +870,7 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
       assert.ok(seen.upgrade[0].remainingMs >= MIN_SAME_INVOCATION_MS, `remaining ${seen.upgrade[0].remainingMs}`);
       assert.ok(seen.upgrade[0].remainingMs > 40000);
       assert.equal(response.body.historicalUpgrade.processed, 1);
-      // One paid unit of work per invocation: deferred multimedia does not also run.
+      // One paid unit of work per invocation: the classification queue does not also run.
       assert.equal(seen.deferred.length, 0);
     });
 
@@ -879,7 +879,7 @@ describe('historical v3 multimedia upgrade', { timeout: 180000 }, () => {
       assert.ok(seen.upgrade.length === 0 || seen.upgrade[0].remainingMs <= 20000);
     });
 
-    test('with no upgrade pending the normal deferred multimedia path still runs with the same budget', async () => {
+    test('with no upgrade pending the classification queue still runs with the same budget', async () => {
       upgrade.processQueuedHistoricalUpgrades = async (input) => {
         seen.upgrade.push(input);
         return { ok: true, processed: 0, code: 'nothing_queued' };

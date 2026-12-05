@@ -197,10 +197,8 @@ async function runDispatchRequest(input = {}) {
       historical = { ok: true, code: 'invocation_budget', processed: 0, results: [] };
     }
   }
-  let multimedia = null;
   let historicalUpgrade = null;
   const multimediaEnabled = classificationEnabled() && mediaDownloadEnabled() && automation.any.ok;
-  const automaticClassification = multimediaEnabled && automation.classification.ok;
   if (functionRemaining() > 8000 && multimediaEnabled) {
     // The single queued historical upgrade (if any) runs first; it is bound to one grant and never loops.
     try {
@@ -215,22 +213,8 @@ async function runDispatchRequest(input = {}) {
       historicalUpgrade = { ok: false, code: (err && err.code) || 'historical_upgrade_dispatch_failed', processed: 0 };
     }
   }
-  const multimediaRemaining = functionRemaining();
-  const spentOnUpgrade = Boolean(historicalUpgrade && historicalUpgrade.processed > 0);
-  if (!spentOnUpgrade && multimediaRemaining > 8000 && automaticClassification) {
-    try {
-      const { processDeferredMultimedia } = require('../media/deferred');
-      multimedia = await processDeferredMultimedia({
-        limit: 1,
-        env,
-        now,
-        remainingMs: multimediaRemaining,
-        deadlineMs: Math.max(10000, multimediaRemaining - 15000),
-      });
-    } catch (err) {
-      multimedia = { ok: false, code: (err && err.code) || 'deferred_multimedia_failed', processed: 0 };
-    }
-  }
+  // One paid unit of work per invocation: a historical upgrade that ran uses this invocation's budget.
+  const spentOnUpgrade = Boolean(historicalUpgrade && Number(historicalUpgrade.processed) > 0);
   let classification = null;
   const classificationRemaining = functionRemaining();
   if (classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
@@ -246,25 +230,32 @@ async function runDispatchRequest(input = {}) {
       classification = { ok: false, code: (err && err.code) || 'classification_pass_failed' };
     }
   }
+  // The classification queue: a durable attempt exists for every eligible new post, and this worker takes them in a
+  // bounded loop (new posts first, then posts whose media is ready, then the oldest of the rest).
   let historicalQueue = null;
   try {
-    const { backfillHistoricalClassificationQueue, processQueuedHistoricalClassification } = require('../classification/historicalQueue');
+    const { backfillHistoricalClassificationQueue, processClassificationQueue } = require('../classification/historicalQueue');
     const backfill = automation.any.ok ? await backfillHistoricalClassificationQueue({ env, limit: 50 }) : { queued: 0, code: automation.any.code };
     let processed = null;
-    if (!spentOnUpgrade && functionRemaining() > 8000 && multimediaEnabled) {
-      processed = await processQueuedHistoricalClassification({
+    if (!spentOnUpgrade && functionRemaining() > 8000 && multimediaEnabled && automation.classification.ok) {
+      processed = await processClassificationQueue({
         env,
         now,
         remainingMs: functionRemaining(),
-        deadlineMs: Math.max(10000, functionRemaining() - 15000),
         allowLiveProvider: mode.mode === 'production',
+        // Re-read the settings between posts so a pause or an emergency stop takes effect within the run.
+        shouldContinue: async () => {
+          const current = input.automationSettings || await automationSettings.readSettings();
+          return automationSettings.decide(current, 'classification', env).ok === true;
+        },
       });
     }
     historicalQueue = {
       ok: true,
       queued: backfill.queued || 0,
       processed: processed ? processed.processed || 0 : 0,
-      code: (processed && processed.code) || backfill.code || null,
+      attempted: processed ? processed.attempted || 0 : 0,
+      code: (processed && processed.code) || backfill.code || (automation.classification.ok ? null : automation.classification.code),
     };
   } catch (err) {
     historicalQueue = { ok: false, queued: 0, processed: 0, code: (err && err.code) || 'historical_queue_failed' };
@@ -306,15 +297,6 @@ async function runDispatchRequest(input = {}) {
           code: historicalUpgrade.code || null,
         }
         : null,
-      multimedia: multimedia
-        ? {
-          ok: multimedia.ok === true,
-          processed: multimedia.processed || 0,
-          code: multimedia.code || null,
-          authority: multimedia.authorityKind || null,
-          cleanup: multimedia.cleanup || null,
-        }
-        : null,
       classification: classification
         ? {
           ok: classification.ok === true,
@@ -328,6 +310,7 @@ async function runDispatchRequest(input = {}) {
           ok: historicalQueue.ok === true,
           queued: historicalQueue.queued || 0,
           processed: historicalQueue.processed || 0,
+          attempted: historicalQueue.attempted || 0,
           code: historicalQueue.code || null,
         }
         : null,

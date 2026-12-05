@@ -55,6 +55,8 @@ const ugcContentClassificationSchema = new mongoose.Schema({
   reviewRequired: { type: Boolean, default: false },
   contentTitle: { type: String, default: null, maxlength: 100 },
   detailedGenre: { type: String, default: null, maxlength: 100 },
+  // The specific niche within the primary genre. Null on rows classified before it existed.
+  subgenre: { type: String, default: null, maxlength: 100 },
   contentSummary: { type: String, default: null, maxlength: 800 },
   contentIntent: { type: String, default: null, maxlength: 40 },
   keyTakeaways: { type: [String], default: [] },

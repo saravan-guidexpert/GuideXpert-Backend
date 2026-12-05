@@ -7,16 +7,15 @@ const {
   consumeMultimediaAuthorization,
   RESERVATION_USD,
 } = require('./multimediaAuthorization');
-const recurring = require('./recurringPolicy');
+const ledger = require('../classification/spendLedger');
 
 /**
  * One financial authority interface for the multimedia classification path.
  *
- *  single_use: the existing ugc_multimedia_authorizations document (one request, then consumed).
- *  recurring:  the bounded recurring policy (monthly, daily, per-content, request and concurrency ceilings).
- *
- * An explicit authorization code (the owner-approved historical upgrade) always uses the single-use
- * document it names and can never fall through to the recurring policy.
+ *  unrestricted: the permanent automatic mode. Nothing is approved, capped or consumed. The record-only ledger notes the
+ *                worst-case estimate, then the confirmed, estimated and unresolved amounts.
+ *  single_use:   the legacy ugc_multimedia_authorizations document, used only for the explicit historical upgrade
+ *                grant, which is the sanctioned way to supersede a permanent classification lock.
  */
 
 function singleUseReservation(base, env) {
@@ -38,20 +37,20 @@ function singleUseReservation(base, env) {
   };
 }
 
-function recurringReservation(base, env) {
+function unrestrictedReservation(base) {
   return {
     ...base,
-    kind: 'recurring',
-    release: (note, reason, flags = {}) => recurring.releaseRecurringReservation({ reservationToken: base.reservationToken, note, reason, provenUnpaid: flags.provenUnpaid === true }),
-    consume: (args) => recurring.settleRecurringReservation({
+    kind: 'unrestricted',
+    release: (note, reason, flags = {}) => ledger.releaseSpend({ reservationToken: base.reservationToken, note, reason, provenUnpaid: flags.provenUnpaid === true }),
+    consume: (args) => ledger.settleSpend({
       reservationToken: base.reservationToken,
       spentUsd: Number(args.spentUsd) || 0,
       settlement: args.settlement || null,
       ambiguous: args.ambiguous === true,
       note: args.note,
     }),
-    markPaidRisk: () => recurring.markPaidRisk({ reservationToken: base.reservationToken }),
-    recordCleanup: (args) => recurring.recordCleanup({ entryId: base.entryId, ...args }),
+    markPaidRisk: () => ledger.markPaidRisk({ reservationToken: base.reservationToken }),
+    recordCleanup: (args) => ledger.recordCleanup({ entryId: base.entryId, ...args }),
   };
 }
 
@@ -75,41 +74,35 @@ function singleUseAuthority(single, env, code) {
   };
 }
 
-function recurringAuthority(policyResult, env) {
-  const policy = policyResult.policy;
+function unrestrictedAuthority(env) {
+  const estimate = ledger.defaultEstimateUsd();
   return {
     ok: true,
-    kind: 'recurring',
-    bound: { ok: true, code: 'recurring_policy_active', authorization: { code: policy.code, reservationUsd: policy.maxPerContentUsd, kind: 'recurring_policy' } },
-    authorizedUsd: policy.maxPerContentUsd,
-    code: policy.code,
-    policy,
+    kind: 'unrestricted',
+    bound: { ok: true, code: 'unrestricted', authorization: { code: ledger.POLICY_CODE, reservationUsd: estimate, kind: 'unrestricted' } },
+    authorizedUsd: null,
+    estimatedUsd: estimate,
+    code: ledger.POLICY_CODE,
     async reserve(args) {
-      const reserved = await recurring.reserveRecurringClassification({
-        env,
+      const reserved = await ledger.reserveSpend({
         contentId: args.contentId,
         platformContentId: args.platformContentId,
         note: args.note,
+        estimateUsd: args.estimateUsd,
       });
-      return reserved.ok ? recurringReservation(reserved, env) : reserved;
+      return reserved.ok ? unrestrictedReservation(reserved) : reserved;
     },
   };
 }
 
 async function resolveClassificationAuthority(options = {}) {
   const env = options.env || process.env;
+  // Only the explicit historical upgrade grant uses a single-use document.
   if (options.authorizationCode || options.multimediaUpgrade === true) {
     const single = await assertMultimediaExecutionAuthorized({ env, code: options.authorizationCode || undefined });
     return single.ok ? singleUseAuthority(single, env, options.authorizationCode) : { ok: false, code: single.code, bound: single };
   }
-  const single = await assertMultimediaExecutionAuthorized({ env });
-  if (single.ok) return singleUseAuthority(single, env);
-  if (options.allowRecurring === false) return { ok: false, code: single.code, bound: single };
-  const policy = await recurring.assertRecurringAuthorized({ env, now: options.now });
-  if (policy.ok) return recurringAuthority(policy, env);
-  // Report the most informative reason: a prepared or paused policy explains more than a consumed single-use code.
-  const code = policy.code === 'recurring_policy_missing' ? single.code : policy.code;
-  return { ok: false, code, bound: single, recurring: { code: policy.code } };
+  return unrestrictedAuthority(env);
 }
 
 module.exports = { resolveClassificationAuthority };

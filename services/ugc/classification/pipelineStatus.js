@@ -2,8 +2,9 @@
 
 /**
  * Read-only view of every gate a queued post must pass before it is classified.
- * It reads environment flag names, the recurring policy status and the last dispatcher result codes.
- * It never calls a provider, never changes a flag or policy, and never returns a secret.
+ * It reads environment flag names, the automation settings and the last dispatcher result codes. Spend never
+ * appears here: there is no spending gate.
+ * It never calls a provider, never changes a flag or setting, and never returns a secret.
  */
 
 const { classificationEnabled, mediaDownloadEnabled } = require('./switches');
@@ -25,20 +26,12 @@ const MESSAGES = {
   classification_disabled: 'Genre classification is switched off in the code.',
   media_download_disabled: 'Video download is switched off in the code.',
   persistent_validation_database: 'Classification writes are blocked for this database.',
-  no_policy: 'No recurring classification spend policy exists. The owner must prepare and activate one.',
-  recurring_policy_missing: 'No recurring classification spend policy exists. The owner must prepare and activate one.',
-  recurring_policy_inactive: 'The recurring classification spend policy is prepared but not activated.',
-  recurring_policy_paused: 'The recurring classification spend policy is paused.',
-  recurring_policy_revoked: 'The recurring classification spend policy was revoked.',
-  recurring_policy_closed: 'The recurring classification spend policy is closed.',
-  recurring_policy_expired: 'The recurring classification spend policy has expired and must be renewed by the owner.',
   emergency_stop: 'The emergency stop is active. Nothing new starts until an administrator resumes automation.',
   automation_paused: 'Automation is paused from the dashboard. Queued posts continue when it is resumed.',
   automatic_classification_disabled: 'Automatic genre classification is switched off in Automation Settings.',
   automatic_sync_disabled: 'Automatic Instagram sync is switched off in Automation Settings.',
   openai_key_missing: 'The OpenAI key (UGC_OPENAI_API_KEY) is not set on the deployed backend.',
   apify_token_missing: 'The Apify token (APIFY_API_TOKEN) is not set on the deployed backend.',
-  budget_blocked: 'The daily or monthly classification cap is closed. Posts continue when the cap reopens.',
   cron_not_running: 'The dispatcher has not run recently, so nothing is being processed.',
   cron_never_ran: 'The dispatcher has not reported a run yet.',
   mongo_unavailable: 'The database is not reachable.',
@@ -158,31 +151,6 @@ async function readPipelineStatus(options = {}) {
   }
   gates.push(gate('writes', 'Classification writes', writeCode));
 
-  let policyCode = null;
-  let capCode = null;
-  let policy = null;
-  try {
-    const recurring = require('../media/recurringPolicy');
-    const authorized = await recurring.assertRecurringAuthorized({ env, now });
-    if (!authorized.ok) {
-      policyCode = authorized.code;
-    } else {
-      const status = await recurring.readRecurringStatus({ now, code: authorized.policy && authorized.policy.code });
-      const remaining = status && status.remaining ? status.remaining : {};
-      const perItem = Number(authorized.policy && authorized.policy.maxPerContentUsd) || 0;
-      policy = { expiresAt: authorized.policy && authorized.policy.expiresAt ? authorized.policy.expiresAt : null };
-      if ((Number(remaining.authorizedItems) || 0) < 1
-        || (Number(remaining.dailyUsd) || 0) + 1e-9 < perItem
-        || (Number(remaining.monthlyUsd) || 0) + 1e-9 < perItem) {
-        capCode = 'budget_blocked';
-      }
-    }
-  } catch {
-    policyCode = 'mongo_unavailable';
-  }
-  gates.push(gate('policy', 'Recurring spend policy', policyCode));
-  gates.push(gate('caps', 'Daily and monthly caps', policyCode ? null : capCode));
-
   const last = await readDispatchStatus();
   let runCode = null;
   if (!last || !last.lastRunAt) runCode = 'cron_never_ran';
@@ -197,7 +165,6 @@ async function readPipelineStatus(options = {}) {
     running: !blocking,
     blocking: blocking ? { id: blocking.id, code: blocking.code, message: blocking.message } : null,
     gates,
-    policy,
     lastRun: last
       ? {
         at: last.lastRunAt || null,

@@ -28,8 +28,10 @@ function comparisonKey(env = process.env) {
   return String(env.UGC_OPENAI_API_KEY || '').trim();
 }
 
+// AI comparison is manual only and has no approval flag or spend ceiling. It is available when the key is set and
+// the emergency pause is off.
 function isComparisonEnabled(env = process.env) {
-  return env.UGC_AI_COMPARISON_ENABLED === 'true';
+  return Boolean(comparisonKey(env)) && env.UGC_EMERGENCY_PAUSE !== 'true';
 }
 
 function comparisonModel(env = process.env) {

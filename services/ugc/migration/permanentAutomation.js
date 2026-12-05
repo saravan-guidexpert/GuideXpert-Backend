@@ -9,10 +9,13 @@
  * charges, classifications, content, permalinks or historical collection records. Those stay as audit history
  * and are simply no longer consulted to decide whether work may run.
  *
+ * Version 3 turns the legacy budget_blocked classification attempts into ordinary queued posts and records where each
+ * queued post came from. No attempt that reached a provider (submission started or ambiguous) is touched.
+ *
  * It runs lazily from the dispatcher, so no terminal script or manual step is needed.
  */
 
-const MIGRATION_VERSION = 2;
+const MIGRATION_VERSION = 3;
 
 async function ensurePermanentAutomation(options = {}) {
   const env = options.env || process.env;
@@ -60,6 +63,40 @@ async function ensurePermanentAutomation(options = {}) {
     { $set: { classifyAfterCollection: true } }
   );
 
+  // Version 3. A budget_blocked attempt was a post the former spend caps held back. It never reached the provider, so
+  // it simply waits in the queue like every other post. Attempts that started a submission are never touched.
+  const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
+  const UgcContent = require('../../../models/UgcContent');
+  let legacyQueued = 0;
+  let sourceTagged = 0;
+  try {
+    const released = await UgcClassificationAttempt.updateMany(
+      { status: 'budget_blocked', submissionStarted: { $ne: true }, ambiguous: { $ne: true } },
+      { $set: { status: 'awaiting_evidence', failureReason: 'historical_video_queue', queueNextAt: null } }
+    );
+    legacyQueued = released.modifiedCount || 0;
+    const untagged = await UgcClassificationAttempt.find({
+      status: 'awaiting_evidence',
+      failureReason: 'historical_video_queue',
+      $or: [{ queueSource: null }, { queueSource: { $exists: false } }],
+    }).select('_id contentId').limit(5000).lean();
+    if (untagged.length) {
+      const contents = await UgcContent.find({ _id: { $in: untagged.map((row) => row.contentId) } })
+        .select('_id collectionSource').lean();
+      const historical = new Set(contents.filter((row) => row.collectionSource === 'historical_backfill').map((row) => String(row._id)));
+      const operations = untagged.map((row) => ({
+        updateOne: {
+          filter: { _id: row._id, $or: [{ queueSource: null }, { queueSource: { $exists: false } }] },
+          update: { $set: { queueSource: historical.has(String(row.contentId)) ? 'historical' : 'new_post' } },
+        },
+      }));
+      const written = await UgcClassificationAttempt.bulkWrite(operations, { ordered: false });
+      sourceTagged = written.modifiedCount || 0;
+    }
+  } catch {
+    return { ok: false, migrated: false, code: 'queue_normalize_failed' };
+  }
+
   // Verified, active influencers that no administrator ever configured are collected automatically.
   let defaulted = 0;
   try {
@@ -93,7 +130,7 @@ async function ensurePermanentAutomation(options = {}) {
           $each: [{
             action: 'migrated_permanent',
             before: null,
-            after: { version: MIGRATION_VERSION, policiesGivenFirstWindow: filled.modifiedCount || 0, policiesNormalized: normalized.modifiedCount || 0, accountsEnabledByDefault: defaulted },
+            after: { version: MIGRATION_VERSION, policiesGivenFirstWindow: filled.modifiedCount || 0, policiesNormalized: normalized.modifiedCount || 0, accountsEnabledByDefault: defaulted, legacyQueueReleased: legacyQueued, queueSourceTagged: sourceTagged },
             actorId: 'system',
             at: now,
             note: 'Permanent automation mode. Pilot and recurring-policy records are kept as history.',
@@ -114,6 +151,8 @@ async function ensurePermanentAutomation(options = {}) {
     policiesGivenFirstWindow: filled.modifiedCount || 0,
     policiesNormalized: normalized.modifiedCount || 0,
     accountsEnabledByDefault: defaulted,
+    legacyQueueReleased: legacyQueued,
+    queueSourceTagged: sourceTagged,
   };
 }
 

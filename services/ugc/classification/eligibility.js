@@ -2,12 +2,8 @@
 
 const { evidenceFromStoredContent } = require('./evidence');
 const { enqueueClassification } = require('./lifecycle');
-const { peekMediaHandoff } = require('../media/handoff');
 const { classificationWritesBlocked } = require('./writeGate');
-const { admitMultimedia } = require('../media/cost');
-const { resolveClassificationAuthority } = require('../media/classificationAuthority');
 const { assessAutomaticEligibility } = require('./automaticEligibility');
-const { mayRunSameInvocation } = require('../media/budgetMs');
 
 const VISUAL_CONTENT_TYPES = new Set(['reel', 'video', 'carousel', 'image']);
 
@@ -60,89 +56,24 @@ async function noteIngestedContent(content, options = {}) {
         liveSubmission: 'disabled',
       };
     }
-    const handoff = await peekMediaHandoff('instagram', content.platformContentId, { env });
-    if (handoff && handoff.readyCount > 0) {
-      const multimedia = admitMultimedia({}, env);
-      const authority = await resolveClassificationAuthority({ env });
-      const bound = authority.ok ? authority.bound : (authority.bound || { ok: false, code: authority.code });
-      let budgetBlocked = false;
-      const budget = mayRunSameInvocation({
-        remainingMs: options.remainingMs,
-        itemCount: handoff.readyCount,
-        frames: 4,
-      });
-      if (
-        multimedia.admitted
-        && authority.ok
-        && options.sameInvocation !== false
-        && (budget.ok === true || !Number.isFinite(Number(options.remainingMs)))
-      ) {
-        const { processSameInvocationMultimedia } = require('../media/sameInvocation');
-        const processed = await processSameInvocationMultimedia(content, { ...options, env, authority });
-        budgetBlocked = processed.budgetBlocked === true;
-        // processed.processed with ok:false is a paid but schema-invalid response; it is recorded, not re-attempted.
-        if (processed.ok || processed.processed === true) {
-          return {
-            ok: true,
-            eligible: true,
-            recorded: true,
-            processed: processed.processed === true,
-            duplicate: processed.duplicate === true,
-            reason: 'multimedia_same_invocation',
-            state: processed.attempt ? processed.attempt.status : 'queued',
-            liveSubmission: 'disabled',
-            mediaHandoff: handoff,
-          };
-        }
-        if (processed.deferred === true || processed.code === 'invocation_budget_insufficient') {
-          return {
-            ok: true,
-            eligible: false,
-            recorded: false,
-            reason: 'awaiting_multimedia_evidence',
-            state: 'waiting_for_evidence',
-            temporary: true,
-            deferred: true,
-            liveSubmission: 'disabled',
-            mediaHandoff: {
-              readyCount: handoff.readyCount,
-              earliestExpiry: handoff.earliestExpiry,
-              expiresAt: handoff.expiresAt,
-              durable: handoff.durable === true,
-              temporary: true,
-            },
-          };
-        }
-      }
-      return {
-        ok: true,
-        eligible: false,
-        recorded: false,
-        reason: 'awaiting_multimedia_evidence',
-        state: 'waiting_for_evidence',
-        temporary: true,
-        liveSubmission: 'disabled',
-        mediaHandoff: {
-          readyCount: handoff.readyCount,
-          earliestExpiry: handoff.earliestExpiry,
-          expiresAt: handoff.expiresAt,
-          durable: handoff.durable === true,
-          temporary: true,
-        },
-        authorization: authority.ok ? { executable: true, kind: authority.kind } : { executable: false, code: authority.code },
-        budgetBlocked,
-        budget: Number.isFinite(Number(options.remainingMs)) ? budget : undefined,
-      };
+    // Every eligible new post gets a durable attempt now, whether or not its media handoff is still ready. Nothing is
+    // classified here: the classification worker picks the post up (new posts first), uses the ready handoff when
+    // there is one and recovers the media when there is not. A post is never classified from its caption alone.
+    const { enqueueHistoricalClassification } = require('./historicalQueue');
+    const queued = await enqueueHistoricalClassification(content, { env, queueSource: 'new_post' });
+    if (queued.recorded !== true) {
+      return { ok: true, eligible: false, recorded: false, reason: queued.reason || 'queue_not_recorded', liveSubmission: 'disabled' };
     }
     return {
       ok: true,
-      eligible: false,
-      recorded: false,
-      reason: 'media_permanently_unavailable',
-      state: 'human_review_required',
-      temporary: false,
+      eligible: true,
+      recorded: true,
+      processed: false,
+      duplicate: queued.duplicate === true,
+      reason: 'new_post_queued',
+      state: 'queued',
       liveSubmission: 'disabled',
-      // No caption-only enqueue: permanent opportunity is reserved for human verification or a later media-backed pass.
+      attempt: queued.attempt || null,
     };
   }
 

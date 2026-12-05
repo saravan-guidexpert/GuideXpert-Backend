@@ -52,6 +52,12 @@ function applyIntelligenceEdits(row, input) {
     row.detailedGenre = next;
     edits.detailedGenre = next;
   }
+  if (Object.prototype.hasOwnProperty.call(input, 'subgenre')) {
+    const next = clipString(input.subgenre, 100);
+    if (next === undefined) return failure('invalid_intelligence', 'subgenre must be a string or null.');
+    row.subgenre = next;
+    edits.subgenre = next;
+  }
   if (Object.prototype.hasOwnProperty.call(input, 'contentTitle')) {
     const next = clipString(input.contentTitle, 100);
     if (next === undefined) return failure('invalid_intelligence', 'contentTitle must be a string or null.');

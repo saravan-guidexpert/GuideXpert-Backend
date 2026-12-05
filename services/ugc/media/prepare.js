@@ -170,6 +170,22 @@ async function prepareMultimedia(input = {}, options = {}) {
         transcribe: options.transcribe,
       })
       : { submitted: false, code: transcriptionBlocked ? 'exposure_ceiling' : (audio.present ? 'not_required' : 'audio_stream_missing') };
+    if (transcription && transcription.transient === true) {
+      // Speech is likely but the transcription service could not take the request. Nothing was spent. The post waits
+      // and is tried again. It is never classified without audio it should have, and no audio is invented.
+      return {
+        ok: false,
+        code: 'transcription_deferred',
+        reason: 'transcription_deferred',
+        operationalState: 'waiting_for_evidence',
+        deferred: true,
+        attemptConsumed: false,
+        providerCalls: 0,
+        transcriptionSubmitted: false,
+        retryAfterMs: transcription.retryAfterMs || null,
+        report,
+      };
+    }
     const state = transcriptState(audio, transcription);
     const transcriptText = state === 'received_text'
       ? transcription.text.replace(/\s+/g, ' ').trim()
