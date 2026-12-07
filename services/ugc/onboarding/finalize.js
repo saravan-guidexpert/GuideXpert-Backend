@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
+const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const { present } = require('../historical/present');
 const {
   activeJob,
@@ -56,6 +57,10 @@ async function persistFinalizationState(accountId, { status, code, message, hist
 async function applyStoredSyncPreference(account, actorId) {
   const autoSync = !(account.autoOnboarding && account.autoOnboarding.autoSyncEnabled === false);
   if (!autoSync) {
+    const existing = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
+    if (existing && (existing.preferenceSource === 'administrator' || existing.enabled === true || existing.paused === true)) {
+      return { ok: true, changed: false, code: 'administrator_choice_kept', policy: existing, providerRequests: 0 };
+    }
     return configureSchedule(actorId, account._id, { cadence: 'manual_only', enabled: false });
   }
   return enableDefaultAutomaticSync(account._id, actorId);
@@ -92,9 +97,6 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
   if (account.identityStatus !== 'verified' || !account.platformAccountId) {
     return failure('identity_unverified', 'Account identity must be verified before finalizing historical collection.');
   }
-  if (account.onboardingStage === 'paused') {
-    return failure('automatic_paused', 'A paused account cannot start historical collection.');
-  }
 
   const effectiveActorId = account.autoOnboarding.confirmedBy
     || options.actorId
@@ -105,20 +107,8 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
     return failure('unauthorized', 'A confirming administrator is required to finalize onboarding.');
   }
 
-  // Always apply sync preference idempotently (respecting explicit OFF).
-  const syncResult = await applyStoredSyncPreference(account, effectiveActorId);
-  if (syncResult && syncResult.ok === false && syncResult.code !== 'administrator_choice_kept') {
-    await persistFinalizationState(account._id, {
-      status: 'failed',
-      code: syncResult.code || 'sync_preference_failed',
-      message: syncResult.message || 'Automatic synchronization preference could not be stored.',
-      actorId: effectiveActorId,
-      now,
-    });
-    return { ok: false, code: syncResult.code || 'sync_preference_failed', message: syncResult.message, providerRequests: 0 };
-  }
-
-  // Check existing finalization / existing or prior historical job from this onboarding intent.
+  // Check existing finalization / existing or prior historical job BEFORE touching sync preferences.
+  // Once finalized (or completed with no public posts), repeat calls must never overwrite subsequent admin changes.
   const confirmedAt = account.autoOnboarding.confirmedAt ? new Date(account.autoOnboarding.confirmedAt) : null;
   if (account.autoOnboarding.finalizationStatus === 'completed' && account.autoOnboarding.historicalCollectionId) {
     const boundJob = await UgcHistoricalCollection.findById(account.autoOnboarding.historicalCollectionId).lean();
@@ -133,28 +123,80 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
       };
     }
   }
+  if (account.autoOnboarding.finalizationStatus === 'completed' && account.autoOnboarding.finalizationCode === 'no_public_posts') {
+    return {
+      ok: true,
+      alreadyFinalized: true,
+      providerRequests: 0,
+      finalizationStatus: 'completed',
+      code: 'no_public_posts',
+      message: account.autoOnboarding.finalizationMessage || 'No public posts reported on this profile; no historical batch needed.',
+      collection: null,
+    };
+  }
 
   const running = await activeJob(account._id);
+  if (running && ['authorized', 'queued', 'collecting', 'ingesting'].includes(running.status)) {
+    await persistFinalizationState(account._id, {
+      status: 'completed',
+      code: 'historical_authorized',
+      message: 'Historical collection is active with AI classification enabled.',
+      historicalCollectionId: running._id,
+      onboardingStage: account.onboardingStage === 'verified' ? 'initial_collection_pending' : null,
+      actorId: effectiveActorId,
+      now,
+    });
+    return {
+      ok: true,
+      alreadyFinalized: true,
+      providerRequests: 0,
+      finalizationStatus: 'completed',
+      code: 'historical_authorized',
+      collection: present(running),
+    };
+  }
+
+  const latest = running ? null : await latestJob(account._id);
+  if (latest && confirmedAt && new Date(latest.createdAt) >= confirmedAt) {
+    // An intentionally cancelled or completed historical job from this registration must never be recreated.
+    await persistFinalizationState(account._id, {
+      status: 'completed',
+      code: latest.status === 'cancelled' ? 'historical_cancelled' : 'historical_terminal',
+      message: latest.status === 'cancelled'
+        ? 'Historical collection was cancelled and will not be automatically recreated.'
+        : `Historical collection already reached status: ${latest.status}.`,
+      historicalCollectionId: latest._id,
+      onboardingStage: account.onboardingStage === 'verified' ? 'active' : null,
+      actorId: effectiveActorId,
+      now,
+    });
+    return {
+      ok: true,
+      alreadyFinalized: true,
+      providerRequests: 0,
+      finalizationStatus: 'completed',
+      code: latest.status === 'cancelled' ? 'historical_cancelled' : 'historical_terminal',
+      collection: present(latest),
+    };
+  }
+
+  // Apply stored registration sync preference only when not already finalized (keeping any explicit admin choice).
+  if (account.onboardingStage === 'paused') {
+    return failure('automatic_paused', 'A paused account cannot start historical collection.');
+  }
+  const syncResult = await applyStoredSyncPreference(account, effectiveActorId);
+  if (syncResult && syncResult.ok === false && syncResult.code !== 'administrator_choice_kept') {
+    await persistFinalizationState(account._id, {
+      status: 'failed',
+      code: syncResult.code || 'sync_preference_failed',
+      message: syncResult.message || 'Automatic synchronization preference could not be stored.',
+      actorId: effectiveActorId,
+      now,
+    });
+    return { ok: false, code: syncResult.code || 'sync_preference_failed', message: syncResult.message, providerRequests: 0 };
+  }
+
   if (running) {
-    if (['authorized', 'queued', 'collecting', 'ingesting'].includes(running.status)) {
-      await persistFinalizationState(account._id, {
-        status: 'completed',
-        code: 'historical_authorized',
-        message: 'Historical collection is active with AI classification enabled.',
-        historicalCollectionId: running._id,
-        onboardingStage: account.onboardingStage === 'verified' ? 'initial_collection_pending' : null,
-        actorId: effectiveActorId,
-        now,
-      });
-      return {
-        ok: true,
-        alreadyFinalized: true,
-        providerRequests: 0,
-        finalizationStatus: 'completed',
-        code: 'historical_authorized',
-        collection: present(running),
-      };
-    }
     const approvedExisting = await approveHistoricalCollection(
       effectiveActorId,
       account._id,
@@ -189,30 +231,6 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
       finalizationStatus: 'completed',
       code: 'historical_authorized',
       collection: approvedExisting.collection,
-    };
-  }
-
-  const latest = await latestJob(account._id);
-  if (latest && confirmedAt && new Date(latest.createdAt) >= confirmedAt) {
-    // An intentionally cancelled or completed historical job from this registration must never be recreated.
-    await persistFinalizationState(account._id, {
-      status: 'completed',
-      code: latest.status === 'cancelled' ? 'historical_cancelled' : 'historical_terminal',
-      message: latest.status === 'cancelled'
-        ? 'Historical collection was cancelled and will not be automatically recreated.'
-        : `Historical collection already reached status: ${latest.status}.`,
-      historicalCollectionId: latest._id,
-      onboardingStage: account.onboardingStage === 'verified' ? 'active' : null,
-      actorId: effectiveActorId,
-      now,
-    });
-    return {
-      ok: true,
-      alreadyFinalized: true,
-      providerRequests: 0,
-      finalizationStatus: 'completed',
-      code: latest.status === 'cancelled' ? 'historical_cancelled' : 'historical_terminal',
-      collection: present(latest),
     };
   }
 
