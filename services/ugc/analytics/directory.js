@@ -5,6 +5,7 @@ const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
+const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const creators = require('../creatorService');
 const { usable } = require('./metrics');
 const { readCreatorAnalytics } = require('./index');
@@ -52,7 +53,7 @@ function directoryAccount(report) {
 }
 
 async function accessibleAccounts() {
-  const accounts = await UgcCreatorAccount.find({ status: 'active' }).select('_id creatorId platform identityStatus').limit(ACCOUNT_CAP + 1).lean();
+  const accounts = await UgcCreatorAccount.find({ status: 'active' }).select('_id creatorId platform identityStatus platformAccountId').limit(ACCOUNT_CAP + 1).lean();
   const truncated = accounts.length > ACCOUNT_CAP;
   const page = accounts.slice(0, ACCOUNT_CAP);
   const creatorIds = [...new Set(page.map((account) => String(account.creatorId)))];
@@ -72,16 +73,35 @@ async function readAnalyticsOverview(input) {
     accessibleAccounts(),
   ]);
   const accounts = scope.accounts;
-  const instagramAccounts = accounts.filter((account) => account.platform === 'instagram').length;
-  const youtubeAccounts = accounts.filter((account) => account.platform === 'youtube').length;
+  const igAccounts = accounts.filter((account) => account.platform === 'instagram');
+  const ytAccounts = accounts.filter((account) => account.platform === 'youtube');
+  const instagramAccounts = igAccounts.length;
+  const youtubeAccounts = ytAccounts.length;
+  const totalRegisteredAccounts = instagramAccounts + youtubeAccounts;
   const verifiedAccounts = accounts.filter((account) => account.identityStatus === 'verified').length;
+  const pendingVerificationAccounts = accounts.filter((account) => account.identityStatus === 'pending_verification').length;
   const accountIds = accounts.map((account) => account._id);
-  const [collectedRows, latestAccount, latestContent, providerRows] = await Promise.all([
+  const igAccountIds = igAccounts.map((account) => account._id);
+  const ytAccountIds = ytAccounts.map((account) => account._id);
+  const eligibleIgAccounts = igAccounts.filter((account) => account.identityStatus === 'verified' && Boolean(account.platformAccountId));
+  const eligibleIgIds = eligibleIgAccounts.map((account) => account._id);
+  const [collectedRows, igCollectedRows, ytCollectedRows, syncPolicies, latestAccount, latestContent, providerRows] = await Promise.all([
     accountIds.length ? UgcContentAssociation.aggregate([
       { $match: { accountId: { $in: accountIds } } },
       { $group: { _id: '$contentId' } },
       { $count: 'count' },
     ]) : [],
+    igAccountIds.length ? UgcContentAssociation.aggregate([
+      { $match: { accountId: { $in: igAccountIds } } },
+      { $group: { _id: '$contentId' } },
+      { $count: 'count' },
+    ]) : [],
+    ytAccountIds.length ? UgcContentAssociation.aggregate([
+      { $match: { accountId: { $in: ytAccountIds } } },
+      { $group: { _id: '$contentId' } },
+      { $count: 'count' },
+    ]) : [],
+    eligibleIgIds.length ? UgcSyncPolicy.find({ accountId: { $in: eligibleIgIds }, platform: 'instagram' }).select('accountId enabled paused').lean() : [],
     accountIds.length ? UgcAccountMetricSnapshot.find({ accountId: { $in: accountIds } }).sort({ observedAt: -1 }).limit(1).select('observedAt').lean() : [],
     accountIds.length ? UgcContentMetricSnapshot.find({ accountId: { $in: accountIds } }).sort({ observedAt: -1 }).limit(1).select('observedAt').lean() : [],
     accountIds.length ? UgcAccountMetricSnapshot.aggregate([
@@ -90,6 +110,16 @@ async function readAnalyticsOverview(input) {
       { $group: { _id: '$accountId', contentCount: { $first: '$contentCount' }, observedAt: { $first: '$observedAt' } } },
     ]) : [],
   ]);
+  const policyByAccount = new Map(syncPolicies.map((policy) => [String(policy.accountId), policy]));
+  let trackingEnabled = 0;
+  let trackingPaused = 0;
+  let trackingDisabled = 0;
+  for (const account of eligibleIgAccounts) {
+    const policy = policyByAccount.get(String(account._id));
+    if (policy && policy.paused === true) trackingPaused += 1;
+    else if (policy && policy.enabled === true) trackingEnabled += 1;
+    else trackingDisabled += 1;
+  }
   const now = input && input.now ? input.now() : new Date();
   const capabilities = input && input.operational === true ? resolveCapabilities({ approval: input.approval }) : null;
   const platformById = new Map(accounts.map((account) => [String(account._id), account.platform]));
@@ -106,6 +136,8 @@ async function readAnalyticsOverview(input) {
     if (!latestProviderAt || new Date(row.observedAt) > latestProviderAt) latestProviderAt = new Date(row.observedAt);
   }
   const collectedContent = collectedRows[0] ? collectedRows[0].count : 0;
+  const collectedInstagram = igCollectedRows[0] ? igCollectedRows[0].count : 0;
+  const collectedYouTube = ytCollectedRows[0] ? ytCollectedRows[0].count : 0;
   const observationTimes = [latestAccount[0] && latestAccount[0].observedAt, latestContent[0] && latestContent[0].observedAt]
     .filter(Boolean)
     .map((value) => new Date(value));
@@ -115,10 +147,22 @@ async function readAnalyticsOverview(input) {
     contractVersion: 1,
     overview: {
       activeCreators,
+      totalRegisteredAccounts,
       instagramAccounts,
       youtubeAccounts,
       verifiedAccounts,
+      pendingVerificationAccounts,
       collectedContent,
+      collectedByPlatform: {
+        instagram: collectedInstagram,
+        youtube: collectedYouTube,
+      },
+      automaticTracking: {
+        enabled: trackingEnabled,
+        paused: trackingPaused,
+        disabled: trackingDisabled,
+        eligible: eligibleIgAccounts.length,
+      },
       providerReportedContent: providerAccounts > 0 ? providerReported : null,
       providerReportedAccounts: providerAccounts,
       latestObservedAt: iso(latestObservedAt),

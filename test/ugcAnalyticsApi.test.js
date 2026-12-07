@@ -20,6 +20,7 @@ const UgcAccountMetricSnapshot = require('../models/UgcAccountMetricSnapshot');
 const UgcContentMetricSnapshot = require('../models/UgcContentMetricSnapshot');
 const UgcBudgetDay = require('../models/UgcBudgetDay');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
+const UgcSyncPolicy = require('../models/UgcSyncPolicy');
 const ugcAdminRoutes = require('../routes/ugcAdminRoutes');
 
 const admins = new Map();
@@ -297,5 +298,95 @@ describe('UGC analytics API', { timeout: 180000, concurrency: 1 }, () => {
     const creator = await request(`/api/admin/ugc/analytics/creators/${directory.body.creators[0].creatorId}`, { token: tokenFor(granted) });
     assert.equal(creator.status, 200);
     assert.equal(creator.body.creatorOverview.collected.tracked, 3);
+  });
+
+  test('returns database-aggregated KPIs for accounts, tracking, and platform-wise deduplicated content', async () => {
+    const creator = await UgcCreator.findOne({ displayName: 'Example Creator' }).lean();
+    const yt = await UgcCreatorAccount.create({
+      creatorId: creator._id,
+      platform: 'youtube',
+      platformAccountId: 'UC1234567890123456789012',
+      canonicalProfileUrl: 'https://www.youtube.com/@example',
+      normalizedAccountKey: 'youtube:handle:example',
+      identityStatus: 'verified',
+      status: 'active',
+      createdBy: adminId,
+      updatedBy: adminId,
+    });
+    const archivedAccount = await UgcCreatorAccount.create({
+      creatorId: creator._id,
+      platform: 'instagram',
+      platformAccountId: 'archived-ig',
+      canonicalProfileUrl: 'https://www.instagram.com/archived-acc/',
+      normalizedAccountKey: 'instagram:handle:archived-acc',
+      identityStatus: 'verified',
+      status: 'archived',
+      createdBy: adminId,
+      updatedBy: adminId,
+    });
+    await UgcSyncPolicy.create({
+      accountId,
+      creatorId: creator._id,
+      platform: 'instagram',
+      enabled: true,
+      paused: false,
+    });
+    await UgcSyncPolicy.create({
+      accountId: archivedAccount._id,
+      creatorId: creator._id,
+      platform: 'instagram',
+      enabled: true,
+      paused: false,
+    });
+    const ytContent = await UgcContent.create({
+      platform: 'youtube',
+      platformContentId: 'yt-vid-1',
+      contentType: 'video',
+      contentTypeAvailability: 'present',
+      shortsClassification: metric('unsupported'),
+      title: metric('present', 'YT video'),
+      caption: metric('unsupported'),
+      description: metric('unsupported'),
+      permalink: metric('present', 'https://www.youtube.com/watch?v=yt-vid-1'),
+      publishedAt: new Date('2026-02-01T00:00:00.000Z'),
+      publishedAtAvailability: 'present',
+      durationSeconds: metric('present', 60),
+      firstDiscoveredAt: new Date('2026-06-01T00:00:00.000Z'),
+      lastObservedAt: new Date('2026-06-01T00:00:00.000Z'),
+      provider: 'youtube',
+      firstSourceExecutionId: new mongoose.Types.ObjectId(),
+      lastSourceExecutionId: new mongoose.Types.ObjectId(),
+      fieldAvailability: {},
+    });
+    await UgcContentAssociation.create({
+      accountId: yt._id,
+      creatorId: creator._id,
+      contentId: ytContent._id,
+      platform: 'youtube',
+      trackedPlatformAccountId: yt.platformAccountId,
+      relationship: 'owned',
+      collaboratorOwned: false,
+      relationshipEvidence: 'owner_id_matches_tracked_account',
+      publishedAt: ytContent.publishedAt,
+      firstObservedAt: new Date('2026-06-01T00:00:00.000Z'),
+      lastObservedAt: new Date('2026-06-01T00:00:00.000Z'),
+      firstSourceExecutionId: ytContent.firstSourceExecutionId,
+      lastSourceExecutionId: ytContent.lastSourceExecutionId,
+    });
+
+    const res = await request('/api/admin/ugc/analytics/overview', { token: tokenFor(granted) });
+    assert.equal(res.status, 200);
+    const { overview } = res.body;
+    // Active accounts: primary IG (verified) + collaborator IG (pending) + YT (verified) = 3; archived accounts excluded
+    assert.equal(overview.totalRegisteredAccounts, 3);
+    assert.equal(overview.instagramAccounts, 2);
+    assert.equal(overview.youtubeAccounts, 1);
+    assert.equal(overview.verifiedAccounts, 2);
+    assert.equal(overview.pendingVerificationAccounts, 1);
+    // Automatic tracking counts only eligible verified non-archived IG accounts
+    assert.deepEqual(overview.automaticTracking, { enabled: 1, paused: 0, disabled: 0, eligible: 1 });
+    // Unique collected content deduplicates collaborative IG post 'b' across 2 IG accounts (3 IG + 1 YT = 4 total)
+    assert.equal(overview.collectedContent, 4);
+    assert.deepEqual(overview.collectedByPlatform, { instagram: 3, youtube: 1 });
   });
 });
