@@ -854,4 +854,136 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
       global.fetch = previous;
     }
   });
+
+  test('readGenreWorkspace and discoverInfluencers filter by publication timestamp, platform, creatorId, genre, and status without provider calls', async () => {
+    const ownerA = await creator('Creator Alpha');
+    const ownerB = await creator('Creator Beta');
+    const accA = await account(ownerA, 'instagram', 'alpha_ig');
+    const accB = await account(ownerB, 'youtube', 'beta_yt');
+
+    const postEarly = await content('instagram', 'post-early', 'Workout vlog', 'alpha_ig');
+    await UgcContent.updateOne(
+      { _id: postEarly._id },
+      { $set: { publishedAt: new Date('2026-11-20T10:00:00Z'), updatedAt: new Date('2026-12-07T10:00:00Z') } },
+      { timestamps: false },
+    );
+    postEarly.publishedAt = new Date('2026-11-20T10:00:00Z');
+    const postRange = await content('instagram', 'post-range', 'AI workflow demo', 'alpha_ig');
+    await UgcContent.updateOne(
+      { _id: postRange._id },
+      { $set: { publishedAt: new Date('2026-12-05T10:00:00Z') } },
+    );
+    postRange.publishedAt = new Date('2026-12-05T10:00:00Z');
+    const postYoutube = await content('youtube', 'post-yt', 'Study guide', 'beta_yt');
+    await UgcContent.updateOne(
+      { _id: postYoutube._id },
+      { $set: { publishedAt: new Date('2026-12-06T10:00:00Z') } },
+    );
+    postYoutube.publishedAt = new Date('2026-12-06T10:00:00Z');
+    await Promise.all([link(accA, postEarly), link(accA, postRange), link(accB, postYoutube)]);
+
+    const clsRow = (item, extra) => ({
+      contentId: item._id,
+      platform: item.platform,
+      platformContentId: item.platformContentId,
+      sourceAttemptId: new mongoose.Types.ObjectId(),
+      version: 1,
+      idempotencyKey: `k-${item.platformContentId}`,
+      classificationKey: `c-${item.platformContentId}`,
+      evidenceFingerprint: `fp-${item.platformContentId}`,
+      taxonomyVersion: 'ugc-genres-1',
+      promptVersion: 'p1',
+      modelId: 'm1',
+      evidenceMode: 'metadata_only',
+      evidenceTypes: ['caption'],
+      presentationStyle: 'direct_to_camera',
+      promotionalIntent: 'non_promotional',
+      explanation: 'Stored classification fixture.',
+      classifiedAt: NOW,
+      modelOutput: { raw: true },
+      secondaryGenres: [],
+      active: true,
+      ...extra,
+    });
+
+    await UgcContentClassification.create([
+      clsRow(postEarly, {
+        primaryGenre: 'fitness_wellness',
+        confidenceIndicator: 'high',
+        reviewStatus: 'approved',
+        status: 'classified',
+      }),
+      clsRow(postRange, {
+        primaryGenre: 'technology_ai',
+        confidenceIndicator: 'low',
+        reviewStatus: 'unreviewed',
+        reviewRequired: true,
+        status: 'review_required',
+      }),
+      clsRow(postYoutube, {
+        primaryGenre: 'education_learning',
+        confidenceIndicator: 'high',
+        reviewStatus: 'approved',
+        status: 'classified',
+      }),
+    ]);
+
+    const datedWorkspace = await readGenreWorkspace({
+      publishedFrom: '2026-12-04T00:00:00.000Z',
+      publishedTo: '2026-12-07T23:59:59.999Z',
+    });
+    assert.equal(datedWorkspace.eligible, 2);
+    assert.equal(datedWorkspace.sample.classified, 2);
+    assert.equal(datedWorkspace.distribution.some((row) => row.genre === 'fitness_wellness'), false);
+
+    const statusWorkspace = await readGenreWorkspace({ status: 'review_required' });
+    assert.equal(statusWorkspace.eligible, 1);
+    assert.equal(statusWorkspace.sample.reviewRequired, 1);
+
+    // Accurate New posts, Queued (attempts + historical awaiting queue), and Classified metrics
+    const postNewSync = await content('instagram', 'post-sync-new', 'Fresh sync reel', 'alpha_ig');
+    await link(accA, postNewSync);
+    await UgcClassificationAttempt.create({
+      idempotencyKey: 'att-sync-new',
+      contentId: postNewSync._id,
+      platform: 'instagram',
+      platformContentId: 'post-sync-new',
+      evidenceFingerprint: 'fp-sync-new',
+      taxonomyVersion: 'ugc-genres-1',
+      promptVersion: 'p1',
+      modelId: 'm1',
+      status: 'awaiting_evidence',
+      maxAttempts: 3,
+      queueSource: 'new_post',
+    });
+
+    const postBackfillAwaiting = await content('instagram', 'post-backfill-awaiting', 'Imported reel awaiting queue', 'alpha_ig');
+    await UgcContent.updateOne(
+      { _id: postBackfillAwaiting._id },
+      { $set: { collectionSource: 'historical_backfill' } },
+    );
+    await link(accA, postBackfillAwaiting);
+
+    const kpiWorkspace = await readGenreWorkspace({});
+    assert.equal(kpiWorkspace.sample.classified, 3);
+    assert.equal(kpiWorkspace.queued, 2); // 1 awaiting_evidence attempt + 1 historical_backfill awaiting queue
+    assert.equal(kpiWorkspace.pending, 1);
+    assert.equal(kpiWorkspace.awaitingQueue, 1);
+    assert.equal(kpiWorkspace.newPosts, 3); // postEarly, postRange, postNewSync (YouTube & historical_backfill excluded)
+
+    const queuedFiltered = await readGenreWorkspace({ status: 'queued' });
+    assert.equal(queuedFiltered.eligible, 2);
+    assert.equal(queuedFiltered.queued, 2);
+
+    const creatorPlatformDiscovery = await discoverInfluencers({
+      creatorId: String(ownerA._id),
+      platform: 'instagram',
+      genre: 'technology_ai',
+      publishedFrom: '2026-12-04T00:00:00.000Z',
+      publishedTo: '2026-12-07T23:59:59.999Z',
+    });
+    assert.equal(creatorPlatformDiscovery.influencers.length, 1);
+    assert.equal(creatorPlatformDiscovery.influencers[0].creatorId, String(ownerA._id));
+    assert.equal(creatorPlatformDiscovery.influencers[0].matchedPosts, 1);
+  });
 });

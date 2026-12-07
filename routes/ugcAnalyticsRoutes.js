@@ -327,12 +327,18 @@ router.post('/genres/review', gate, handle(async (req, res) => {
 }));
 
 router.get('/genres', gate, handle(async (req, res) => {
-  const input = readQuery(req.query, ['creatorId', 'genre', 'publishedFrom', 'publishedTo', 'evidenceLevel']);
+  const input = readQuery(req.query, ['creatorId', 'platform', 'genre', 'status', 'publishedFrom', 'publishedTo', 'evidenceLevel']);
   sendResult(res, await intelligence.readGenreWorkspace(input));
 }));
 
 router.get('/discovery', gate, handle(async (req, res) => {
   const input = readQuery(req.query, [
+    'creatorId',
+    'genre',
+    'status',
+    'publishedFrom',
+    'publishedTo',
+    'evidenceLevel',
     'dominantGenre',
     'secondaryGenre',
     'detailedGenre',
