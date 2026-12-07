@@ -19,6 +19,8 @@ const { getIitFirstFormSubmissions } = require('../controllers/iitFirstFormContr
 const { getCollegeDostFormSubmissions } = require('../controllers/collegeDostFormController');
 const { getCollegeDostMeetAttendance } = require('../controllers/collegeDostMeetController');
 const { getNatCampaignSubmissions } = require('../controllers/natCampaignController');
+const { getFdpTeacherAttendance } = require('../controllers/fdpTeacherAttendanceController');
+const { getFdpTeacherFeedback } = require('../controllers/fdpTeacherFeedbackController');
 const { getIitSecondFormSubmissions } = require('../controllers/iitSecondFormController');
 const { getTrainingAttendance } = require('../controllers/trainingController');
 const { getTrainingFeedback, getCertifiedCounsellors2627 } = require('../controllers/feedbackController');
@@ -216,6 +218,8 @@ router.get('/iit-first-form-submissions', requireAdmin, getIitFirstFormSubmissio
 router.get('/college-dost-form-submissions', requireAdmin, getCollegeDostFormSubmissions);
 router.get('/college-dost-meet-attendance', requireAdmin, getCollegeDostMeetAttendance);
 router.get('/nat-campaign-submissions', requireAdmin, getNatCampaignSubmissions);
+router.get('/fdp-teacher-attendance', requireAdmin, getFdpTeacherAttendance);
+router.get('/fdp-teacher-feedback', requireAdmin, getFdpTeacherFeedback);
 router.get('/iit-second-form-submissions', requireAdmin, getIitSecondFormSubmissions);
 router.get('/training-attendance', requireAdmin, getTrainingAttendance);
 router.get('/training-feedback', requireAdmin, getTrainingFeedback);

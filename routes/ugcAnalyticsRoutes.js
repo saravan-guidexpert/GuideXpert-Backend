@@ -7,6 +7,9 @@ const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
 const analytics = require('../services/ugc/analytics');
 const directory = require('../services/ugc/analytics/directory');
+const { readContentStudio } = require('../services/ugc/analytics/contentStudio');
+const { readYouTubeOverview } = require('../services/ugc/analytics/youtubeOverview');
+const { readInstagram, listInstagramAccounts } = require('../services/ugc/analytics/instagram');
 const { compareSubjects } = require('../services/ugc/comparison');
 const { parseComparisonQuery } = require('../services/ugc/comparison/request');
 const {
@@ -186,9 +189,20 @@ router.post('/comparisons/history/:id/refresh', gate, handle(async (req, res) =>
   });
 }));
 
+router.get('/instagram/accounts', gate, handle(async (req, res) => {
+  sendResult(res, await listInstagramAccounts(readQuery(req.query, ['q'])));
+}));
+
+router.get('/instagram', gate, handle(async (req, res) => {
+  const input = readQuery(req.query, ['accountIds', 'range', 'topPage', 'accountSort']);
+  sendResult(res, await readInstagram(input));
+}));
+
 router.get('/overview', gate, handle(async (req, res) => {
-  readQuery(req.query);
-  sendResult(res, await directory.readAnalyticsOverview({ operational: true }));
+  const input = readQuery(req.query, ['scope']);
+  sendResult(res, input.scope === 'youtube'
+    ? await readYouTubeOverview()
+    : await directory.readAnalyticsOverview({ operational: true }));
 }));
 
 router.get('/creators', gate, handle(async (req, res) => {
@@ -209,6 +223,13 @@ router.get('/accounts/:accountId/content', gate, handle(async (req, res) => {
 router.get('/accounts/:accountId', gate, handle(async (req, res) => {
   const input = readQuery(req.query);
   sendResult(res, await analytics.readAccountAnalytics({ ...input, accountId: req.params.accountId, operational: true }));
+}));
+
+router.get('/content/studio', gate, handle(async (req, res) => {
+  const input = readQuery(req.query, ['q', 'creatorId', 'accountId', 'primaryGenre', 'secondaryGenre', 'detailedGenre',
+    'topic', 'language', 'classificationStatus', 'reviewStatus', 'evidenceMode', 'contentIntent', 'minLikes', 'maxLikes',
+    'minViews', 'minComments', 'undated', 'activity', 'activityFrom', 'activityTo', 'mode', 'day', 'calendarFrom', 'calendarTo']);
+  sendResult(res, await readContentStudio(input));
 }));
 
 router.get('/content', gate, handle(async (req, res) => {
@@ -306,12 +327,18 @@ router.post('/genres/review', gate, handle(async (req, res) => {
 }));
 
 router.get('/genres', gate, handle(async (req, res) => {
-  const input = readQuery(req.query, ['creatorId', 'genre', 'publishedFrom', 'publishedTo', 'evidenceLevel']);
+  const input = readQuery(req.query, ['creatorId', 'platform', 'genre', 'status', 'publishedFrom', 'publishedTo', 'evidenceLevel']);
   sendResult(res, await intelligence.readGenreWorkspace(input));
 }));
 
 router.get('/discovery', gate, handle(async (req, res) => {
   const input = readQuery(req.query, [
+    'creatorId',
+    'genre',
+    'status',
+    'publishedFrom',
+    'publishedTo',
+    'evidenceLevel',
     'dominantGenre',
     'secondaryGenre',
     'detailedGenre',
