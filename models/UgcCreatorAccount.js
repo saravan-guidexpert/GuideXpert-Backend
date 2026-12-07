@@ -49,6 +49,22 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
     default: 'active',
     required: true,
   },
+  deletionStatus: {
+    type: String,
+    enum: ['requested', 'preparing', 'processing', 'blocked', 'completed', 'failed', null],
+    default: null,
+  },
+  deletionRef: { type: mongoose.Schema.Types.ObjectId, default: null },
+  archiveLifecycle: {
+    type: new mongoose.Schema({
+      onboardingStage: { type: String, default: null, maxlength: 40 },
+      syncEnabled: { type: Boolean, default: null },
+      syncPaused: { type: Boolean, default: null },
+      syncNextEligibleAt: { type: Date, default: null },
+      capturedAt: { type: Date, required: true },
+    }, { _id: false }),
+    default: undefined,
+  },
   identityStatus: {
     type: String,
     enum: ['pending_verification', 'verified'],

@@ -2,6 +2,7 @@
 
 const express = require('express');
 const requireAdmin = require('../middleware/requireAdmin');
+const requireSuperAdmin = require('../middleware/requireSuperAdmin');
 const requireAdminSection = require('../middleware/requireAdminSection');
 const { buildStatus } = require('../services/ugc/flags');
 const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
@@ -103,6 +104,49 @@ router.post('/deletion-requests/:requestKey/process', creatorGate, handle(async 
   const payload = { ...result };
   delete payload.ok;
   res.status(result.ok ? 200 : 409).json({ success: result.ok, ...payload });
+}));
+
+const lifecycle = require('../services/ugc/accountLifecycle');
+const superAdminGate = [requireUgcEnabled, requireAdmin, sectionGate, requireSuperAdmin];
+
+router.get('/account-lifecycle/dashboard', creatorGate, handle(async (_req, res) => {
+  res.status(200).json({ success: true, counts: await lifecycle.dashboardCounts() });
+}));
+
+router.get('/account-lifecycle/accounts', creatorGate, handle(async (req, res) => {
+  res.status(200).json({ success: true, ...await lifecycle.listAccounts(req.query) });
+}));
+
+router.get('/account-lifecycle/deletions', creatorGate, handle(async (req, res) => {
+  res.status(200).json({ success: true, ...await lifecycle.listDeletionHistory(req.query) });
+}));
+
+router.get('/account-lifecycle/pending', creatorGate, handle(async (_req, res) => {
+  res.status(200).json({ success: true, deletions: await lifecycle.listPendingDeletions() });
+}));
+
+router.post('/account-lifecycle/preview', superAdminGate, handle(async (req, res) => {
+  const body = req.body || {};
+  if (Object.keys(body).some((key) => key !== 'accountId')) throw new UgcError('unknown_field', 400, 'The request contains a field that cannot be written.');
+  const preview = await lifecycle.createDeletionPreview(body.accountId, adminId(req));
+  res.status(200).json({ success: true, preview });
+}));
+
+router.post('/account-lifecycle/confirm', superAdminGate, handle(async (req, res) => {
+  const body = req.body || {};
+  const allowed = new Set(['accountId', 'confirmationKey', 'typeToConfirm', 'password']);
+  if (Object.keys(body).some((key) => !allowed.has(key))) throw new UgcError('unknown_field', 400, 'The request contains a field that cannot be written.');
+  if (typeof body.password !== 'string' || !body.password || !(await req.admin.comparePassword(body.password))) {
+    throw new UgcError('reauthentication_required', 401, 'Confirm your Super Admin password to continue.');
+  }
+  const result = await lifecycle.confirmDeletion({ ...body, actorId: adminId(req) });
+  res.status(202).json({ success: true, ...result });
+}));
+
+router.post('/account-lifecycle/deletions/:deletionId/advance', superAdminGate, handle(async (req, res) => {
+  rejectWritableBody(req.body);
+  const deletion = await lifecycle.advanceDeletion(req.params.deletionId, adminId(req));
+  res.status(200).json({ success: true, deletion });
 }));
 
 router.get('/operator-grants/me', creatorGate, handle(async (req, res) => {

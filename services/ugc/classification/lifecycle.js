@@ -377,6 +377,8 @@ async function enqueueClassification(content, evidence, options = {}) {
   }
   const identity = contentIdentity(content);
   if (!identity) return failure('invalid_content', 'A canonical content identity is required.');
+  const { contentHasEligibleAccount } = require('../contentWorkGate');
+  if (!(await contentHasEligibleAccount(identity.contentId))) return failure('account_unavailable', 'No active account remains associated with this content.');
   if (!evidence || evidence.fingerprint == null) return failure('invalid_evidence', 'Evidence is required.');
   const key = idempotencyKey(identity);
   const stored = await findStored(identity.contentId);
@@ -564,6 +566,19 @@ async function deferRejectedAttempt(attempt, err, now) {
 
 async function processAttempt(attempt, evidence, options = {}) {
   if (!attempt || attempt.status !== 'processing') return failure('not_processing', 'Only a claimed attempt can be processed.');
+  const { contentHasEligibleAccount } = require('../contentWorkGate');
+  if (!(await contentHasEligibleAccount(attempt.contentId))) {
+    if (attempt.submissionStarted === true || attempt.ambiguous === true) {
+      return failure('account_deletion_waiting_for_provider', 'A submitted classification must be reconciled before account deletion can finish.');
+    }
+    return finishAttempt(attempt, attempt.leaseToken, {
+      status: 'skipped',
+      error: { code: 'account_unavailable', message: 'No active account remains associated with this content.', retryable: false, submission: null },
+      provider: 'none',
+      modelCalled: false,
+      chargeState: 'none',
+    });
+  }
   const locked = await UgcContentClassification.findOne({ contentId: attempt.contentId, active: true, locked: true }).lean();
   if (locked && options.multimediaUpgrade !== true) {
     return finishAttempt(attempt, attempt.leaseToken, { status: 'skipped', error: { code: 'human_locked', message: 'A human correction is locked.', retryable: false, submission: null } });
@@ -935,6 +950,11 @@ async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
   for (let index = 0; index < limit; index += 1) {
     const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs, platform: 'instagram' });
     if (!attempt) break;
+    const { contentHasEligibleAccount } = require('../contentWorkGate');
+    if (!(await contentHasEligibleAccount(attempt.contentId))) {
+      results.push(await processAttempt(attempt, null, { ...options, now, provider: 'openai', admission }));
+      continue;
+    }
     let evidence = null;
     let contentType = null;
     if (options.evidenceFor) {
@@ -1045,6 +1065,11 @@ async function runClassificationPass(options = {}) {
       claimed += 1;
       const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs });
       if (!attempt) return;
+      const { contentHasEligibleAccount } = require('../contentWorkGate');
+      if (!(await contentHasEligibleAccount(attempt.contentId))) {
+        results.push(await processAttempt(attempt, null, { ...options, now, provider, admission }));
+        continue;
+      }
       const evidence = options.evidenceFor ? await options.evidenceFor(attempt) : await loadStoredEvidence(attempt);
       if (!evidence) {
         results.push(await finishAttempt(attempt, attempt.leaseToken, {

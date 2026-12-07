@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const UgcCreator = require('../../models/UgcCreator');
 const UgcCreatorAccount = require('../../models/UgcCreatorAccount');
 const UgcAccountMetricSnapshot = require('../../models/UgcAccountMetricSnapshot');
+const UgcSyncPolicy = require('../../models/UgcSyncPolicy');
 const { isMongoDuplicateKeyError } = require('../../utils/mongoDuplicateKey');
 const { UgcError } = require('./errors');
 const { parseProfileUrl } = require('./profileUrl');
@@ -445,19 +446,72 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
   const accountObjectId = parseObjectId(accountId, 'Account id');
   const creator = await requireCreator(creatorObjectId);
   const existing = await requireOwnedAccount(creatorObjectId, accountObjectId);
+  if (existing.deletionStatus) {
+    throw new UgcError('account_deletion_locked', 409, 'An account in deletion history cannot be changed or restored.');
+  }
   if (existing.status === status) {
     const retrieval = await retrievalMap([existing]);
     return { account: presentAccount(existing, creator.status, retrieval), unchanged: true };
   }
+  const now = new Date();
+  const syncPolicy = await UgcSyncPolicy.findOne({ accountId: accountObjectId }).lean();
+  const archiveLifecycle = status === 'archived' ? {
+    onboardingStage: existing.onboardingStage || null,
+    syncEnabled: syncPolicy ? syncPolicy.enabled === true : null,
+    syncPaused: syncPolicy ? syncPolicy.paused === true : null,
+    syncNextEligibleAt: syncPolicy?.nextEligibleAt || null,
+    capturedAt: now,
+  } : existing.archiveLifecycle;
   const update = status === 'archived'
-    ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
-    : { status, archivedAt: null, archivedBy: null, updatedBy: adminId };
+    ? {
+      status,
+      archivedAt: now,
+      archivedBy: adminId,
+      updatedBy: adminId,
+      onboardingStage: 'archived',
+      archiveLifecycle,
+    }
+    : {
+      status,
+      archivedAt: null,
+      archivedBy: null,
+      updatedBy: adminId,
+      onboardingStage: archiveLifecycle?.onboardingStage || (existing.identityStatus === 'verified' ? 'active' : 'pending_verification'),
+    };
   const account = await UgcCreatorAccount.findOneAndUpdate(
     { _id: accountObjectId, creatorId: creatorObjectId, status: existing.status },
-    { $set: update },
+    {
+      $set: update,
+      ...(status === 'active' ? { $unset: { archiveLifecycle: 1 } } : {}),
+      $push: {
+        audit: {
+          $each: [{
+            action: status === 'archived' ? 'account_archived' : 'account_restored',
+            actorId: adminId,
+            at: now,
+            note: status === 'archived' ? 'Account removed from active operations.' : 'Account restored to active operations.',
+          }],
+          $slice: -50,
+        },
+      },
+    },
     { new: true }
   ).maxTimeMS(QUERY_MS).lean();
   const current = account || existing;
+  if (account && status === 'archived') {
+    await UgcSyncPolicy.updateOne({ accountId: accountObjectId }, { $set: { paused: true, nextEligibleAt: null } });
+    const { cancelHistoricalCollection } = require('./historical/service');
+    await cancelHistoricalCollection(adminId, accountObjectId);
+  } else if (account && status === 'active' && archiveLifecycle && syncPolicy) {
+    const enabled = archiveLifecycle.syncEnabled === true;
+    await UgcSyncPolicy.updateOne({ accountId: accountObjectId }, { $set: {
+      enabled,
+      paused: enabled && archiveLifecycle.syncPaused === true,
+      nextEligibleAt: enabled && archiveLifecycle.syncPaused !== true
+        ? (archiveLifecycle.syncNextEligibleAt || now)
+        : null,
+    } });
+  }
   return {
     account: presentAccount(current, creator.status, await retrievalMap([current])),
     unchanged: !account,

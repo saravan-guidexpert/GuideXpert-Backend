@@ -36,6 +36,10 @@ const ugcContentSchema = new mongoose.Schema({
   // How the item was first discovered. Only `historical_backfill` is written explicitly; every earlier or
   // ordinary record keeps null. A historical import is queued for video classification and is not caption-classified.
   collectionSource: { type: String, enum: ['historical_backfill', null], default: null },
+  // A deletion worker sets this under a transaction before removing an orphaned item. Association writers
+  // must touch this document before linking it so a concurrently collected shared post cannot be lost.
+  deletionLockRef: { type: mongoose.Schema.Types.ObjectId, default: null },
+  associationRevision: { type: Number, default: 0 },
   firstSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
   lastSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },
   fieldAvailability: { type: mongoose.Schema.Types.Mixed, required: true },
