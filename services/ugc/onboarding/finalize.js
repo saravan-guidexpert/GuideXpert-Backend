@@ -299,6 +299,7 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
   const prepared = await prepareHistoricalCollection(effectiveActorId, account._id, {
     env: options.env || process.env,
     resume: false,
+    automaticOnboarding: true,
   });
   if (!prepared.ok) {
     if (prepared.code === 'no_public_posts') {

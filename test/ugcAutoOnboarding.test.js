@@ -392,7 +392,9 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
           identityStatus: 'verified',
           platformAccountId: '17841400009993',
           onboardingStage: 'verified',
-          verification: { mediaCount: 2, publicAccessibility: 'public' },
+          verification: { mediaCount: null, publicAccessibility: 'public' },
+          'autoOnboarding.finalizationStatus': 'blocked',
+          'autoOnboarding.finalizationCode': 'post_count_unavailable',
         },
       },
     );

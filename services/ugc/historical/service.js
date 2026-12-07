@@ -159,7 +159,10 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
   const resumeFrom = options.resume === false ? null : await resumeBasis(account._id);
   const carried = resumeFrom && resumeFrom.progress ? resumeFrom.progress : null;
   const alreadyCollected = carried ? Number(carried.retrievedUnique || 0) : 0;
+  // The automatic registration owns one historical job, including after it reaches a terminal status.
+  const onboardingJobId = options.automaticOnboarding === true ? account._id : null;
   const base = {
+    ...(onboardingJobId ? { _id: onboardingJobId } : {}),
     accountId: account._id,
     creatorId: account.creatorId,
     requestedBy: actorId,
@@ -201,7 +204,8 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
     created = await UgcHistoricalCollection.create(base);
   } catch (err) {
     if (err && err.code === 11000) {
-      const raced = await activeJob(account._id);
+      const raced = (onboardingJobId && await UgcHistoricalCollection.findById(onboardingJobId).lean())
+        || await activeJob(account._id);
       if (raced) return { ok: true, providerRequests: 0, existing: true, collection: present(raced) };
     }
     throw err;
