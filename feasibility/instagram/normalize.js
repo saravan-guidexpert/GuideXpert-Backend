@@ -165,7 +165,7 @@ function normalizeProfile(provider, raw, collectedAt) {
     followersCount: metric(raw, ['followersCount', 'followers']),
     followingCount: metric(raw, ['followsCount', 'following']),
     postsCount: metric(raw, ['postsCount', 'posts']),
-    isPrivate: metric(raw, ['private', 'ownerPrivate', 'is_private']),
+    isPrivate: metric(raw, ['private', 'isPrivate', 'ownerPrivate', 'is_private']),
     verified: metric(raw, ['verified', 'ownerVerified', 'is_verified']),
     profileUrl: metric(raw, ['url', 'inputUrl']),
     sourceUrl: metric(raw, ['inputUrl', 'url']),

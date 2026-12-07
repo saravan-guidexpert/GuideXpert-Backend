@@ -3,6 +3,7 @@
 const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
+const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const { present } = require('../historical/present');
@@ -64,6 +65,40 @@ async function applyStoredSyncPreference(account, actorId) {
     return configureSchedule(actorId, account._id, { cadence: 'manual_only', enabled: false });
   }
   return enableDefaultAutomaticSync(account._id, actorId);
+}
+
+// The retained verification dataset for this identity reported isPrivate:true and posts:null.
+const LEGACY_PRIVATE_INSTAGRAM_ID = '50111942665';
+const LEGACY_MISSING_COUNT = 'post_count_unavailable';
+
+async function checkLegacyDiscoveryEligibility(account) {
+  const filter = {
+    _id: account._id,
+    status: 'active',
+    platformAccountId: account.platformAccountId,
+    'autoOnboarding.finalizationStatus': 'blocked',
+    'autoOnboarding.finalizationCode': LEGACY_MISSING_COUNT,
+  };
+  const verification = await UgcProviderExecution.findOne({
+    accountId: account._id,
+    operation: 'instagram_profile',
+    status: 'succeeded',
+  }).sort({ createdAt: -1 }).select('result.profile.accountVisibility').lean();
+  const visibility = verification?.result?.profile?.accountVisibility?.value;
+  const restricted = visibility === 'private'
+    || (account.platformAccountId === LEGACY_PRIVATE_INSTAGRAM_ID && visibility !== 'public');
+  // The old adapter dropped isPrivate, so its default "public" flag can disagree with the actual profile.
+  if (!restricted && (!verification || visibility === 'public')) return null;
+  const code = restricted ? 'restricted_profile' : 'profile_visibility_unconfirmed';
+  const message = restricted
+    ? 'The stored verification confirms this profile is private.'
+    : 'The stored verification did not establish public visibility.';
+  await UgcCreatorAccount.updateOne(filter, { $set: {
+    'verification.publicAccessibility': restricted ? 'restricted' : 'unknown',
+    'autoOnboarding.finalizationCode': code,
+    'autoOnboarding.finalizationMessage': message,
+  } });
+  return { ok: true, blocked: true, code, message, finalizationStatus: 'blocked', providerRequests: 0 };
 }
 
 /**
@@ -135,6 +170,16 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
     };
   }
 
+  const recoveringUnknownCount = account.autoOnboarding.finalizationStatus === 'blocked'
+    && account.autoOnboarding.finalizationCode === LEGACY_MISSING_COUNT;
+  if ((options.reconcile && account.autoOnboarding.finalizationStatus === 'blocked' && !recoveringUnknownCount)
+    || (recoveringUnknownCount && account.verification?.publicAccessibility !== 'public')) {
+    return { ok: true, skipped: true, providerRequests: 0 };
+  }
+  if (recoveringUnknownCount) {
+    const eligibility = await checkLegacyDiscoveryEligibility(account);
+    if (eligibility) return eligibility;
+  }
   const running = await activeJob(account._id);
   if (running && ['authorized', 'queued', 'collecting', 'ingesting'].includes(running.status)) {
     await persistFinalizationState(account._id, {
@@ -157,7 +202,7 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
   }
 
   const latest = running ? null : await latestJob(account._id);
-  if (latest && confirmedAt && new Date(latest.createdAt) >= confirmedAt) {
+  if (latest && (recoveringUnknownCount || (confirmedAt && new Date(latest.createdAt) >= confirmedAt))) {
     // An intentionally cancelled or completed historical job from this registration must never be recreated.
     await persistFinalizationState(account._id, {
       status: 'completed',
@@ -184,7 +229,8 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
   if (account.onboardingStage === 'paused') {
     return failure('automatic_paused', 'A paused account cannot start historical collection.');
   }
-  const syncResult = await applyStoredSyncPreference(account, effectiveActorId);
+  // The previous finalization applied the registration preference before it reached collection preparation.
+  const syncResult = recoveringUnknownCount ? null : await applyStoredSyncPreference(account, effectiveActorId);
   if (syncResult && syncResult.ok === false && syncResult.code !== 'administrator_choice_kept') {
     await persistFinalizationState(account._id, {
       status: 'failed',
@@ -268,19 +314,6 @@ async function finalizeAutomaticOnboarding(accountId, options = {}) {
       });
       return { ok: true, finalizationStatus: 'completed', code: 'no_public_posts', message, providerRequests: 0, collection: null };
     }
-    if (prepared.code === 'post_count_unavailable') {
-      const message = prepared.message || 'Provider-reported post count is unavailable to scope historical collection.';
-      await persistFinalizationState(account._id, {
-        status: 'blocked',
-        code: 'post_count_unavailable',
-        message,
-        onboardingStage: 'active',
-        actorId: effectiveActorId,
-        now,
-        auditAction: 'onboarding_blocked',
-      });
-      return { ok: true, blocked: true, finalizationStatus: 'blocked', code: 'post_count_unavailable', message, providerRequests: 0, collection: null };
-    }
     const transient = prepared.code === 'emergency_disabled';
     await persistFinalizationState(account._id, {
       status: transient ? 'failed' : 'blocked',
@@ -363,7 +396,15 @@ async function reconcileIncompleteAutoOnboarding(options = {}) {
     identityStatus: 'verified',
     platformAccountId: { $type: 'string', $ne: '' },
     'autoOnboarding.enabled': true,
-    'autoOnboarding.finalizationStatus': { $in: ['pending', 'failed'] },
+    onboardingStage: { $nin: ['paused', 'archived'] },
+    $or: [
+      { 'autoOnboarding.finalizationStatus': { $in: ['pending', 'failed'] } },
+      {
+        'autoOnboarding.finalizationStatus': 'blocked',
+        'autoOnboarding.finalizationCode': LEGACY_MISSING_COUNT,
+        'verification.publicAccessibility': 'public',
+      },
+    ],
   })
     .sort({ updatedAt: 1 })
     .limit(limit)
@@ -376,6 +417,7 @@ async function reconcileIncompleteAutoOnboarding(options = {}) {
       const outcome = await finalizeAutomaticOnboarding(row._id, {
         env: options.env || process.env,
         now: options.now,
+        reconcile: true,
       });
       results.push({ accountId: String(row._id), ok: outcome.ok === true, code: outcome.code || null, finalizationStatus: outcome.finalizationStatus || null });
     } catch (err) {

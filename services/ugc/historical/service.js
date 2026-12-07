@@ -9,6 +9,7 @@ const { failure } = require('../onboarding/protection');
 const { ACTIVE_STATUSES, TERMINAL_STATUSES } = require('./constants');
 const { estimateCollection } = require('./estimate');
 const { present } = require('./present');
+const { readClassificationSummary } = require('../classification/accountSummary');
 
 const MODES = ['latest_five', 'historical', 'register_only'];
 const BROWSER_EVIDENCE = ['preflight', 'budget', 'spent', 'spentUsd', 'reservedUsd', 'maxItems', 'authorizationKey', 'providerRequests', 'status', 'remainingUsd', 'creditRemainingUsd'];
@@ -44,6 +45,13 @@ async function providerReportedPosts(account) {
   return { posts: fromVerification, at: null };
 }
 
+function discoveryEligibility(account, reportedPosts) {
+  if (reportedPosts == null && account.verification?.publicAccessibility !== 'public') {
+    return failure('profile_visibility_unconfirmed', 'Public visibility is required to discover posts without a reported count.');
+  }
+  return null;
+}
+
 function isVerified(account) {
   return account.identityStatus === 'verified' && Boolean(account.platformAccountId);
 }
@@ -66,8 +74,9 @@ async function resumeBasis(accountId) {
 }
 
 async function refreshAwaiting(job, account) {
-  if (job.status !== 'awaiting_verification' || !isVerified(account)) return job;
+  if (job.status !== 'awaiting_verification' || !isVerified(account) || account.verification?.publicAccessibility === 'restricted') return job;
   const reported = await providerReportedPosts(account);
+  if (discoveryEligibility(account, reported.posts)) return job;
   const alreadyCollected = job.progress ? Number(job.progress.retrievedUnique || 0) : 0;
   const estimated = estimateCollection({ reportedPosts: reported.posts, alreadyCollected });
   if (!estimated.ok) return job;
@@ -77,7 +86,7 @@ async function refreshAwaiting(job, account) {
       $set: {
         status: 'awaiting_cost_approval',
         providerReportedPosts: reported.posts,
-        reportedAt: reported.at || new Date(),
+        reportedAt: reported.posts == null ? null : (reported.at || new Date()),
         estimate: estimated.estimate,
       },
       $push: { stageHistory: stage('awaiting_cost_approval', null, 'Identity verified. Estimate prepared.') },
@@ -103,6 +112,7 @@ async function readHistoricalCollection(accountId, options = {}) {
     initialCollectionMode: account.initialCollectionMode || 'latest_five',
     verified: isVerified(account),
     collection: present(job),
+    classificationSummary: job ? await readClassificationSummary(account._id) : null,
   };
 }
 
@@ -137,15 +147,15 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
   if (account.onboardingStage === 'paused' || account.onboardingStage === 'archived') {
     return failure('automatic_paused', 'A paused or archived influencer cannot start a collection.');
   }
+  if (account.verification?.publicAccessibility === 'restricted') {
+    return failure('account_unavailable', 'A restricted profile cannot start historical collection.');
+  }
   const existing = await activeJob(account._id);
   if (existing) {
     const refreshed = await refreshAwaiting(existing, account);
     return { ok: true, providerRequests: 0, existing: true, collection: present(refreshed) };
   }
   const verified = isVerified(account);
-  if (verified && account.verification && account.verification.publicAccessibility === 'restricted') {
-    return failure('account_unavailable', 'A restricted profile is not collected.');
-  }
   const resumeFrom = options.resume === false ? null : await resumeBasis(account._id);
   const carried = resumeFrom && resumeFrom.progress ? resumeFrom.progress : null;
   const alreadyCollected = carried ? Number(carried.retrievedUnique || 0) : 0;
@@ -166,6 +176,8 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
           savedAt: resumeFrom.checkpoint.savedAt || null,
         },
         progress: carried,
+        executionIds: resumeFrom.executionIds,
+        seenContentIds: resumeFrom.seenContentIds,
       }
       : {}),
   };
@@ -174,11 +186,13 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
     base.stageHistory.push(stage('awaiting_verification', actorId, 'The profile must be verified before an estimate can be shown.'));
   } else {
     const reported = await providerReportedPosts(account);
+    const ineligible = discoveryEligibility(account, reported.posts);
+    if (ineligible) return ineligible;
     const estimated = estimateCollection({ reportedPosts: reported.posts, alreadyCollected });
     if (!estimated.ok) return failure(estimated.code, estimated.message);
     base.status = 'awaiting_cost_approval';
     base.providerReportedPosts = reported.posts;
-    base.reportedAt = reported.at || new Date();
+    base.reportedAt = reported.posts == null ? null : (reported.at || new Date());
     base.estimate = estimated.estimate;
     base.stageHistory.push(stage('awaiting_cost_approval', actorId, 'Estimate prepared. Waiting for explicit approval.'));
   }
@@ -215,6 +229,9 @@ async function approveHistoricalCollection(actorId, accountId, body = {}, option
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.platform !== 'instagram' || account.status !== 'active') return failure('account_unavailable', 'The influencer is not available.');
+  if (account.verification?.publicAccessibility === 'restricted') {
+    return failure('account_unavailable', 'A restricted profile cannot start historical collection.');
+  }
   let job = await activeJob(account._id);
   if (!job) return failure('historical_not_requested', 'No historical collection is waiting for approval.');
   job = await refreshAwaiting(job, account);
@@ -222,10 +239,12 @@ async function approveHistoricalCollection(actorId, accountId, body = {}, option
     return failure(
       job.status === 'awaiting_verification' ? 'identity_unverified' : 'historical_not_awaiting_approval',
       job.status === 'awaiting_verification'
-        ? 'Verify the profile first. The estimate and approval need the provider-reported post count.'
+        ? 'Verify the profile before approving historical collection.'
         : 'This historical collection is not waiting for approval.'
     );
   }
+  const ineligible = discoveryEligibility(account, job.providerReportedPosts);
+  if (ineligible) return ineligible;
   if (body.confirmed !== true) return failure('confirmation_required', 'Explicit confirmation is required.');
   if (body.classifyAfterCollection != null && typeof body.classifyAfterCollection !== 'boolean') {
     return failure('invalid_classification_choice', 'Choose whether the collected posts are classified automatically.');

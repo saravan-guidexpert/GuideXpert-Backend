@@ -198,13 +198,14 @@ async function readStats(job, execution, ingested) {
     ? await UgcContent.find({ platform: 'instagram', platformContentId: { $in: unique } }).select('_id platformContentId firstSourceExecutionId publishedAt').lean()
     : [];
   const earlier = new Set((job.executionIds || []).map(String).filter((id) => id !== String(execution._id)));
-  const newlyStored = contents.filter((row) => String(row.firstSourceExecutionId) === String(execution._id)).length;
-  const priorBatch = contents.filter((row) => earlier.has(String(row.firstSourceExecutionId))).length;
-  const previouslyExisting = contents.length - newlyStored - priorBatch;
-  const fresh = newlyStored + previouslyExisting;
-  const freshIds = contents
-    .filter((row) => !earlier.has(String(row.firstSourceExecutionId)))
-    .map((row) => row._id);
+  const seen = new Set((job.seenContentIds || []).map(String));
+  const storedKeys = new Set(ingested.ingestion?.progress?.completedKeys || []);
+  const persisted = contents.filter((row) => storedKeys.has(row.platformContentId));
+  const freshRows = persisted.filter((row) => !seen.has(String(row._id)) && !earlier.has(String(row.firstSourceExecutionId)));
+  const newlyStored = freshRows.filter((row) => String(row.firstSourceExecutionId) === String(execution._id)).length;
+  const fresh = freshRows.length;
+  const previouslyExisting = fresh - newlyStored;
+  const freshIds = freshRows.map((row) => row._id);
   const collaborator = freshIds.length
     ? await UgcContentAssociation.countDocuments({ accountId: job.accountId, contentId: { $in: freshIds }, relationship: 'collaborator' })
     : 0;
@@ -217,15 +218,16 @@ async function readStats(job, execution, ingested) {
   const tail = dated.slice(Math.floor(dated.length / 2)).filter(Boolean);
   const all = dated.filter(Boolean);
   const byTime = (left, right) => left.getTime() - right.getTime();
+  const returned = execution.result?.datasetItems ?? keys.length;
   return {
-    returned: keys.length,
-    unique: unique.length,
+    returned,
     newlyStored,
     previouslyExisting,
     fresh,
-    duplicates: keys.length - fresh,
+    freshIds,
+    duplicates: keys.length - unique.length + persisted.length - fresh,
     collaborator,
-    failed: Math.max(ingestionFailed, unique.length - contents.length),
+    failed: Math.max(ingestionFailed, unique.length - persisted.length) + Math.max(0, returned - keys.length),
     tailOldest: tail.length ? tail.sort(byTime)[0] : null,
     oldest: all.length ? [...all].sort(byTime)[0] : null,
     newest: all.length ? [...all].sort(byTime)[all.length - 1] : null,
@@ -239,21 +241,25 @@ async function settleSuccess(job, execution, ingested, clock) {
   const spent = known ? round6(execution.actualUsd) : 0;
   // An unreported charge is recorded as an estimate for the ledger. It never stops or delays collection.
   const unresolved = known ? 0 : round6(Number(execution.estimatedUsd) || 0);
-  // A short batch means the feed ended. An unreported charge does not change that: it is a ledger fact, not a stop.
-  const exhausted = stats.returned < chunk.limit;
+  // A short, usable dataset signals the end of the feed. Charge availability is tracked separately.
+  const exhausted = !job.cancelRequestedAt && stats.returned < chunk.limit && stats.failed === 0;
   const nextDate = stats.tailOldest ? checkpointDate(stats.tailOldest) : null;
   const previousDate = (job.checkpoint && job.checkpoint.olderThanDate) || null;
   const stalled = !exhausted && (!nextDate || (previousDate && nextDate >= previousDate) || (stats.returned === chunk.limit && stats.fresh === 0));
   let status = 'queued';
   let stopReason = null;
-  if (exhausted) {
-    const collectedAfter = Number(job.progress && job.progress.retrievedUnique || 0) + stats.fresh;
-    // A short feed is only "completed" when it lands on the provider-reported count. Anything else stays incomplete.
-    status = reportedCoverage(job.providerReportedPosts, collectedAfter) === 'matches' ? 'completed' : 'partially_completed';
-    stopReason = 'feed_exhausted';
-  } else if (job.cancelRequestedAt) {
+  const collectedAfter = Number(job.progress && job.progress.retrievedUnique || 0) + stats.fresh;
+  if (job.cancelRequestedAt) {
     status = 'cancelled';
     stopReason = 'cancelled_by_operator';
+  } else if (exhausted) {
+    // A short feed is only "completed" when it lands on the provider-reported count. Anything else stays incomplete.
+    const matched = reportedCoverage(job.providerReportedPosts, collectedAfter) === 'matches';
+    status = matched && !job.progress?.failed ? 'completed' : 'partially_completed';
+    stopReason = 'feed_exhausted';
+  } else if (stats.returned < chunk.limit && stats.failed > 0) {
+    status = collectedAfter > 0 ? 'partially_completed' : 'failed';
+    stopReason = 'batch_incomplete';
   } else if (stalled) {
     status = 'partially_completed';
     stopReason = !nextDate ? 'checkpoint_unavailable' : 'checkpoint_stalled';
@@ -307,6 +313,7 @@ async function settleSuccess(job, execution, ingested, clock) {
         'progress.failed': stats.failed,
         'progress.collaboratorContent': stats.collaborator,
       },
+      $addToSet: { seenContentIds: { $each: stats.freshIds } },
       $push: { stageHistory: stage(status, stopReason || `Batch ${chunk.index + 1} stored ${stats.newlyStored} new posts.`) },
     },
     { new: true }
@@ -471,12 +478,16 @@ async function driveExecution(job, ctx, clock) {
 
 async function stepJob(job, ctx, clock) {
   const [account, creator] = await Promise.all([
-    UgcCreatorAccount.findById(job.accountId).select('status').lean(),
+    UgcCreatorAccount.findById(job.accountId).select('status verification.publicAccessibility').lean(),
     UgcCreator.findById(job.creatorId).select('status').lean(),
   ]);
   const inFlight = Boolean(job.currentChunk);
   if (!inFlight && (!account || account.status !== 'active' || !creator || creator.status !== 'active')) {
     return finalize(job, clock, 'cancelled', 'account_unavailable');
+  }
+  if (!job.currentChunk?.executionId && account?.verification?.publicAccessibility === 'restricted') {
+    const status = job.progress?.retrievedUnique > 0 ? 'partially_completed' : 'failed';
+    return finalize(job, clock, status, 'restricted_profile');
   }
   if (inFlight && job.currentChunk.executionId) return driveExecution(job, ctx, clock);
   if (inFlight) return startExecution(job, ctx, clock);

@@ -514,20 +514,22 @@ function createExecutionEngine(options = {}) {
       }
       return { profile: presented.profile };
     }
+    const history = execution.operation === HISTORY_OPERATION;
     const content = [];
     // A historical batch never captures temporary media. Without a handoff there is nothing for the
     // multimedia classifier to pick up, so an import cannot start AI work.
-    const presentOptions = execution.operation === HISTORY_OPERATION ? { skipMediaHandoff: true } : {};
+    const presentOptions = history ? { skipMediaHandoff: true } : {};
     for (const item of items) {
       const presented = await presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId }, presentOptions);
       if (!presented.ok || !presented.content) continue;
+      if (history && (item.error || item.errorMessage || !presented.content.platformContentId.value)) continue;
       const ownerId = presented.content.platformAccountId.value;
       presented.content.collaboratorOwned = Boolean(execution.request.trackedAccountId)
         && ownerId != null
         && ownerId !== execution.request.trackedAccountId;
       content.push(presented.content);
     }
-    return { content };
+    return history ? { content, datasetItems: items.length } : { content };
   }
 
   async function finishInstagramRun(execution, run, startedAt) {

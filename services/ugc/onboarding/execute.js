@@ -16,6 +16,7 @@ function presentField(field) {
 
 function identityFromProfile(profile) {
   if (!profile) return null;
+  const visibility = presentField(profile.accountVisibility);
   return {
     platformAccountId: presentField(profile.platformAccountId),
     username: presentField(profile.handle),
@@ -23,9 +24,10 @@ function identityFromProfile(profile) {
     biography: presentField(profile.biography) || '',
     followers: presentField(profile.followerCount),
     following: presentField(profile.followingCount),
-    posts: presentField(profile.contentCount),
+    posts: profile.contentCount?.availability === 'zero' ? 0 : presentField(profile.contentCount),
     profileImageRef: presentField(profile.avatarUrl) || '',
-    restricted: presentField(profile.accountVisibility) === 'private',
+    restricted: visibility === 'private',
+    visibilityKnown: visibility === 'public' || visibility === 'private',
   };
 }
 

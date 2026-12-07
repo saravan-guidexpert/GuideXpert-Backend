@@ -90,6 +90,7 @@ const ugcHistoricalCollectionSchema = new mongoose.Schema({
     }, { _id: false }),
     default: null,
   },
+  seenContentIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
   executionIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
 
   ingestAttempts: count,

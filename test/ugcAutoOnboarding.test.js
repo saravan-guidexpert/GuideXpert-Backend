@@ -79,7 +79,7 @@ function request(urlPath, { token, method = 'GET', body } = {}) {
 
 let globalRunSeq = 0;
 
-function makeMockProvider({ failProfile = false, posts = 4, restricted = false, pid = '9900112233' } = {}) {
+function makeMockProvider({ failProfile = false, posts = 4, restricted = false, countField = { postsCount: posts }, privacyField = { private: restricted }, pid = '9900112233' } = {}) {
   const calls = { profile: 0, history: 0 };
   const datasets = new Map();
   const feed = Array.from({ length: posts }, (_, index) => {
@@ -118,8 +118,8 @@ function makeMockProvider({ failProfile = false, posts = 4, restricted = false, 
           biography: 'Bio',
           followersCount: 12000,
           followsCount: 120,
-          postsCount: posts,
-          private: restricted,
+          ...countField,
+          ...privacyField,
         }]);
         return {
           status: 201,
@@ -276,6 +276,45 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
     assert.equal(statusRes.body.historical.progress.stored, 4);
   });
 
+  for (const scenario of [
+    { name: 'missing count', countField: {}, expected: null },
+    { name: 'null count', countField: { postsCount: null }, expected: null },
+    { name: 'zero count', countField: { postsCount: 0 }, expected: 0 },
+    { name: 'valid count', countField: { postsCount: 4 }, expected: 4 },
+    { name: 'unconfirmed visibility', countField: {}, expected: null, privacyField: {}, blockedFor: 'profile_visibility_unconfirmed' },
+    { name: 'private alias', countField: {}, expected: null, privacyField: { isPrivate: true } },
+    { name: 'restricted profile', countField: {}, expected: null, privacyField: { private: true } },
+  ]) {
+    test(`verification keeps ${scenario.name} distinct when finalizing historical collection`, async () => {
+      const reg = await registerInfluencer(operator._id, { identity: 'auto.creator', autoOnboarding: true });
+      const accountId = reg.account.id;
+      const { engine, calls } = makeMockProvider(scenario);
+      const result = await approveVerification(operator._id, accountId, { engine });
+      assert.equal(result.ok, true);
+      const account = await UgcCreatorAccount.findById(accountId).lean();
+      assert.equal(account.verification.mediaCount, scenario.expected);
+      const job = await UgcHistoricalCollection.findOne({ accountId }).lean();
+      if (scenario.blockedFor) {
+        assert.equal(account.verification.publicAccessibility, 'unknown');
+        assert.equal(account.autoOnboarding.finalizationCode, scenario.blockedFor);
+        assert.equal(job, null);
+      } else if (scenario.privacyField) {
+        assert.equal(account.verification.publicAccessibility, 'restricted');
+        assert.equal(account.autoOnboarding.finalizationCode, 'restricted_profile');
+        assert.equal(job, null);
+      } else if (scenario.expected === 0) {
+        assert.equal(account.autoOnboarding.finalizationCode, 'no_public_posts');
+        assert.equal(job, null);
+      } else {
+        assert.equal(job.status, 'authorized');
+        assert.equal(job.providerReportedPosts, scenario.expected);
+        assert.equal(job.estimate.scopeItems, scenario.expected);
+        if (scenario.expected === null) assert.equal(job.estimate.estimatedUsd, null);
+      }
+      assert.deepEqual(calls, { profile: 1, history: 0 });
+    });
+  }
+
   test('explicit automatic synchronization OFF stays disabled while historical collection & classification still run', async () => {
     const reg = await request('/api/admin/ugc/influencers', {
       token: tokenFor(operator),
@@ -311,7 +350,7 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
     assert.equal(jobs[0].classifyAfterCollection, true);
   });
 
-  test('reconciles interrupted onboarding finalization via dispatcher without re-verifying or touching legacy/cancelled/archived records', async () => {
+  test('recovers a legacy missing-count block via dispatcher without re-verification or duplicate jobs', async () => {
     // 1. Legacy existing account without autoOnboarding -> untouched by reconciliation
     const legacy = await registerInfluencer(operator._id, { identity: 'legacy.account', displayName: 'Legacy' });
     await UgcCreatorAccount.updateOne(
@@ -333,7 +372,9 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
           identityStatus: 'verified',
           platformAccountId: '17841400009992',
           onboardingStage: 'verified',
-          verification: { mediaCount: 2, publicAccessibility: 'public', displayName: 'Stuck Account' },
+          verification: { mediaCount: null, publicAccessibility: 'public', displayName: 'Stuck Account' },
+          'autoOnboarding.finalizationStatus': 'blocked',
+          'autoOnboarding.finalizationCode': 'post_count_unavailable',
         },
       },
     );
@@ -364,7 +405,22 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
       createdAt: new Date(Date.now() + 1000),
     });
 
-    const { engine } = makeMockProvider({ posts: 2, pid: '17841400009992' });
+    // This fixture represents the legacy normalization defect for the reported registration.
+    const privateAcc = await registerInfluencer(operator._id, {
+      identity: 'private.legacy',
+      displayName: 'Private legacy account',
+      autoOnboarding: true,
+    });
+    await UgcCreatorAccount.updateOne({ _id: privateAcc.account.id }, { $set: {
+      identityStatus: 'verified',
+      platformAccountId: '50111942665',
+      onboardingStage: 'active',
+      verification: { mediaCount: null, publicAccessibility: 'public' },
+      'autoOnboarding.finalizationStatus': 'blocked',
+      'autoOnboarding.finalizationCode': 'post_count_unavailable',
+    } });
+    await configureSchedule(operator._id, stuck.account.id, { cadence: 'manual_only', enabled: false });
+    const { engine, calls } = makeMockProvider({ posts: 2, pid: '17841400009992' });
     setScheduledSimulation({ engine, historicalEngine: engine, now: () => new Date('2026-12-07T12:00:00.000Z') });
     const dispatchRes = await handleDispatchRequest({
       env: { ...process.env, UGC_DISPATCHER_ENABLED: 'true', UGC_SCHEDULED_SIMULATION: 'fixture' },
@@ -385,7 +441,18 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
     assert.equal(stuckAcc.autoOnboarding.finalizationStatus, 'completed');
     const stuckJobs = await UgcHistoricalCollection.find({ accountId: stuck.account.id }).lean();
     assert.equal(stuckJobs.length, 1);
-    assert.equal(stuckJobs[0].status, 'completed');
+    assert.equal(stuckJobs[0].status, 'partially_completed');
+    assert.equal(stuckJobs[0].stopReason, 'feed_exhausted');
+    assert.equal(stuckJobs[0].providerReportedPosts, null);
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), 2);
+    assert.equal(calls.profile, 0);
+    const corrected = await UgcCreatorAccount.findById(privateAcc.account.id).lean();
+    assert.equal(corrected.verification.publicAccessibility, 'restricted');
+    assert.equal(corrected.autoOnboarding.finalizationCode, 'restricted_profile');
+    assert.equal(await UgcHistoricalCollection.countDocuments({ accountId: privateAcc.account.id }), 0);
+    assert.equal((await UgcSyncPolicy.findOne({ accountId: stuck.account.id }).lean()).enabled, false);
+    await finalizeAutomaticOnboarding(stuck.account.id);
+    assert.equal(await UgcHistoricalCollection.countDocuments({ accountId: stuck.account.id }), 1);
     assert.equal(stuckJobs[0].classifyAfterCollection, true);
   });
 

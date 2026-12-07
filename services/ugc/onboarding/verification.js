@@ -97,7 +97,7 @@ async function applyVerifiedIdentity(actorId, accountId, profile = {}) {
           followerCount: publicCount(profile.followers),
           followingCount: publicCount(profile.following),
           mediaCount: publicCount(profile.posts),
-          publicAccessibility: profile.restricted === true ? 'restricted' : 'public',
+          publicAccessibility: profile.restricted === true ? 'restricted' : (profile.visibilityKnown === false ? 'unknown' : 'public'),
         },
       },
       $push: { audit: { action: 'identity_verified', actorId, at: now, note: keyTaken ? 'Username kept because another registration uses the reported handle.' : 'Platform id stored.' } },
