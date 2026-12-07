@@ -14,6 +14,7 @@ const { PROMPT_VERSION } = require('./prompt');
 const { TAXONOMY_VERSION } = require('./taxonomy');
 const { approvedModelId } = require('./gemini');
 const { MAX_ATTEMPTS } = require('./lifecycle');
+const { contentHasEligibleAccount } = require('../contentWorkGate');
 
 const QUEUE_MARKER = 'historical_video_queue';
 // budget_blocked is a legacy status from the former spend caps. Such rows are ordinary queued posts now.
@@ -65,6 +66,9 @@ async function enqueueHistoricalClassification(content, options = {}) {
   }
   if (!content || !content._id || content.platform !== 'instagram' || !content.platformContentId) {
     return queueResult({ reason: 'not_instagram_content' });
+  }
+  if (!(await contentHasEligibleAccount(content._id))) {
+    return queueResult({ reason: 'account_unavailable' });
   }
   const UgcContentClassification = require('../../../models/UgcContentClassification');
   const [existing, activeClassification] = await Promise.all([
@@ -311,6 +315,13 @@ async function processQueuedAttempt(attempt, options = {}) {
       { $set: { status: 'skipped', error: { code: 'historical_content_missing', message: 'This queued post is no longer available for video genre classification.', retryable: false, submission: null } } }
     );
     return { ok: true, code: 'historical_content_missing', processed: 0, attemptId: String(attempt._id) };
+  }
+  if (!(await contentHasEligibleAccount(content._id))) {
+    await UgcClassificationAttempt.updateOne(
+      { _id: attempt._id, submissionStarted: { $ne: true }, status: { $in: QUEUE_STATUSES } },
+      { $set: { status: 'skipped', error: { code: 'account_unavailable', message: 'No active account remains associated with this post.', retryable: false, submission: null } } },
+    );
+    return { ok: true, code: 'account_unavailable', processed: 0, attemptId: String(attempt._id) };
   }
   let result;
   try {

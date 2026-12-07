@@ -34,12 +34,18 @@ async function loadContext(input, expected) {
   const observedAt = new Date(input.observedAt);
   if (Number.isNaN(observedAt.getTime())) return failure('invalid_timestamp', 'The observation time is not a valid timestamp.');
   const account = await UgcCreatorAccount.findById(input.accountId).lean();
-  if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
+  if (!account) return failure('account_unavailable', 'The tracked account is not active.');
   const execution = await UgcProviderExecution.findById(input.sourceExecutionId).lean();
   if (!execution) return failure('execution_not_found', 'The source execution does not exist.');
   if (String(execution.accountId) !== String(account._id) || execution.platform !== account.platform) {
     return failure('execution_mismatch', 'The source execution belongs to a different account.');
   }
+  if (account.deletionStatus) return failure('account_deletion_in_progress', 'Data for this account is being removed.');
+  const archivedBeforeExecution = account.status === 'archived'
+    && account.archivedAt
+    && execution.createdAt
+    && new Date(execution.createdAt).getTime() <= new Date(account.archivedAt).getTime();
+  if (account.status !== 'active' && !archivedBeforeExecution) return failure('account_unavailable', 'The tracked account is not active.');
   if (execution.status !== 'succeeded') return failure('execution_not_succeeded', 'Only a succeeded execution can be persisted.');
   if (!expected.has(execution.operation)) return failure('operation_mismatch', 'This execution operation does not produce that record.');
   return { ok: true, account, execution, observedAt };
@@ -101,6 +107,7 @@ async function saveContent(spec) {
   if (existing.ownerPlatformAccountId && spec.ownerPlatformAccountId && existing.ownerPlatformAccountId !== spec.ownerPlatformAccountId) {
     return { conflict: true, content: existing.toObject() };
   }
+  if (existing.deletionLockRef) return { conflict: true, contentDeleting: true, content: existing.toObject() };
   const set = {};
   const observed = spec.observedAt.getTime();
   if (!existing.ownerPlatformAccountId && spec.ownerPlatformAccountId) set.ownerPlatformAccountId = spec.ownerPlatformAccountId;
@@ -163,6 +170,12 @@ async function saveAssociation(spec) {
     if (Object.keys(set).length > 0) await UgcContentAssociation.updateOne({ _id: existing._id }, { $set: set });
     return { created: false, association: await UgcContentAssociation.findById(existing._id).lean() };
   }
+  const linkPermit = await UgcContent.findOneAndUpdate(
+    { _id: spec.contentId, deletionLockRef: null },
+    { $inc: { associationRevision: 1 } },
+    { new: true },
+  ).select('_id').lean();
+  if (!linkPermit) return { conflict: true, contentDeleting: true };
   try {
     const created = await UgcContentAssociation.create({
       accountId: spec.accountId,
@@ -271,7 +284,7 @@ async function persistContentItem(input) {
       }),
     },
   });
-  if (saved.conflict) return failure('identity_conflict', 'The stored content owner does not match this observation.');
+  if (saved.conflict) return failure(saved.contentDeleting ? 'content_deletion_in_progress' : 'identity_conflict', saved.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored content owner does not match this observation.');
   if (input.interruptAfter === 'content') {
     throw Object.assign(new Error('Persistence stopped after the content record.'), { code: 'interrupted' });
   }
@@ -287,7 +300,7 @@ async function persistContentItem(input) {
     observedAt: context.observedAt,
     sourceExecutionId: context.execution._id,
   });
-  if (associated.conflict) return failure('ownership_conflict', 'The stored account relationship does not match this observation.');
+  if (associated.conflict) return failure(associated.contentDeleting ? 'content_deletion_in_progress' : 'ownership_conflict', associated.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored account relationship does not match this observation.');
   if (input.interruptAfter === 'association') {
     throw Object.assign(new Error('Persistence stopped after the account association.'), { code: 'interrupted' });
   }

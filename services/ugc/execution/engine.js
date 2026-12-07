@@ -110,6 +110,7 @@ function createExecutionEngine(options = {}) {
     if (!account) return failure('account_not_found', 'Account not found for this creator.');
     if (creator.status !== 'active') return failure('creator_archived', 'Archived creators cannot start an execution.');
     if (account.status !== 'active') return failure('account_archived', 'Archived accounts cannot start an execution.');
+    if (account.deletionStatus) return failure('account_deletion_in_progress', 'An account in deletion cannot start an execution.');
     if (account.platform !== platform) return failure('invalid_configuration', 'The account platform does not match the operation.');
     const unrestricted = input.unrestricted === true;
     // Permanent automation does not stop on a failed run whose charge was never reported. A run that may still be

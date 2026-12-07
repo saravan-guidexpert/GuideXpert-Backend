@@ -27,6 +27,7 @@ ugcContentAssociationSchema.index(
   { accountId: 1, contentId: 1 },
   { unique: true, name: 'ugc_content_association_account' }
 );
+ugcContentAssociationSchema.index({ contentId: 1, accountId: 1 }, { name: 'ugc_content_association_content' });
 ugcContentAssociationSchema.index(
   { creatorId: 1, publishedAt: -1, contentId: 1 },
   { name: 'ugc_content_association_creator' }
