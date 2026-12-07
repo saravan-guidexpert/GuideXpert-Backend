@@ -168,6 +168,12 @@ function buildOnboardingRouter() {
     send(res, await registration.readOnboardingStatus(req.params.accountId));
   }));
 
+  router.post('/:accountId/finalize', gate, handle(async (req, res) => {
+    const admin = await permit(req, 'manage_creators');
+    const { finalizeAutomaticOnboarding } = require('../services/ugc/onboarding/finalize');
+    send(res, await finalizeAutomaticOnboarding(req.params.accountId, { actorId: admin._id }));
+  }));
+
   return router;
 }
 

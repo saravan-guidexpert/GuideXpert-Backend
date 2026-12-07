@@ -52,6 +52,22 @@ function metricValue(metric) {
   return metric.value;
 }
 
+function presentAutoOnboarding(auto) {
+  if (!auto || auto.enabled !== true) return null;
+  return {
+    enabled: true,
+    initialCollectionMode: auto.initialCollectionMode || 'historical',
+    classifyAfterCollection: auto.classifyAfterCollection !== false,
+    autoSyncEnabled: auto.autoSyncEnabled !== false,
+    confirmedAt: auto.confirmedAt || null,
+    finalizationStatus: auto.finalizationStatus || 'pending',
+    finalizationCode: auto.finalizationCode || null,
+    finalizationMessage: auto.finalizationMessage || null,
+    finalizedAt: auto.finalizedAt || null,
+    historicalCollectionId: auto.historicalCollectionId ? String(auto.historicalCollectionId) : null,
+  };
+}
+
 function present(account, creator, policy, facts = {}) {
   const storedFollowers = account.verification && Number.isFinite(account.verification.followerCount)
     ? account.verification.followerCount
@@ -83,6 +99,8 @@ function present(account, creator, policy, facts = {}) {
     collectedContent: Number.isInteger(facts.collectedContent) ? facts.collectedContent : 0,
     latestCollectionStatus: facts.latestCollectionStatus || (pilotProtected ? 'recurring_pilot' : 'not_started'),
     historicalCollection: facts.historicalCollection || null,
+    initialCollectionMode: account.initialCollectionMode || 'latest_five',
+    autoOnboarding: presentAutoOnboarding(account.autoOnboarding),
     // Pausing switches collection off and records the pause, so a paused policy is reported as paused.
     automaticSynchronization: policy && policy.paused === true ? 'paused' : (policy && policy.enabled === true ? 'enabled' : 'disabled'),
     cadence: policy ? policy.cadence || null : null,
@@ -108,6 +126,18 @@ async function registerInfluencer(actorId, input = {}) {
   const tags = tagsOf(input.tags);
   if (notes == null || displayName == null || tags == null) return failure('invalid_request', 'The registration fields are not valid.');
   if (input.priority != null && !PRIORITIES.has(input.priority)) return failure('invalid_request', 'Priority is not valid.');
+  if (input.autoOnboarding != null && typeof input.autoOnboarding !== 'boolean') {
+    return failure('invalid_request', 'Auto onboarding flag must be boolean.');
+  }
+  if (input.automaticSynchronization != null && typeof input.automaticSynchronization !== 'boolean') {
+    return failure('invalid_request', 'Automatic synchronization preference must be boolean.');
+  }
+  if (input.classifyAfterCollection != null && typeof input.classifyAfterCollection !== 'boolean') {
+    return failure('invalid_request', 'Classification preference must be boolean.');
+  }
+  if (input.initialCollectionMode != null && !['latest_five', 'historical', 'register_only'].includes(input.initialCollectionMode)) {
+    return failure('invalid_request', 'Collection mode is not supported.');
+  }
   const blocked = refuseProtected(parsed.identity.handle);
   if (blocked) return blocked;
 
@@ -131,6 +161,21 @@ async function registerInfluencer(actorId, input = {}) {
   }).select('_id').lean();
   if (existing) return failure('duplicate_account', 'This Instagram account is already registered.');
 
+  const isAutoOnboarding = input.autoOnboarding === true;
+  const autoSyncEnabled = input.automaticSynchronization !== false;
+  const now = new Date();
+  const autoOnboardingDoc = isAutoOnboarding
+    ? {
+      enabled: true,
+      initialCollectionMode: 'historical',
+      classifyAfterCollection: true,
+      autoSyncEnabled,
+      confirmedBy: actorId,
+      confirmedAt: now,
+      finalizationStatus: 'pending',
+    }
+    : undefined;
+
   try {
     const account = await UgcCreatorAccount.create({
       creatorId: creator._id,
@@ -143,12 +188,27 @@ async function registerInfluencer(actorId, input = {}) {
       priority: input.priority || 'normal',
       tags,
       managementNotes: notes,
+      initialCollectionMode: isAutoOnboarding ? 'historical' : (input.initialCollectionMode || 'latest_five'),
+      ...(autoOnboardingDoc ? { autoOnboarding: autoOnboardingDoc } : {}),
       onboardingStage: 'pending_verification',
       createdBy: actorId,
       updatedBy: actorId,
-      audit: [{ action: 'registered', actorId, at: new Date(), note: 'Registration did not contact the provider.' }],
+      audit: [{
+        action: 'registered',
+        actorId,
+        at: now,
+        note: isAutoOnboarding
+          ? `Registered with automatic historical collection and genre classification${autoSyncEnabled ? '' : ' (auto sync disabled)'}.`
+          : 'Registration did not contact the provider.',
+      }],
     });
-    return { ok: true, account: present(account.toObject(), creator, null), providerRequests: 0, persisted: true };
+    let savedPolicy = null;
+    if (isAutoOnboarding && !autoSyncEnabled) {
+      const { configureSchedule } = require('./schedule');
+      const syncSaved = await configureSchedule(actorId, account._id, { cadence: 'manual_only', enabled: false });
+      savedPolicy = syncSaved && syncSaved.policy ? syncSaved.policy : null;
+    }
+    return { ok: true, account: present(account.toObject(), creator, savedPolicy), providerRequests: 0, persisted: true };
   } catch (err) {
     if (isMongoDuplicateKeyError(err)) return failure('duplicate_account', 'This Instagram account is already registered.');
     throw err;
@@ -419,18 +479,34 @@ async function listInfluencers(query = {}) {
   };
 }
 
+async function readClassificationSummary(accountId) {
+  const UgcContentClassification = require('../../../models/UgcContentClassification');
+  const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
+  const contentIds = await UgcContentAssociation.distinct('contentId', { accountId });
+  if (!contentIds.length) {
+    return { totalPosts: 0, queued: 0, classified: 0, failed: 0 };
+  }
+  const [queued, classified, failed] = await Promise.all([
+    UgcClassificationAttempt.countDocuments({ contentId: { $in: contentIds }, status: { $in: ['awaiting_evidence', 'budget_blocked', 'queued', 'running', 'submitting', 'submitted'] } }),
+    UgcContentClassification.countDocuments({ contentId: { $in: contentIds }, active: true }),
+    UgcClassificationAttempt.countDocuments({ contentId: { $in: contentIds }, status: 'failed' }),
+  ]);
+  return { totalPosts: contentIds.length, queued, classified, failed };
+}
+
 async function readOnboardingStatus(accountId) {
   const blocked = refuseProtected(accountId);
   if (blocked) return blocked;
   if (!mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
-  const [creator, policy, synchronization, snapshots, historicalJob] = await Promise.all([
+  const [creator, policy, synchronization, snapshots, historicalJob, classificationSummary] = await Promise.all([
     loadCreator(account.creatorId),
     UgcSyncPolicy.findOne({ accountId: account._id }).lean(),
     UgcSynchronization.findOne({ accountId: account._id }).sort({ updatedAt: -1 }).select('status scope intent startedAt completedAt error').lean(),
     UgcAccountMetricSnapshot.countDocuments({ accountId: account._id }),
-    require('../../../models/UgcHistoricalCollection').findOne({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
+    UgcHistoricalCollection.findOne({ accountId: account._id }).sort({ createdAt: -1 }).lean(),
+    readClassificationSummary(account._id),
   ]);
   const blockers = [];
   if (stageOf(account) === 'pending_verification' || stageOf(account) === 'verification_authorized') blockers.push('Identity is not verified.');
@@ -452,6 +528,15 @@ async function readOnboardingStatus(accountId) {
     },
     baselineAvailable: account.onboardingStage === 'active' && snapshots > 0,
     initialCollectionMode: account.initialCollectionMode || 'latest_five',
+    autoOnboarding: presentAutoOnboarding(account.autoOnboarding),
+    classificationSummary,
+    policy: policy ? {
+      enabled: policy.enabled === true,
+      paused: policy.paused === true,
+      cadence: policy.cadence || null,
+      nextEligibleAt: policy.nextEligibleAt || null,
+      preferenceSource: policy.preferenceSource || null,
+    } : null,
     historical: historicalJob ? require('../historical/present').present(historicalJob) : null,
     recurringAuthorization: { status: 'not_required' },
     blockers,

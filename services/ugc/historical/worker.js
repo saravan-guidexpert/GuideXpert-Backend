@@ -7,6 +7,8 @@ const UgcContent = require('../../../models/UgcContent');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
+const UgcSynchronization = require('../../../models/UgcSynchronization');
+const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { ingestExecution } = require('../ingestion/orchestrator');
 const { markBaselineRecorded } = require('../onboarding/initialCollection');
 const { planNextBatch, checkpointDate } = require('./estimate');
@@ -111,6 +113,10 @@ async function planAndReserve(job, ctx, clock) {
   if (job.exhausted) return finalize(job, clock, 'completed', 'feed_exhausted');
   if (Number(job.checkpoint && job.checkpoint.batchIndex || 0) >= MAX_CHUNKS) {
     return finalize(job, clock, 'partially_completed', 'batch_limit_reached');
+  }
+  const activeSync = await UgcSynchronization.findOne({ accountId: job.accountId, status: { $in: ACTIVE_SYNC_STATUSES } }).select('_id').lean();
+  if (activeSync) {
+    return wait(job, clock, 'synchronization_in_progress', 'Recurring synchronization is currently active for this account.', POLL_WAIT_MS);
   }
   const plan = planNextBatch(job);
   if (!plan.ok) return finalize(job, clock, 'partially_completed', plan.code);

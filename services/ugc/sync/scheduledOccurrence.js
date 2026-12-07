@@ -86,6 +86,15 @@ async function reserveOne(policy, input, now) {
   }).select('_id').lean();
   if (active) return failure('synchronization_in_progress', 'A synchronization is already active for this account.');
 
+  const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
+  const activeHistoricalChunk = await UgcHistoricalCollection.findOne({
+    accountId: policy.accountId,
+    currentChunk: { $ne: null },
+  }).select('_id').lean();
+  if (activeHistoricalChunk) {
+    return failure('historical_batch_in_progress', 'A historical collection batch is currently active for this account.');
+  }
+
   const starts = (await recentFullSyncs(policy.accountId)).filter((row) => row.intent === 'scheduled');
   const decision = evaluateScheduledWindow({ now, starts, accountId: policy.accountId, authorizationKey: null });
   if (decision.action === 'advance' || decision.action === 'skip') {

@@ -66,7 +66,20 @@ async function enqueueHistoricalClassification(content, options = {}) {
   if (!content || !content._id || content.platform !== 'instagram' || !content.platformContentId) {
     return queueResult({ reason: 'not_instagram_content' });
   }
-  const existing = await UgcClassificationAttempt.findOne({ contentId: content._id }).lean();
+  const UgcContentClassification = require('../../../models/UgcContentClassification');
+  const [existing, activeClassification] = await Promise.all([
+    UgcClassificationAttempt.findOne({ contentId: content._id }).lean(),
+    UgcContentClassification.findOne({ contentId: content._id, active: true }).select('_id').lean(),
+  ]);
+  if (activeClassification) {
+    return queueResult({
+      eligible: false,
+      recorded: false,
+      duplicate: true,
+      state: 'classified',
+      reason: 'already_classified',
+    });
+  }
   if (existing) {
     return queueResult({
       eligible: true,
