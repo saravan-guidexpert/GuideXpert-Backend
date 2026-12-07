@@ -28,6 +28,7 @@ const { createInstagramAdapter, PRIMARY_ACTOR } = require('../services/ugc/provi
 const { createExecutionEngine } = require('../services/ugc/execution/engine');
 const { issueOperatorGrant } = require('../services/ugc/operations/permissions');
 const { registerInfluencer } = require('../services/ugc/onboarding/registration');
+const { configureSchedule } = require('../services/ugc/onboarding/schedule');
 const { finalizeAutomaticOnboarding } = require('../services/ugc/onboarding/finalize');
 const { approveVerification } = require('../services/ugc/onboarding/execute');
 const { advanceHistoricalCollections } = require('../services/ugc/historical/worker');
@@ -76,8 +77,9 @@ function request(urlPath, { token, method = 'GET', body } = {}) {
   });
 }
 
+let globalRunSeq = 0;
+
 function makeMockProvider({ failProfile = false, posts = 4, restricted = false, pid = '9900112233' } = {}) {
-  let runSeq = 0;
   const calls = { profile: 0, history: 0 };
   const datasets = new Map();
   const feed = Array.from({ length: posts }, (_, index) => {
@@ -99,8 +101,8 @@ function makeMockProvider({ failProfile = false, posts = 4, restricted = false, 
   const requestFn = async (options) => {
     const body = options.body || {};
     if (options.method === 'POST') {
-      runSeq += 1;
-      const runId = `run-${runSeq}`;
+      globalRunSeq += 1;
+      const runId = `run-${globalRunSeq}`;
       const dsId = `ds-${runId}`;
       const url = Array.isArray(body.directUrls) ? body.directUrls[0] : '';
       const isProfile = body.resultsType === 'details';
@@ -520,5 +522,82 @@ describe('UGC 4-step automatic onboarding & historical finalization', { timeout:
     assert.equal(ytInfRes.status, 409);
     assert.equal(await UgcHistoricalCollection.countDocuments({}), 0);
     assert.equal(await UgcProviderExecution.countDocuments({}), 0);
+  });
+
+  test('calling finalization again or retrying never overwrites a subsequent explicit administrator sync preference', async () => {
+    // Case A: Registered with automaticSynchronization: false, finalized, then admin enables sync ON
+    const reg = await registerInfluencer(operator._id, {
+      identity: 'admin.override.on',
+      displayName: 'Admin Override On',
+      autoOnboarding: true,
+      automaticSynchronization: false,
+    });
+    const { engine } = makeMockProvider({ posts: 4, pid: '17841400006601' });
+    const ver = await approveVerification(operator._id, reg.account.id, { engine });
+    assert.equal(ver.autoFinalization.finalizationStatus, 'completed');
+
+    let policy = await UgcSyncPolicy.findOne({ accountId: reg.account.id }).lean();
+    assert.equal(policy.enabled, false);
+    assert.equal(policy.cadence, 'manual_only');
+
+    await configureSchedule(operator._id, reg.account.id, { cadence: 'twice_daily_ist', enabled: true });
+    policy = await UgcSyncPolicy.findOne({ accountId: reg.account.id }).lean();
+    assert.equal(policy.enabled, true);
+    assert.equal(policy.cadence, 'twice_daily_ist');
+
+    // Re-running finalization directly or via HTTP retry must NOT revert admin's later ON choice
+    const again = await finalizeAutomaticOnboarding(reg.account.id, { actorId: operator._id });
+    assert.equal(again.ok, true);
+    assert.equal(again.alreadyFinalized, true);
+    const httpAgain = await request(`/api/admin/ugc/influencers/${reg.account.id}/finalize`, {
+      token: tokenFor(operator),
+      method: 'POST',
+      body: {},
+    });
+    assert.equal(httpAgain.status, 200);
+    assert.equal(httpAgain.body.alreadyFinalized, true);
+
+    policy = await UgcSyncPolicy.findOne({ accountId: reg.account.id }).lean();
+    assert.equal(policy.enabled, true);
+    assert.equal(policy.cadence, 'twice_daily_ist');
+    assert.equal(policy.preferenceSource, 'administrator');
+
+    // Case B: no_public_posts completed, admin subsequently pauses sync -> repeat finalize stays paused
+    const emptyReg = await registerInfluencer(operator._id, {
+      identity: 'noposts.override',
+      displayName: 'No Posts Override',
+      autoOnboarding: true,
+      automaticSynchronization: true,
+    });
+    const { engine: emptyEngine } = makeMockProvider({ posts: 0, pid: '17841400006602' });
+    const emptyVer = await approveVerification(operator._id, emptyReg.account.id, { engine: emptyEngine });
+    assert.equal(emptyVer.autoFinalization.code, 'no_public_posts');
+    await configureSchedule(operator._id, emptyReg.account.id, { cadence: 'twice_daily_ist', enabled: false, paused: true });
+    const emptyAgain = await finalizeAutomaticOnboarding(emptyReg.account.id, { actorId: operator._id });
+    assert.equal(emptyAgain.alreadyFinalized, true);
+    const emptyPolicy = await UgcSyncPolicy.findOne({ accountId: emptyReg.account.id }).lean();
+    assert.equal(emptyPolicy.paused, true);
+    assert.equal(emptyPolicy.enabled, false);
+
+    // Case C: Failed finalization while paused -> admin edits sync ON before retry -> retry keeps sync ON
+    const retryReg = await registerInfluencer(operator._id, {
+      identity: 'failed.override.retry',
+      displayName: 'Failed Override Retry',
+      autoOnboarding: true,
+      automaticSynchronization: false,
+    });
+    const { engine: retryEngine } = makeMockProvider({ posts: 2, pid: '17841400006603' });
+    process.env.UGC_EMERGENCY_PAUSE = 'true';
+    const pausedVer = await approveVerification(operator._id, retryReg.account.id, { engine: retryEngine, env: process.env });
+    assert.equal(pausedVer.autoFinalization.finalizationStatus, 'failed');
+    delete process.env.UGC_EMERGENCY_PAUSE;
+
+    await configureSchedule(operator._id, retryReg.account.id, { cadence: 'twice_daily_ist', enabled: true });
+    const retryFin = await finalizeAutomaticOnboarding(retryReg.account.id, { actorId: operator._id });
+    assert.equal(retryFin.finalizationStatus, 'completed');
+    const retryPolicy = await UgcSyncPolicy.findOne({ accountId: retryReg.account.id }).lean();
+    assert.equal(retryPolicy.enabled, true);
+    assert.equal(retryPolicy.cadence, 'twice_daily_ist');
+    assert.equal(retryPolicy.preferenceSource, 'administrator');
   });
 });
