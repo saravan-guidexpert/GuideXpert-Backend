@@ -19,6 +19,8 @@ const ugcAccountDeletionSchema = new mongoose.Schema({
   requestedBy: { type: mongoose.Schema.Types.ObjectId, required: true },
   requestedAt: { type: Date, required: true, default: Date.now },
   completedAt: { type: Date, default: null },
+  nextAttemptAt: { type: Date, default: null },
+  retryCount: { type: Number, default: 0, min: 0 },
   counts: { type: mongoose.Schema.Types.Mixed, required: true },
   removedCounts: { type: mongoose.Schema.Types.Mixed, default: {} },
   phase: { type: String, default: 'prepare', maxlength: 40 },

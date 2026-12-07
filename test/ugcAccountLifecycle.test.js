@@ -37,6 +37,8 @@ const UgcDataDeletionRequest = require('../models/UgcDataDeletionRequest');
 const UgcAccountDeletionPreview = require('../models/UgcAccountDeletionPreview');
 const UgcAccountDeletion = require('../models/UgcAccountDeletion');
 const { contentHasEligibleAccount } = require('../services/ugc/contentWorkGate');
+const { dispatchPendingDeletions } = require('../services/ugc/accountLifecycle');
+const { handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
 const creatorService = require('../services/ugc/creatorService');
 const routes = require('../routes/ugcAdminRoutes');
 
@@ -550,6 +552,97 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       assert.notEqual(current.status, 'blocked', JSON.stringify({ code: current.failureCode, phase: current.phase, removedCounts: current.removedCounts }));
     }
     assert.equal(current.status, 'completed');
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 0);
+  });
+
+  test('the scheduled dispatcher advances confirmed jobs, ignores unapproved rows, and backs off blocked jobs', async () => {
+    const owner = await makeCreator('Scheduled deletion creator');
+    const account = await makeAccount(owner, 'instagram', 'scheduled_delete');
+    const item = await makeContent('instagram', 'scheduled-delete-post');
+    await link(account, item);
+    await contentMetric(account, item);
+    await accountMetric(account);
+    const runningAttempt = await attempt(item, 'processing');
+    const previewResponse = await request('/api/admin/ugc/account-lifecycle/preview', {
+      token: tokenFor(superAdmin), method: 'POST', body: { accountId: String(account._id) },
+    });
+    const preview = previewResponse.body.preview;
+    const confirmed = await request('/api/admin/ugc/account-lifecycle/confirm', {
+      token: tokenFor(superAdmin), method: 'POST', body: {
+        accountId: preview.accountId,
+        confirmationKey: preview.confirmationKey,
+        typeToConfirm: 'DELETE',
+        password: 'test-password',
+      },
+    });
+    assert.equal(confirmed.status, 202);
+    const deletionId = confirmed.body.deletion.id;
+
+    const unapprovedId = new mongoose.Types.ObjectId();
+    await UgcAccountDeletion.collection.insertOne({
+      _id: unapprovedId,
+      previewId: new mongoose.Types.ObjectId(),
+      accountId: new mongoose.Types.ObjectId(),
+      creatorId: new mongoose.Types.ObjectId(),
+      platform: 'instagram',
+      scope: 'account',
+      status: 'requested',
+      requestedAt: new Date(),
+      counts: {},
+    });
+
+    const dispatch = (now) => handleDispatchRequest({
+      env: { UGC_ENABLED: 'true', UGC_DISPATCHER_ENABLED: 'true', UGC_SCHEDULED_SIMULATION: 'fixture' },
+      now,
+      invocationBudgetMs: 1000,
+      functionBudgetMs: 1000,
+      automationSettings: {
+        automaticSyncEnabled: false,
+        automaticClassificationEnabled: false,
+        paused: { active: true },
+        emergencyStop: { active: false },
+      },
+    });
+
+    const now = new Date();
+    const first = await dispatch(now);
+    assert.equal(first.body.code, 'provider_execution_disabled');
+    assert.equal(first.body.providerRequests, 0);
+    assert.equal(first.body.accountDeletions.processed, 1);
+    assert.equal(first.body.accountDeletions.results[0].id, deletionId);
+    let deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.status, 'blocked');
+    assert.equal(deletion.failureCode, 'work_in_flight');
+    assert.ok(deletion.nextAttemptAt.getTime() >= now.getTime() + (5 * 60 * 1000));
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 1);
+    assert.equal((await UgcAccountDeletion.findById(unapprovedId).lean()).status, 'requested');
+
+    const repeated = await dispatch(new Date(now.getTime() + 60_000));
+    assert.equal(repeated.body.accountDeletions.processed, 0);
+    deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.retryCount, 1);
+
+    await UgcClassificationAttempt.updateOne({ _id: runningAttempt._id }, { $set: { status: 'failed', submissionStarted: false } });
+    const dueAt = new Date(deletion.nextAttemptAt.getTime() + 1000);
+    await Promise.all([
+      dispatchPendingDeletions({ now: dueAt, limit: 1 }),
+      dispatchPendingDeletions({ now: dueAt, limit: 1 }),
+    ]);
+    deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.status, 'processing');
+    assert.equal(deletion.removedCounts.contentMetricSnapshots, 1);
+    assert.equal(deletion.removedCounts.accountMetricSnapshots, 1);
+
+    let scheduledAt = new Date(deletion.leaseExpiresAt.getTime() + 1000);
+    for (let attemptIndex = 0; deletion.status !== 'completed' && attemptIndex < 10; attemptIndex += 1) {
+      const resumed = await dispatch(scheduledAt);
+      assert.equal(resumed.body.accountDeletions.processed, 1);
+      deletion = await UgcAccountDeletion.findById(deletionId).lean();
+      if (deletion.status === 'completed') break;
+      if (deletion.status === 'blocked') scheduledAt = new Date(deletion.nextAttemptAt.getTime() + 1000);
+      else scheduledAt = new Date(deletion.leaseExpiresAt.getTime() + 1000);
+    }
+    assert.equal(deletion.status, 'completed');
     assert.equal(await UgcContent.countDocuments({ _id: item._id }), 0);
   });
 

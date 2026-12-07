@@ -133,21 +133,39 @@ async function runDispatchRequest(input = {}) {
   const mode = decideScheduledMode(env, identity);
   if (!mode.ok) return disabled(mode.code);
   const started = Date.now();
-  await migrateOnce(mode, input, env, input.now || new Date());
+  const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
+  const now = input.now || (fixture && fixture.now ? fixture.now() : new Date());
+  await migrateOnce(mode, input, env, now);
   const automation = await readAutomation(input, env);
   // Emergency stop ends everything. A pause stops new work but lets running provider operations finish.
   if (automation.settings.emergencyStop.active) return skipped('emergency_stop');
-  const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
+  // Confirmed deletion jobs are independent of browser sessions and provider credentials. Advance at most one
+  // durable job step per existing dispatcher invocation, using the lifecycle service's lease and checkpoints.
+  let accountDeletions;
+  try {
+    const lifecycle = require('../accountLifecycle');
+    accountDeletions = await lifecycle.dispatchPendingDeletions({ now, limit: 1 });
+  } catch (err) {
+    accountDeletions = {
+      ok: false,
+      processed: 0,
+      code: (err && err.code) || 'deletion_dispatch_failed',
+      results: [],
+    };
+  }
   let engine = input.engine || (fixture && fixture.engine) || null;
   if (!engine && mode.mode === 'production') {
     try {
       engine = createLiveExecutionEngine(env);
     } catch (err) {
-      return disabled((err && err.code) || 'provider_execution_disabled');
+      const result = disabled((err && err.code) || 'provider_execution_disabled');
+      return { ...result, body: { ...result.body, accountDeletions } };
     }
   }
-  if (!engine || engine.live === true) return disabled('provider_execution_disabled');
-  const now = input.now || (fixture && fixture.now ? fixture.now() : new Date());
+  if (!engine || engine.live === true) {
+    const result = disabled('provider_execution_disabled');
+    return { ...result, body: { ...result.body, accountDeletions } };
+  }
   const budgetMs = Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : 20000;
   const advanced = await dispatchDurableOperations({
     engine,
@@ -279,6 +297,7 @@ async function runDispatchRequest(input = {}) {
       code: advancedCode || (recoveredCreated ? 'scheduled' : 'no_work'),
       executed: advanced.executed === true,
       providerRequests: 0,
+      accountDeletions,
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,

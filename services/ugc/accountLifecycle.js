@@ -32,6 +32,8 @@ const QUERY_MS = 10000;
 const PAGE_LIMIT = 100;
 const PREVIEW_LIFETIME_MS = 15 * 60 * 1000;
 const LEASE_MS = 45 * 1000;
+const DELETION_RETRY_BASE_MS = 5 * 60 * 1000;
+const DELETION_RETRY_MAX_MS = 60 * 60 * 1000;
 const BATCH_SIZE = 100;
 const ACTIVE_PROVIDER = ['queued', 'submitting', 'submitted', 'running', 'timed_out', 'ambiguous_submission'];
 const ACTIVE_SYNC = ['pending', 'processing', 'awaiting_provider', 'awaiting_ingestion'];
@@ -411,6 +413,7 @@ function publicDeletion(job, requestedBy = null) {
     removedCounts: job.removedCounts || {},
     failureCode: job.failureCode || null,
     phase: job.phase || null,
+    nextAttemptAt: job.nextAttemptAt || null,
   };
 }
 
@@ -573,25 +576,43 @@ async function ensureTransactionCollections() {
   })));
 }
 
-async function setJobStatus(job, status, failureCode = null) {
-  await Promise.all([
-    UgcAccountDeletion.updateOne({ _id: job._id, leaseToken: job.leaseToken }, {
-      $set: { status, failureCode, leaseToken: null, leaseExpiresAt: null },
-    }),
-    UgcCreatorAccount.updateOne({ _id: job.accountId, deletionRef: job._id }, { $set: { deletionStatus: status } }),
-  ]);
+async function setJobStatus(job, status, failureCode = null, options = {}) {
+  const update = { $set: { status, failureCode, leaseToken: null, leaseExpiresAt: null } };
+  if (options.nextAttemptAt) {
+    update.$set.nextAttemptAt = options.nextAttemptAt;
+    update.$inc = { retryCount: 1 };
+  }
+  const changed = await UgcAccountDeletion.updateOne({ _id: job._id, leaseToken: job.leaseToken }, update);
+  if (changed.matchedCount !== 1) return false;
+  await UgcCreatorAccount.updateOne({ _id: job.accountId, deletionRef: job._id }, { $set: { deletionStatus: status } });
+  return true;
 }
 
-async function advanceDeletion(idText, actorId) {
+async function advanceDeletion(idText, actorId, options = {}) {
   const id = parseId(idText, 'Deletion reference');
-  const now = new Date();
+  const now = options.now ? new Date(options.now) : new Date();
   const leaseToken = crypto.randomUUID();
-  let job = await UgcAccountDeletion.findOneAndUpdate({
+  const claim = {
     _id: id,
-    status: { $in: ['requested', 'preparing', 'processing', 'blocked', 'failed'] },
+    scope: 'account',
+    confirmationDigest: /^[a-f0-9]{64}$/,
+    previewId: { $type: 'objectId' },
+    requestedBy: { $type: 'objectId' },
+    status: { $in: options.automatic
+      ? ['requested', 'preparing', 'processing', 'blocked']
+      : ['requested', 'preparing', 'processing', 'blocked', 'failed'] },
     $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
-  }, {
+  };
+  if (options.automatic) {
+    claim.$and = [{ $or: [
+      { status: { $ne: 'blocked' } },
+      { nextAttemptAt: null },
+      { nextAttemptAt: { $lte: now } },
+    ] }];
+  }
+  const job = await UgcAccountDeletion.findOneAndUpdate(claim, {
     $set: { status: 'processing', leaseToken, leaseExpiresAt: new Date(now.getTime() + LEASE_MS), failureCode: null },
+    $unset: { nextAttemptAt: 1 },
   }, { new: true }).lean();
   if (!job) {
     const current = await UgcAccountDeletion.findById(id).lean();
@@ -600,14 +621,14 @@ async function advanceDeletion(idText, actorId) {
   }
   try {
     const account = await UgcCreatorAccount.findById(job.accountId).lean();
-    if (!account) return await finalize(job);
+    if (!account) return await finalize(job, now);
     if (account.deletionStatus !== 'completed' && String(account.deletionRef || '') !== String(job._id)) {
       const locked = await UgcCreatorAccount.findOneAndUpdate(
         { _id: job.accountId, deletionStatus: null },
         { $set: { status: 'archived', archivedAt: now, archivedBy: actorId || job.requestedBy, onboardingStage: 'archived', deletionStatus: 'processing', deletionRef: job._id, updatedBy: actorId || job.requestedBy } },
         { new: true },
       ).lean();
-      if (!locked) return await block(job, 'account_lock_conflict');
+      if (!locked) return await block(job, 'account_lock_conflict', null, now);
     }
 
     if (job.phase === 'prepare' || job.phase === 'cancel_work') {
@@ -626,7 +647,7 @@ async function advanceDeletion(idText, actorId) {
       ]);
       const orphanWork = await orphanWorkCounts(job.accountId);
       if (providers + collections + ingestions + syncs + orphanWork.activeAttempts + orphanWork.activeRecoveries + orphanWork.activeHandoffs > 0) {
-        return await block(job, 'work_in_flight', { pending: { providers, collections, ingestions, synchronizations: syncs, classifications: orphanWork.activeAttempts, mediaRecovery: orphanWork.activeRecoveries, mediaHandoffs: orphanWork.activeHandoffs } });
+        return await block(job, 'work_in_flight', { pending: { providers, collections, ingestions, synchronizations: syncs, classifications: orphanWork.activeAttempts, mediaRecovery: orphanWork.activeRecoveries, mediaHandoffs: orphanWork.activeHandoffs } }, now);
       }
       await UgcSynchronization.updateMany({ accountId: job.accountId, status: 'pending' }, { $set: { status: 'cancelled', completedAt: now, 'error.code': 'account_deletion_requested' } });
       await UgcHistoricalCollection.updateMany({ accountId: job.accountId, status: { $in: ACTIVE_HISTORICAL }, currentChunk: null }, { $set: { status: 'cancelled', completedAt: now, stopReason: 'account_deletion_requested' } });
@@ -728,7 +749,7 @@ async function advanceDeletion(idText, actorId) {
         UgcRetryAuthorization.countDocuments({ accountId: job.accountId }),
         UgcSyncAuthorization.countDocuments({ accountId: job.accountId }),
       ]);
-      if (remaining.some((count) => count > 0)) return await block(job, 'integrity_check_failed');
+      if (remaining.some((count) => count > 0)) return await block(job, 'integrity_check_failed', null, now);
       const tombstoneKey = `deleted:${String(job.accountId)}`;
       const result = await UgcCreatorAccount.updateOne({ _id: job.accountId, deletionRef: job._id }, {
         $set: {
@@ -748,9 +769,9 @@ async function advanceDeletion(idText, actorId) {
         },
         $unset: { archiveLifecycle: 1, autoOnboarding: 1 },
       });
-      if (!result.matchedCount) return await block(job, 'tombstone_integrity_failed');
+      if (!result.matchedCount) return await block(job, 'tombstone_integrity_failed', null, now);
       const completed = await UgcAccountDeletion.findOneAndUpdate({ _id: job._id, leaseToken }, {
-        $set: { status: 'completed', completedAt: now, phase: 'completed', failureCode: null, leaseToken: null, leaseExpiresAt: null },
+        $set: { status: 'completed', completedAt: now, phase: 'completed', failureCode: null, leaseToken: null, leaseExpiresAt: null, nextAttemptAt: null },
       }, { new: true }).lean();
       return publicDeletion(completed || await UgcAccountDeletion.findById(job._id).lean());
     }
@@ -759,12 +780,15 @@ async function advanceDeletion(idText, actorId) {
     const code = err && (err.codeName === 'IllegalOperation' || err.code === 20 || /transaction numbers are only allowed/i.test(err.message || ''))
       ? 'transactions_required'
       : 'processing_failed';
-    return await block(job, code);
+    return await block(job, code, null, now);
   }
 }
 
-async function block(job, code, progress = null) {
-  await setJobStatus(job, 'blocked', code);
+async function block(job, code, progress = null, now = new Date()) {
+  const retryCount = Math.max(0, Number(job.retryCount) || 0);
+  const delay = Math.min(DELETION_RETRY_BASE_MS * (2 ** Math.min(retryCount, 5)), DELETION_RETRY_MAX_MS);
+  const nextAttemptAt = new Date(new Date(now).getTime() + delay);
+  await setJobStatus(job, 'blocked', code, { nextAttemptAt });
   const current = await UgcAccountDeletion.findById(job._id).lean();
   return { ...publicDeletion(current), ...(progress ? { progress } : {}) };
 }
@@ -774,10 +798,49 @@ async function refreshJob(id) {
   return publicDeletion(current);
 }
 
-async function finalize(job) {
+async function finalize(job, now = new Date()) {
   const current = await UgcAccountDeletion.findById(job._id).lean();
   if (current && current.status === 'completed') return publicDeletion(current);
-  return block(job, 'account_tombstone_missing');
+  return block(job, 'account_tombstone_missing', null, now);
+}
+
+async function dispatchPendingDeletions(input = {}) {
+  const now = input.now ? new Date(input.now) : new Date();
+  const limit = Math.max(1, Math.min(Number.isInteger(input.limit) ? input.limit : 1, 3));
+  const eligible = await UgcAccountDeletion.find({
+    scope: 'account',
+    confirmationDigest: /^[a-f0-9]{64}$/,
+    previewId: { $type: 'objectId' },
+    requestedBy: { $type: 'objectId' },
+    status: { $in: ['requested', 'preparing', 'processing', 'blocked'] },
+    $and: [
+      { $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }] },
+      { $or: [
+        { status: { $ne: 'blocked' } },
+        { nextAttemptAt: null },
+        { nextAttemptAt: { $lte: now } },
+      ] },
+    ],
+  }).sort({ requestedAt: 1, _id: 1 }).limit(limit).select('_id').lean();
+  const results = [];
+  for (const row of eligible) {
+    try {
+      const deletion = await advanceDeletion(String(row._id), null, { automatic: true, now });
+      results.push({
+        id: deletion.id,
+        status: deletion.status,
+        phase: deletion.phase,
+        failureCode: deletion.failureCode,
+      });
+    } catch (error) {
+      results.push({ id: String(row._id), status: 'error', code: error && error.code ? String(error.code) : 'deletion_dispatch_failed' });
+    }
+  }
+  return {
+    ok: results.every((result) => result.status !== 'error'),
+    processed: results.length,
+    results,
+  };
 }
 
 async function listDeletionHistory({ page = '1', limit = '20' } = {}) {
@@ -810,6 +873,7 @@ module.exports = {
   createDeletionPreview,
   confirmDeletion,
   advanceDeletion,
+  dispatchPendingDeletions,
   listDeletionHistory,
   listPendingDeletions,
   deletionImpact,
