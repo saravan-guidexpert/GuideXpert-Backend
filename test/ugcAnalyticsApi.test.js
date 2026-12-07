@@ -389,4 +389,142 @@ describe('UGC analytics API', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(overview.collectedContent, 4);
     assert.deepEqual(overview.collectedByPlatform, { instagram: 3, youtube: 1 });
   });
+
+  test('overview computes exact global KPI aggregates across more than 500 accounts without ACCOUNT_CAP truncation', async () => {
+    const bulkCreator = await UgcCreator.create({ displayName: 'Scale Bulk Creator', status: 'active', createdBy: adminId, updatedBy: adminId });
+    const archivedParent = await UgcCreator.create({ displayName: 'Archived Bulk Parent', status: 'archived', createdBy: adminId, updatedBy: adminId });
+
+    const beforeRes = await request('/api/admin/ugc/analytics/overview', { token: tokenFor(granted) });
+    assert.equal(beforeRes.status, 200);
+    const baseline = beforeRes.body.overview;
+
+    // Insert 540 active IG accounts + 20 active YT accounts (= 560 total active accounts, > 500 cap)
+    // Plus 5 accounts belonging to archivedParent (must be excluded)
+    const docs = [];
+    for (let i = 0; i < 540; i += 1) {
+      const verified = i % 2 === 0;
+      docs.push({
+        creatorId: bulkCreator._id,
+        platform: 'instagram',
+        platformAccountId: verified ? `bulk-ig-pid-${i}` : null,
+        handle: `bulk_ig_${i}`,
+        canonicalProfileUrl: `https://www.instagram.com/bulk_ig_${i}/`,
+        normalizedAccountKey: `instagram:handle:bulk_ig_${i}`,
+        identityStatus: verified ? 'verified' : 'pending_verification',
+        status: 'active',
+        createdBy: adminId,
+        updatedBy: adminId,
+      });
+    }
+    for (let i = 0; i < 20; i += 1) {
+      docs.push({
+        creatorId: bulkCreator._id,
+        platform: 'youtube',
+        platformAccountId: `bulk-yt-pid-${i}`,
+        handle: `bulk_yt_${i}`,
+        canonicalProfileUrl: `https://www.youtube.com/@bulk_yt_${i}`,
+        normalizedAccountKey: `youtube:handle:bulk_yt_${i}`,
+        identityStatus: 'verified',
+        status: 'active',
+        createdBy: adminId,
+        updatedBy: adminId,
+      });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      docs.push({
+        creatorId: archivedParent._id,
+        platform: 'instagram',
+        platformAccountId: `arch-parent-ig-${i}`,
+        handle: `arch_parent_${i}`,
+        canonicalProfileUrl: `https://www.instagram.com/arch_parent_${i}/`,
+        normalizedAccountKey: `instagram:handle:arch_parent_${i}`,
+        identityStatus: 'verified',
+        status: 'active',
+        createdBy: adminId,
+        updatedBy: adminId,
+      });
+    }
+    const inserted = await UgcCreatorAccount.insertMany(docs);
+    // Attach enabled & paused policies to two verified IG accounts above index 520 (beyond old 500 cap)
+    const eligibleBeyond500A = inserted[510]; // even index -> verified IG
+    const eligibleBeyond500B = inserted[512];
+    await UgcSyncPolicy.insertMany([
+      { accountId: eligibleBeyond500A._id, creatorId: bulkCreator._id, platform: 'instagram', enabled: true, paused: false },
+      { accountId: eligibleBeyond500B._id, creatorId: bulkCreator._id, platform: 'instagram', enabled: true, paused: true },
+    ]);
+    // Attach shared collaborative content to accounts beyond 500 -> should deduplicate to +1 unique collected post
+    const lateExecId = new mongoose.Types.ObjectId();
+    const lateContent = await UgcContent.create({
+      platform: 'instagram',
+      platformContentId: 'bulk-collab-post-1',
+      contentType: 'post',
+      contentTypeAvailability: 'present',
+      shortsClassification: metric('unsupported'),
+      title: metric('unsupported'),
+      caption: metric('present', 'Collab beyond 500'),
+      description: metric('unsupported'),
+      permalink: metric('present', 'https://www.instagram.com/p/bulk-collab-post-1/'),
+      publishedAt: new Date('2026-06-05T00:00:00.000Z'),
+      publishedAtAvailability: 'present',
+      durationSeconds: metric('unsupported'),
+      firstDiscoveredAt: new Date('2026-06-05T00:00:00.000Z'),
+      lastObservedAt: new Date('2026-06-05T00:00:00.000Z'),
+      provider: 'instagram',
+      firstSourceExecutionId: lateExecId,
+      lastSourceExecutionId: lateExecId,
+      fieldAvailability: {},
+    });
+    await UgcContentAssociation.insertMany([
+      {
+        accountId: eligibleBeyond500A._id,
+        creatorId: bulkCreator._id,
+        contentId: lateContent._id,
+        platform: 'instagram',
+        trackedPlatformAccountId: eligibleBeyond500A.platformAccountId,
+        relationship: 'owned',
+        collaboratorOwned: false,
+        relationshipEvidence: 'owner_id_matches_tracked_account',
+        publishedAt: lateContent.publishedAt,
+        firstObservedAt: lateContent.firstDiscoveredAt,
+        lastObservedAt: lateContent.lastObservedAt,
+        firstSourceExecutionId: lateExecId,
+        lastSourceExecutionId: lateExecId,
+      },
+      {
+        accountId: eligibleBeyond500B._id,
+        creatorId: bulkCreator._id,
+        contentId: lateContent._id,
+        platform: 'instagram',
+        trackedPlatformAccountId: eligibleBeyond500B.platformAccountId,
+        relationship: 'collaborator',
+        collaboratorOwned: true,
+        relationshipEvidence: 'collaborator_tag',
+        publishedAt: lateContent.publishedAt,
+        firstObservedAt: lateContent.firstDiscoveredAt,
+        lastObservedAt: lateContent.lastObservedAt,
+        firstSourceExecutionId: lateExecId,
+        lastSourceExecutionId: lateExecId,
+      },
+    ]);
+
+    const afterRes = await request('/api/admin/ugc/analytics/overview', { token: tokenFor(granted) });
+    assert.equal(afterRes.status, 200);
+    const { overview } = afterRes.body;
+
+    // Exact deltas: +560 total (+540 IG, +20 YT); verified = 270 IG + 20 YT = +290; pending = +270
+    assert.equal(overview.totalRegisteredAccounts, baseline.totalRegisteredAccounts + 560);
+    assert.equal(overview.instagramAccounts, baseline.instagramAccounts + 540);
+    assert.equal(overview.youtubeAccounts, baseline.youtubeAccounts + 20);
+    assert.equal(overview.verifiedAccounts, baseline.verifiedAccounts + 290);
+    assert.equal(overview.pendingVerificationAccounts, baseline.pendingVerificationAccounts + 270);
+    assert.equal(overview.collectedContent, baseline.collectedContent + 1);
+    assert.equal(overview.collectedByPlatform.instagram, baseline.collectedByPlatform.instagram + 1);
+    assert.equal(overview.collectedByPlatform.youtube, baseline.collectedByPlatform.youtube);
+    // Automatic tracking eligible = +270 verified IG (1 enabled, 1 paused, 268 disabled without policy)
+    assert.equal(overview.automaticTracking.eligible, baseline.automaticTracking.eligible + 270);
+    assert.equal(overview.automaticTracking.enabled, baseline.automaticTracking.enabled + 1);
+    assert.equal(overview.automaticTracking.paused, baseline.automaticTracking.paused + 1);
+    assert.equal(overview.automaticTracking.disabled, baseline.automaticTracking.disabled + 268);
+    assert.equal(overview.coverage.truncated, false);
+  });
 });
