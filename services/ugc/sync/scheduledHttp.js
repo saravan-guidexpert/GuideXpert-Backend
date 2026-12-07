@@ -170,10 +170,18 @@ async function runDispatchRequest(input = {}) {
     : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
   const functionRemaining = () => functionBudgetMs - (Date.now() - started);
   // A confirmed historical collection advances in bounded batches after scheduled synchronization and never
-  // changes what that synchronization does.
+  // changes what that synchronization does. First reconcile any verified auto-onboarding accounts whose
+  // historical finalization was interrupted.
   let historical = null;
+  let onboardingReconciliation = null;
   const historicalEnabled = true;
   if (automation.any.ok) {
+    try {
+      const { reconcileIncompleteAutoOnboarding } = require('../onboarding/finalize');
+      onboardingReconciliation = await reconcileIncompleteAutoOnboarding({ env, now, limit: 10 });
+    } catch (err) {
+      onboardingReconciliation = { ok: false, processed: 0, code: (err && err.code) || 'onboarding_reconcile_failed' };
+    }
     const historicalBudget = Math.min(25000, functionRemaining() - 15000);
     if (historicalBudget >= 8000) {
       try {
@@ -280,6 +288,7 @@ async function runDispatchRequest(input = {}) {
       },
       ...(historicalEnabled
         ? {
+          onboardingReconciliation,
           historicalCollection: historical
             ? {
               ok: historical.ok === true,

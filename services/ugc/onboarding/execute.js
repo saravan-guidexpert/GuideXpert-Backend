@@ -106,6 +106,18 @@ async function approveVerification(actorId, accountId, options = {}) {
   if (!applied.ok) return { ...applied, persisted: true, submitted: true, providerRequests: ran.providerRequests, authorization };
   const ingested = await ingestExecution(ran.execution._id);
   if (!ingested.ok) return { ...ingested, persisted: true, submitted: true, providerRequests: ran.providerRequests, authorization };
+
+  let autoFinalization = null;
+  const freshAccount = await UgcCreatorAccount.findById(accountId).select('autoOnboarding onboardingStage').lean();
+  if (freshAccount && freshAccount.autoOnboarding && freshAccount.autoOnboarding.enabled === true) {
+    const { finalizeAutomaticOnboarding } = require('./finalize');
+    autoFinalization = await finalizeAutomaticOnboarding(accountId, {
+      actorId,
+      env: options.env || process.env,
+      now: options.now,
+    });
+  }
+
   return {
     ok: true,
     persisted: true,
@@ -114,7 +126,8 @@ async function approveVerification(actorId, accountId, options = {}) {
     authorization,
     platformAccountId: applied.platformAccountId,
     handle: applied.handle,
-    stage: 'verified',
+    stage: autoFinalization && autoFinalization.finalizationStatus === 'completed' ? 'initial_collection_pending' : 'verified',
+    ...(autoFinalization ? { autoFinalization, historicalCollection: autoFinalization.collection || null } : {}),
   };
 }
 

@@ -89,6 +89,22 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
   managementNotes: { type: String, default: '', maxlength: 2000 },
   // The operator's choice for the first collection. It is a preference only; it never starts or authorizes one.
   initialCollectionMode: { type: String, enum: ['latest_five', 'historical', 'register_only'], default: 'latest_five' },
+  autoOnboarding: {
+    type: new mongoose.Schema({
+      enabled: { type: Boolean, default: false },
+      initialCollectionMode: { type: String, enum: ['historical', 'latest_five', 'register_only'], default: 'historical' },
+      classifyAfterCollection: { type: Boolean, default: true },
+      autoSyncEnabled: { type: Boolean, default: true },
+      confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin', default: null },
+      confirmedAt: { type: Date, default: null },
+      finalizationStatus: { type: String, enum: ['pending', 'completed', 'blocked', 'failed'], default: 'pending' },
+      finalizationCode: { type: String, default: null, maxlength: 80 },
+      finalizationMessage: { type: String, default: null, maxlength: 300 },
+      finalizedAt: { type: Date, default: null },
+      historicalCollectionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcHistoricalCollection', default: null },
+    }, { _id: false }),
+    default: undefined,
+  },
   onboardingStage: {
     type: String,
     enum: [

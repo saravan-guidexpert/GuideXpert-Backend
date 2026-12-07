@@ -107,12 +107,16 @@ async function applyVerifiedIdentity(actorId, accountId, profile = {}) {
   if (!saved) return failure('account_unavailable', 'The influencer is not available.');
   // A verified influencer is collected at 06:00 and 16:00 IST unless an administrator switches it off.
   let automaticSync = null;
-  try {
-    const { enableDefaultAutomaticSync } = require('../sync/scheduledOccurrence');
-    const enabled = await enableDefaultAutomaticSync(saved._id, actorId);
-    automaticSync = enabled.ok ? (enabled.changed ? 'enabled' : 'kept') : enabled.code;
-  } catch {
-    automaticSync = 'not_enabled';
+  if (saved.autoOnboarding && saved.autoOnboarding.enabled === true && saved.autoOnboarding.autoSyncEnabled === false) {
+    automaticSync = 'kept_off';
+  } else {
+    try {
+      const { enableDefaultAutomaticSync } = require('../sync/scheduledOccurrence');
+      const enabled = await enableDefaultAutomaticSync(saved._id, actorId);
+      automaticSync = enabled.ok ? (enabled.changed ? 'enabled' : 'kept') : enabled.code;
+    } catch {
+      automaticSync = 'not_enabled';
+    }
   }
   return { ok: true, providerRequests: 0, accountId: String(saved._id), platformAccountId: saved.platformAccountId, handle: saved.handle, automaticSync };
 }
