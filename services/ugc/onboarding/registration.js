@@ -301,7 +301,34 @@ async function listInfluencers(query = {}) {
   if (query.tag && text(query.tag, 24) == null) return failure('invalid_request', 'That tag filter is not supported.');
   if (query.q && text(query.q, 80) == null) return failure('invalid_request', 'Search is not valid.');
   const now = new Date();
-  const accounts = await UgcCreatorAccount.find({ platform: 'instagram' }).limit(500).lean();
+  const mongoFilter = { platform: 'instagram' };
+  const andClauses = [];
+  if (query.status === 'active' || query.status === 'archived') {
+    mongoFilter.status = query.status;
+  }
+  if (query.priority === 'high' || query.priority === 'low') {
+    mongoFilter.priority = query.priority;
+  } else if (query.priority === 'normal') {
+    andClauses.push({ $or: [{ priority: 'normal' }, { priority: { $exists: false } }, { priority: null }] });
+  }
+  if (query.verification === 'verified' || query.verification === 'pending_verification') {
+    mongoFilter.identityStatus = query.verification;
+  } else if (query.verification === 'failed') {
+    andClauses.push({ $or: [{ identityStatus: 'verification_failed' }, { onboardingStage: 'verification_failed' }] });
+  }
+  if (query.tag) {
+    mongoFilter.tags = String(query.tag).trim().toLowerCase();
+  }
+  if (andClauses.length) {
+    mongoFilter.$and = andClauses;
+  }
+  const INFLUENCER_SCAN_CAP = 2000;
+  const totalAvailable = await UgcCreatorAccount.countDocuments(mongoFilter);
+  const accounts = await UgcCreatorAccount.find(mongoFilter)
+    .sort({ updatedAt: -1, _id: -1 })
+    .limit(INFLUENCER_SCAN_CAP)
+    .lean();
+  const truncated = totalAvailable > accounts.length;
   const ids = accounts.map((row) => row._id);
   const [creators, policies, snapshots, collectedRows, syncs, historicalRows, admission] = await Promise.all([
     UgcCreator.find({ _id: { $in: accounts.map((row) => row.creatorId) } }).lean(),
@@ -383,6 +410,8 @@ async function listInfluencers(query = {}) {
     page,
     limit,
     total: filtered.length,
+    totalAvailable,
+    truncated,
     summary,
     collectionAdmission: admission,
     platformRestriction,

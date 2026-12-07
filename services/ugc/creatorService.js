@@ -252,9 +252,17 @@ async function listCreators(query) {
   if (parsed.status !== 'all') filter.status = parsed.status;
   if (parsed.q) {
     const pattern = escapeRegex(parsed.q);
+    const handleNeedle = parsed.q.replace(/^@+/, '').trim();
+    const handleFilter = parsed.platform
+      ? { platform: parsed.platform, handle: { $regex: escapeRegex(handleNeedle), $options: 'i' } }
+      : { handle: { $regex: escapeRegex(handleNeedle), $options: 'i' } };
+    const handleCreatorIds = handleNeedle
+      ? await UgcCreatorAccount.distinct('creatorId', handleFilter).maxTimeMS(QUERY_MS)
+      : [];
     filter.$or = [
       { displayName: { $regex: pattern, $options: 'i' } },
       { organizationName: { $regex: pattern, $options: 'i' } },
+      ...(handleCreatorIds.length ? [{ _id: { $in: handleCreatorIds } }] : []),
     ];
   }
   if (parsed.platform) {

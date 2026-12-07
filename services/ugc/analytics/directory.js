@@ -12,7 +12,7 @@ const { readCreatorAnalytics } = require('./index');
 const { publicPolicy, resolveCapabilities } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
 
-const ACCOUNT_CAP = 500;
+const ACCOUNT_COLLECTION_FALLBACK = 'ugc_creator_accounts';
 
 function iso(value) {
   if (!value) return null;
@@ -52,93 +52,209 @@ function directoryAccount(report) {
   };
 }
 
-async function accessibleAccounts() {
-  const accounts = await UgcCreatorAccount.find({ status: 'active' }).select('_id creatorId platform identityStatus platformAccountId').limit(ACCOUNT_CAP + 1).lean();
-  const truncated = accounts.length > ACCOUNT_CAP;
-  const page = accounts.slice(0, ACCOUNT_CAP);
-  const creatorIds = [...new Set(page.map((account) => String(account.creatorId)))];
-  const activeCreators = creatorIds.length
-    ? await UgcCreator.find({ _id: { $in: creatorIds }, status: 'active' }).select('_id').lean()
-    : [];
-  const activeCreatorIds = new Set(activeCreators.map((creator) => String(creator._id)));
+async function readAccountAndTrackingStats() {
+  const creatorCollection = UgcCreator.collection.collectionName;
+  const policyCollection = UgcSyncPolicy.collection.collectionName;
+  const rows = await UgcCreatorAccount.aggregate([
+    { $match: { status: 'active' } },
+    {
+      $lookup: {
+        from: creatorCollection,
+        localField: 'creatorId',
+        foreignField: '_id',
+        as: 'creator',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
+      },
+    },
+    { $match: { 'creator.0': { $exists: true } } },
+    {
+      $lookup: {
+        from: policyCollection,
+        localField: '_id',
+        foreignField: 'accountId',
+        as: 'policy',
+        pipeline: [{ $match: { platform: 'instagram' } }, { $project: { enabled: 1, paused: 1 } }],
+      },
+    },
+    { $unwind: { path: '$policy', preserveNullAndEmptyArrays: true } },
+    {
+      $addFields: {
+        isIgEligible: {
+          $and: [
+            { $eq: ['$platform', 'instagram'] },
+            { $eq: ['$identityStatus', 'verified'] },
+            { $ne: [{ $ifNull: ['$platformAccountId', ''] }, ''] },
+          ],
+        },
+      },
+    },
+    {
+      $group: {
+        _id: null,
+        totalRegisteredAccounts: { $sum: 1 },
+        instagramAccounts: { $sum: { $cond: [{ $eq: ['$platform', 'instagram'] }, 1, 0] } },
+        youtubeAccounts: { $sum: { $cond: [{ $eq: ['$platform', 'youtube'] }, 1, 0] } },
+        verifiedAccounts: { $sum: { $cond: [{ $eq: ['$identityStatus', 'verified'] }, 1, 0] } },
+        pendingVerificationAccounts: { $sum: { $cond: [{ $eq: ['$identityStatus', 'pending_verification'] }, 1, 0] } },
+        trackingEligible: { $sum: { $cond: ['$isIgEligible', 1, 0] } },
+        trackingPaused: { $sum: { $cond: [{ $and: ['$isIgEligible', { $eq: ['$policy.paused', true] }] }, 1, 0] } },
+        trackingEnabled: {
+          $sum: {
+            $cond: [
+              { $and: ['$isIgEligible', { $ne: ['$policy.paused', true] }, { $eq: ['$policy.enabled', true] }] },
+              1,
+              0,
+            ],
+          },
+        },
+      },
+    },
+  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+  const stats = rows[0] || {};
+  const trackingEligible = stats.trackingEligible || 0;
+  const trackingPaused = stats.trackingPaused || 0;
+  const trackingEnabled = stats.trackingEnabled || 0;
   return {
-    truncated,
-    accounts: page.filter((account) => activeCreatorIds.has(String(account.creatorId))),
+    totalRegisteredAccounts: stats.totalRegisteredAccounts || 0,
+    instagramAccounts: stats.instagramAccounts || 0,
+    youtubeAccounts: stats.youtubeAccounts || 0,
+    verifiedAccounts: stats.verifiedAccounts || 0,
+    pendingVerificationAccounts: stats.pendingVerificationAccounts || 0,
+    trackingEligible,
+    trackingPaused,
+    trackingEnabled,
+    trackingDisabled: Math.max(0, trackingEligible - trackingPaused - trackingEnabled),
   };
 }
 
+async function readCollectedContentStats() {
+  const creatorCollection = UgcCreator.collection.collectionName;
+  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
+  const rows = await UgcContentAssociation.aggregate([
+    {
+      $lookup: {
+        from: accountCollection,
+        localField: 'accountId',
+        foreignField: '_id',
+        as: 'acct',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1, platform: 1 } }],
+      },
+    },
+    { $unwind: '$acct' },
+    {
+      $lookup: {
+        from: creatorCollection,
+        localField: 'acct.creatorId',
+        foreignField: '_id',
+        as: 'creator',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
+      },
+    },
+    { $match: { 'creator.0': { $exists: true } } },
+    {
+      $facet: {
+        total: [{ $group: { _id: '$contentId' } }, { $count: 'count' }],
+        byPlatform: [
+          { $group: { _id: { platform: '$acct.platform', contentId: '$contentId' } } },
+          { $group: { _id: '$_id.platform', count: { $sum: 1 } } },
+        ],
+      },
+    },
+  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+  const facet = rows[0] || {};
+  const byPlat = new Map((facet.byPlatform || []).map((item) => [item._id, item.count]));
+  return {
+    collectedContent: facet.total && facet.total[0] ? facet.total[0].count : 0,
+    collectedInstagram: byPlat.get('instagram') || 0,
+    collectedYouTube: byPlat.get('youtube') || 0,
+  };
+}
+
+async function readLatestSnapshotTime(Model) {
+  const creatorCollection = UgcCreator.collection.collectionName;
+  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
+  const rows = await Model.aggregate([
+    { $sort: { observedAt: -1 } },
+    {
+      $lookup: {
+        from: accountCollection,
+        localField: 'accountId',
+        foreignField: '_id',
+        as: 'acct',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1 } }],
+      },
+    },
+    { $unwind: '$acct' },
+    {
+      $lookup: {
+        from: creatorCollection,
+        localField: 'acct.creatorId',
+        foreignField: '_id',
+        as: 'creator',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
+      },
+    },
+    { $match: { 'creator.0': { $exists: true } } },
+    { $limit: 1 },
+    { $project: { observedAt: 1 } },
+  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+  return rows[0] ? rows[0].observedAt : null;
+}
+
+async function readProviderReportedRows() {
+  const creatorCollection = UgcCreator.collection.collectionName;
+  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
+  return UgcAccountMetricSnapshot.aggregate([
+    { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
+    { $group: { _id: '$accountId', contentCount: { $first: '$contentCount' }, observedAt: { $first: '$observedAt' } } },
+    {
+      $lookup: {
+        from: accountCollection,
+        localField: '_id',
+        foreignField: '_id',
+        as: 'acct',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1, platform: 1 } }],
+      },
+    },
+    { $unwind: '$acct' },
+    {
+      $lookup: {
+        from: creatorCollection,
+        localField: 'acct.creatorId',
+        foreignField: '_id',
+        as: 'creator',
+        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
+      },
+    },
+    { $match: { 'creator.0': { $exists: true } } },
+    { $project: { _id: 1, platform: '$acct.platform', contentCount: 1, observedAt: 1 } },
+  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+}
+
 async function readAnalyticsOverview(input) {
-  const [activeCreators, scope] = await Promise.all([
+  const [activeCreators, accountStats, collectedStats, latestAccountAt, latestContentAt, providerRows] = await Promise.all([
     UgcCreator.countDocuments({ status: 'active' }),
-    accessibleAccounts(),
+    readAccountAndTrackingStats(),
+    readCollectedContentStats(),
+    readLatestSnapshotTime(UgcAccountMetricSnapshot),
+    readLatestSnapshotTime(UgcContentMetricSnapshot),
+    readProviderReportedRows(),
   ]);
-  const accounts = scope.accounts;
-  const igAccounts = accounts.filter((account) => account.platform === 'instagram');
-  const ytAccounts = accounts.filter((account) => account.platform === 'youtube');
-  const instagramAccounts = igAccounts.length;
-  const youtubeAccounts = ytAccounts.length;
-  const totalRegisteredAccounts = instagramAccounts + youtubeAccounts;
-  const verifiedAccounts = accounts.filter((account) => account.identityStatus === 'verified').length;
-  const pendingVerificationAccounts = accounts.filter((account) => account.identityStatus === 'pending_verification').length;
-  const accountIds = accounts.map((account) => account._id);
-  const igAccountIds = igAccounts.map((account) => account._id);
-  const ytAccountIds = ytAccounts.map((account) => account._id);
-  const eligibleIgAccounts = igAccounts.filter((account) => account.identityStatus === 'verified' && Boolean(account.platformAccountId));
-  const eligibleIgIds = eligibleIgAccounts.map((account) => account._id);
-  const [collectedRows, igCollectedRows, ytCollectedRows, syncPolicies, latestAccount, latestContent, providerRows] = await Promise.all([
-    accountIds.length ? UgcContentAssociation.aggregate([
-      { $match: { accountId: { $in: accountIds } } },
-      { $group: { _id: '$contentId' } },
-      { $count: 'count' },
-    ]) : [],
-    igAccountIds.length ? UgcContentAssociation.aggregate([
-      { $match: { accountId: { $in: igAccountIds } } },
-      { $group: { _id: '$contentId' } },
-      { $count: 'count' },
-    ]) : [],
-    ytAccountIds.length ? UgcContentAssociation.aggregate([
-      { $match: { accountId: { $in: ytAccountIds } } },
-      { $group: { _id: '$contentId' } },
-      { $count: 'count' },
-    ]) : [],
-    eligibleIgIds.length ? UgcSyncPolicy.find({ accountId: { $in: eligibleIgIds }, platform: 'instagram' }).select('accountId enabled paused').lean() : [],
-    accountIds.length ? UgcAccountMetricSnapshot.find({ accountId: { $in: accountIds } }).sort({ observedAt: -1 }).limit(1).select('observedAt').lean() : [],
-    accountIds.length ? UgcContentMetricSnapshot.find({ accountId: { $in: accountIds } }).sort({ observedAt: -1 }).limit(1).select('observedAt').lean() : [],
-    accountIds.length ? UgcAccountMetricSnapshot.aggregate([
-      { $match: { accountId: { $in: accountIds } } },
-      { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
-      { $group: { _id: '$accountId', contentCount: { $first: '$contentCount' }, observedAt: { $first: '$observedAt' } } },
-    ]) : [],
-  ]);
-  const policyByAccount = new Map(syncPolicies.map((policy) => [String(policy.accountId), policy]));
-  let trackingEnabled = 0;
-  let trackingPaused = 0;
-  let trackingDisabled = 0;
-  for (const account of eligibleIgAccounts) {
-    const policy = policyByAccount.get(String(account._id));
-    if (policy && policy.paused === true) trackingPaused += 1;
-    else if (policy && policy.enabled === true) trackingEnabled += 1;
-    else trackingDisabled += 1;
-  }
   const now = input && input.now ? input.now() : new Date();
   const capabilities = input && input.operational === true ? resolveCapabilities({ approval: input.approval }) : null;
-  const platformById = new Map(accounts.map((account) => [String(account._id), account.platform]));
   let providerReported = 0;
   let providerAccounts = 0;
   let latestProviderAt = null;
   for (const row of providerRows) {
-    const platform = platformById.get(String(row._id));
-    if (capabilities && platform === 'youtube' && isExpired(row.observedAt, now, 'statistic', capabilities)) continue;
+    if (capabilities && row.platform === 'youtube' && isExpired(row.observedAt, now, 'statistic', capabilities)) continue;
     const number = usable(row.contentCount);
     if (!number) continue;
     providerReported += number.value;
     providerAccounts += 1;
     if (!latestProviderAt || new Date(row.observedAt) > latestProviderAt) latestProviderAt = new Date(row.observedAt);
   }
-  const collectedContent = collectedRows[0] ? collectedRows[0].count : 0;
-  const collectedInstagram = igCollectedRows[0] ? igCollectedRows[0].count : 0;
-  const collectedYouTube = ytCollectedRows[0] ? ytCollectedRows[0].count : 0;
-  const observationTimes = [latestAccount[0] && latestAccount[0].observedAt, latestContent[0] && latestContent[0].observedAt]
+  const { collectedContent, collectedInstagram, collectedYouTube } = collectedStats;
+  const observationTimes = [latestAccountAt, latestContentAt]
     .filter(Boolean)
     .map((value) => new Date(value));
   const latestObservedAt = observationTimes.length ? new Date(Math.max(...observationTimes.map((date) => date.getTime()))) : null;
@@ -147,21 +263,21 @@ async function readAnalyticsOverview(input) {
     contractVersion: 1,
     overview: {
       activeCreators,
-      totalRegisteredAccounts,
-      instagramAccounts,
-      youtubeAccounts,
-      verifiedAccounts,
-      pendingVerificationAccounts,
+      totalRegisteredAccounts: accountStats.totalRegisteredAccounts,
+      instagramAccounts: accountStats.instagramAccounts,
+      youtubeAccounts: accountStats.youtubeAccounts,
+      verifiedAccounts: accountStats.verifiedAccounts,
+      pendingVerificationAccounts: accountStats.pendingVerificationAccounts,
       collectedContent,
       collectedByPlatform: {
         instagram: collectedInstagram,
         youtube: collectedYouTube,
       },
       automaticTracking: {
-        enabled: trackingEnabled,
-        paused: trackingPaused,
-        disabled: trackingDisabled,
-        eligible: eligibleIgAccounts.length,
+        enabled: accountStats.trackingEnabled,
+        paused: accountStats.trackingPaused,
+        disabled: accountStats.trackingDisabled,
+        eligible: accountStats.trackingEligible,
       },
       providerReportedContent: providerAccounts > 0 ? providerReported : null,
       providerReportedAccounts: providerAccounts,
@@ -170,8 +286,8 @@ async function readAnalyticsOverview(input) {
         status: providerAccounts > 0 ? 'present' : 'insufficient_data',
         collectedContent,
         providerReportedContent: providerAccounts > 0 ? providerReported : null,
-        complete: providerAccounts > 0 && !scope.truncated && collectedContent >= providerReported,
-        truncated: scope.truncated,
+        complete: providerAccounts > 0 && collectedContent >= providerReported,
+        truncated: false,
         note: 'Collected content is the distinct content linked to active accounts. Provider-reported totals are lifetime counts and are not an audience total.',
       },
       audience: {
