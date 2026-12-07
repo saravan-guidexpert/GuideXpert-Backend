@@ -626,6 +626,7 @@ module.exports = {
   CONTRACT_VERSION,
   MAX_PAGE_SIZE,
   MAX_SAMPLE,
+  normalizeQuery,
   readAccountAnalytics,
   readAccountContent,
   readCreatorAnalytics,
