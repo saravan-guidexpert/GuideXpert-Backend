@@ -319,7 +319,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(await UgcHistoricalCollection.countDocuments({ accountId }), 1);
     const none = estimateCollection({ reportedPosts: 0, alreadyCollected: 0 });
     assert.equal(none.ok, false);
-    assert.equal(estimateCollection({ reportedPosts: null, alreadyCollected: 0 }).code, 'post_count_unavailable');
+    assert.equal(estimateCollection({ reportedPosts: null, alreadyCollected: 0 }).estimate.scopeItems, null);
   });
 
   test('confirmation needs only an explicit yes and records the classification choice, with no amount', async () => {
@@ -598,7 +598,7 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
   });
 
   test('recovers after an interrupted submission without a second request or a double reservation', async () => {
-    const accountId = await verifiedAccount();
+    const accountId = await verifiedAccount({ posts: null });
     await prepareAndApprove(accountId);
     const flaky = { ...engine, submitExecution: async () => { throw new Error('process_stopped'); } };
     await tick({ engine: flaky });
@@ -608,7 +608,11 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     assert.equal(await UgcProviderExecution.countDocuments({ operation: 'instagram_content_history' }), 1);
     await runToEnd();
     const stored = await job();
-    assert.equal(stored.status, 'completed');
+    assert.equal(stored.status, 'partially_completed');
+    assert.equal(stored.stopReason, 'feed_exhausted');
+    assert.equal(stored.progress.duplicates, 2);
+    assert.equal(await UgcClassificationAttempt.countDocuments({}), 250);
+    assert.equal((await readHistoricalCollection(accountId)).collection.coverage.percent, null);
     assert.equal(stored.progress.retrievedUnique, 250);
     assert.equal(provider.state.posts.length, 3);
     assert.equal(await UgcProviderExecution.countDocuments({ operation: 'instagram_content_history' }), 3);
@@ -795,6 +799,33 @@ describe('UGC optional historical collection', { timeout: 240000, concurrency: 1
     });
     assert.equal(planned.ok, false);
     assert.equal(planned.code, 'item_ceiling_reached');
+  });
+
+  test('a provider error row does not turn a short discovery batch into feed exhaustion', async () => {
+    buildEngine([...makeFeed(2), { error: 'private-profile' }]);
+    const accountId = await verifiedAccount({ posts: null });
+    await prepareAndApprove(accountId);
+    await runToEnd();
+    const stopped = await job();
+    assert.equal(stopped.progress.retrievedUnique, 2);
+    assert.equal(stopped.status, 'partially_completed');
+    assert.equal(stopped.stopReason, 'batch_incomplete');
+    assert.equal(stopped.exhausted, false);
+  });
+
+  test('discovery stops at the technical item ceiling without marking the feed exhausted', async () => {
+    const accountId = await verifiedAccount({ posts: null });
+    const { approved } = await prepareAndApprove(accountId);
+    assert.equal(approved.collection.authorization.maxItems, 5000);
+    await UgcHistoricalCollection.updateOne({ accountId }, { $set: { 'authorization.maxItems': 3 } });
+    await runToEnd();
+    const stopped = await job();
+    assert.equal(stopped.progress.retrievedUnique, 3);
+    assert.equal(stopped.status, 'partially_completed');
+    assert.equal(stopped.stopReason, 'item_ceiling_reached');
+    assert.equal(stopped.exhausted, false);
+    assert.equal(provider.state.posts.length, 1);
+    assert.equal(provider.state.posts[0].body.resultsLimit, 3);
   });
 
   test('the historical flag cannot activate the dispatcher by itself and the gated response is unchanged', async () => {

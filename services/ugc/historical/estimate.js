@@ -35,9 +35,21 @@ function estimateCollection({ reportedPosts, alreadyCollected = 0 }) {
   const scope = scopeFor(reportedPosts, alreadyCollected);
   if (!scope.known) {
     return {
-      ok: false,
-      code: 'post_count_unavailable',
-      message: 'The provider did not report a post count, so a scope and cost cannot be estimated.',
+      ok: true,
+      estimate: {
+        basis: BASIS,
+        mode: 'discovery',
+        providerReportedPosts: null,
+        alreadyCollected: Math.max(0, alreadyCollected),
+        scopeItems: null,
+        scopeCappedByCeiling: false,
+        maxPostsCeiling: MAX_POSTS,
+        batchItems: CHUNK_ITEMS,
+        batches: null,
+        overlapAllowanceItems: null,
+        estimatedUsd: null,
+        maxItems: Math.max(0, MAX_POSTS - alreadyCollected),
+      },
     };
   }
   if (scope.items === 0) {

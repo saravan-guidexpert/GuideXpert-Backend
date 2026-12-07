@@ -1,5 +1,7 @@
 'use strict';
 
+const { readClassificationSummary } = require('../classification/accountSummary');
+
 const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
@@ -477,21 +479,6 @@ async function listInfluencers(query = {}) {
     platformRestriction,
     providerRequests: 0,
   };
-}
-
-async function readClassificationSummary(accountId) {
-  const UgcContentClassification = require('../../../models/UgcContentClassification');
-  const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
-  const contentIds = await UgcContentAssociation.distinct('contentId', { accountId });
-  if (!contentIds.length) {
-    return { totalPosts: 0, queued: 0, classified: 0, failed: 0 };
-  }
-  const [queued, classified, failed] = await Promise.all([
-    UgcClassificationAttempt.countDocuments({ contentId: { $in: contentIds }, status: { $in: ['awaiting_evidence', 'budget_blocked', 'queued', 'running', 'submitting', 'submitted'] } }),
-    UgcContentClassification.countDocuments({ contentId: { $in: contentIds }, active: true }),
-    UgcClassificationAttempt.countDocuments({ contentId: { $in: contentIds }, status: 'failed' }),
-  ]);
-  return { totalPosts: contentIds.length, queued, classified, failed };
 }
 
 async function readOnboardingStatus(accountId) {

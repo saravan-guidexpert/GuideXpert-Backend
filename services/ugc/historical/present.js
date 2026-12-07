@@ -43,7 +43,7 @@ function describeCoverage(job) {
     };
   }
   if (!Number.isInteger(reported)) {
-    return { state: 'exhausted_without_reported_count', percent: null, message: `The provider's feed ended after ${collected} public posts. No reported count was available to compare.` };
+    return { state: 'exhausted_without_reported_count', percent: null, message: `The provider's feed ended after ${collected} public posts. The total number of available posts is unknown.` };
   }
   const delta = collected - reported;
   if (reportedCoverage(reported, collected) === 'matches') {
