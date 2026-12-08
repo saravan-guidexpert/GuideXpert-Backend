@@ -82,7 +82,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       const start = {
         cycle: randomUUID(), phase: 'profile', page: 0, pageToken: null, retry: 0, restarts: 0,
         stopVideoId: fullRefresh ? null : state.headVideoId || null,
-        currentHeadVideoId: null, status: 'processing', code: null,
+        currentHeadVideoId: null, unavailableVideos: 0, status: 'processing', code: null,
       };
       Object.assign(state, start);
       const saved = await checkpoint(start);
@@ -91,7 +91,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
     const { execution, code } = await runExecution(engine, account, state);
     if (!execution) {
       if (code === 'youtube_invalid_page_token' && (state.restarts || 0) < 2) {
-        await defer(code, 5, { cycle: randomUUID(), pageToken: null, page: 0, retry: 0, restarts: (state.restarts || 0) + 1 });
+        await defer(code, 5, { cycle: randomUUID(), pageToken: null, page: 0, retry: 0, unavailableVideos: 0, restarts: (state.restarts || 0) + 1 });
         return { code };
       }
       const retry = ['quota_exhausted', 'rate_limited', 'temporary_provider_failure'].includes(code);
@@ -138,6 +138,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
     }
     const ids = (result.content || []).map((item) => item.platformContentId?.value).filter(Boolean);
     const currentHeadVideoId = state.currentHeadVideoId || ids[0] || null;
+    const unavailableVideos = (state.unavailableVideos || 0) + (Array.isArray(result.missingVideoIds) ? result.missingVideoIds.length : 0);
     const reachedPreviousHead = state.stopVideoId && ids.includes(state.stopVideoId);
     const next = reachedPreviousHead ? null : result.pagination?.nextPageToken || null;
     if (next && (next === state.pageToken || state.page + 1 >= MAX_PAGES)) {
@@ -145,10 +146,10 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       return { code: 'youtube_pagination_limit' };
     }
     if (next) {
-      await checkpoint({ pageToken: next, currentHeadVideoId, page: state.page + 1, retry: 0, nextAt: now, status: 'processing', code: null });
+      await checkpoint({ pageToken: next, currentHeadVideoId, unavailableVideos, page: state.page + 1, retry: 0, nextAt: now, status: 'processing', code: null });
     } else {
       await checkpoint({
-        phase: 'complete', status: 'completed', completedAt: now, pageToken: null,
+        phase: 'complete', status: unavailableVideos ? 'partial' : 'completed', completedAt: now, pageToken: null, unavailableVideos,
         headVideoId: currentHeadVideoId,
         ...(!reachedPreviousHead ? { lastFullAt: now } : {}),
         nextAt: nextWindowOpen(new Date(now.getTime() + 1)).open, code: null,

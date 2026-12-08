@@ -368,6 +368,7 @@ function accountOverview(bundle, items, query) {
         youtubeCollection: {
           status: bundle.account.youtubeCollection.status || null,
           code: bundle.account.youtubeCollection.code || null,
+          unavailableVideos: bundle.account.youtubeCollection.unavailableVideos || 0,
           completedAt: bundle.account.youtubeCollection.completedAt || null,
           nextAt: bundle.account.youtubeCollection.nextAt || null,
         },

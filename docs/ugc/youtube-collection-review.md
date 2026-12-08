@@ -1,6 +1,6 @@
 # YouTube public collection review
 
-The backend and frontend review branches start from PRs #124 and #30 respectively. Merge those lifecycle and preview-isolation prerequisites before merging the YouTube changes. Deploy the backend first, then the frontend. Production activation is separate from merging.
+The backend and frontend reviews include the merged lifecycle and preview-isolation prerequisites from PRs #124 and #30. Deploy the backend first, then the frontend. Production activation is separate from merging.
 
 ## Workflow
 
