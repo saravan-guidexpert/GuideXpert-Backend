@@ -90,7 +90,9 @@ function buildOnboardingRouter() {
     if (body.maxExposureUsd != null || body.profileCapUsd != null || body.dailyCapUsd != null || body.preflight) {
       return send(res, { ok: false, code: 'ignored_client_budget', message: 'Verification limits are assigned by the server.' });
     }
-    send(res, await execution.approveVerification(admin._id, req.params.accountId, { engine: onboardingEngine(req) }));
+    const { requestYouTubeVerification } = require('../services/ugc/onboarding/youtubeVerification');
+    const youtube = await requestYouTubeVerification(admin._id, req.params.accountId);
+    send(res, youtube || await execution.approveVerification(admin._id, req.params.accountId, { engine: onboardingEngine(req) }));
   }));
 
   router.post('/:accountId/collection', gate, handle(async (req, res) => {

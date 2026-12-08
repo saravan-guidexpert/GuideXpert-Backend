@@ -396,7 +396,7 @@ async function listAccounts(creatorId, query) {
 }
 
 async function createAccount(adminId, creatorId, body) {
-  assertAllowlist(body || {}, [...ACCOUNT_FIELDS, 'youtubeAutoSync']);
+  assertAllowlist(body || {}, [...ACCOUNT_FIELDS, 'youtubeAutoSync', 'deferYouTubeVerification']);
   if (typeof body.profileUrl !== 'string') {
     throw new UgcError('invalid_request', 400, 'Profile URL must be text.');
   }
@@ -409,6 +409,9 @@ async function createAccount(adminId, creatorId, body) {
   if (body.youtubeAutoSync !== undefined && (identity.platform !== 'youtube' || typeof body.youtubeAutoSync !== 'boolean')) {
     throw new UgcError('invalid_request', 400, 'YouTube automatic synchronization must be a boolean on a YouTube account.');
   }
+  if (body.deferYouTubeVerification !== undefined && (identity.platform !== 'youtube' || typeof body.deferYouTubeVerification !== 'boolean')) {
+    throw new UgcError('invalid_request', 400, 'Deferred verification is available for YouTube channels only.');
+  }
   try {
     const account = await UgcCreatorAccount.create({
       creatorId: id,
@@ -419,7 +422,10 @@ async function createAccount(adminId, creatorId, body) {
       normalizedAccountKey: identity.normalizedAccountKey,
       status: 'active',
       identityStatus: 'pending_verification',
-      ...(identity.platform === 'youtube' && body.youtubeAutoSync !== undefined ? { youtubeCollection: { autoSyncEnabled: body.youtubeAutoSync } } : {}),
+      ...(identity.platform === 'youtube' ? { youtubeCollection: {
+        ...(body.youtubeAutoSync !== undefined ? { autoSyncEnabled: body.youtubeAutoSync } : {}),
+        ...(body.deferYouTubeVerification === true ? { verificationRequested: false } : {}),
+      } } : {}),
       syncStatus: 'never_synced',
       lastSyncedAt: null,
       createdBy: adminId,
@@ -427,7 +433,16 @@ async function createAccount(adminId, creatorId, body) {
     });
     return presentAccount(account.toObject(), creator.status);
   } catch (err) {
-    if (isMongoDuplicateKeyError(err)) throw duplicateAccountError();
+    if (isMongoDuplicateKeyError(err)) {
+      if (body.deferYouTubeVerification === true) {
+        const pending = await UgcCreatorAccount.findOne({
+          creatorId: id, platform: 'youtube', normalizedAccountKey: identity.normalizedAccountKey,
+          status: 'active', deletionStatus: null, identityStatus: 'pending_verification',
+        }).lean();
+        if (pending) return presentAccount(pending, creator.status);
+      }
+      throw duplicateAccountError();
+    }
     throw err;
   }
 }
@@ -554,6 +569,7 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
 }
 
 module.exports = {
+  youtubeSchedule,
   createCreator,
   listCreators,
   getCreator,

@@ -143,6 +143,28 @@ describe('UGC influencer onboarding', { timeout: 180000, concurrency: 1 }, () =>
     await grant(['manage_creators', 'verify_accounts', 'request_synchronization', 'manage_schedules']);
   });
 
+  test('routes YouTube verification through the authorized queue without contacting a provider', async () => {
+    process.env.UGC_ENABLED = 'true';
+    const creators = require('../services/ugc/creatorService');
+    const creator = await creators.createCreator(operator._id, { displayName: 'YouTube route fixture' });
+    const account = await creators.createAccount(operator._id, creator.id, {
+      profileUrl: 'https://www.youtube.com/@routefixture', deferYouTubeVerification: true, youtubeAutoSync: false,
+    });
+    const base = `/api/admin/ugc/influencers/${account.id}`;
+    await grant(['manage_creators']);
+    assert.equal((await request(`${base}/verification`, { method: 'POST', token: tokenFor(operator), body: {} })).status, 403);
+    const pending = await request(`${base}/status`, { token: tokenFor(operator) });
+    assert.equal(pending.body.operation.status, 'not_started');
+    await grant(['manage_creators', 'verify_accounts']);
+    const queue = () => request(`${base}/verification`, { method: 'POST', token: tokenFor(operator), body: {} });
+    const replies = await Promise.all([queue(), queue()]);
+    assert.ok(replies.every((reply) => reply.status === 200 && reply.body.stage === 'queued' && reply.body.providerRequests === 0));
+    const queued = await request(`${base}/status`, { token: tokenFor(operator) });
+    assert.equal(queued.body.identity.verified, false);
+    assert.equal(queued.body.account.automaticSynchronization, 'disabled');
+    assert.equal(await UgcProviderExecution.countDocuments({ accountId: account.id }), 0);
+  });
+
   test('normalizes supported Instagram identities and rejects arbitrary destinations', () => {
     const username = parseInstagramIdentity('Creator.Name');
     const mention = parseInstagramIdentity('@creator.name');

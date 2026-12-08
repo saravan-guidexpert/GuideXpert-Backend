@@ -84,11 +84,16 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
   test('recovers Manu and separates approved durable AI genres from official categories', async (t) => {
     const { advanceYouTubeCollection } = require('../services/ugc/onboarding/youtubeWorkflow');
     const Account = require('../models/UgcCreatorAccount');
+    await Account.init();
     const channel = 'UCbbbbbbbbbbbbbbbbbbbbbb';
     const playlist = 'UUbbbbbbbbbbbbbbbbbbbbbb';
     const { configureSchedule } = require('../services/ugc/onboarding/schedule');
     const creator = await creators.createCreator(adminId, { displayName: 'Manu' });
-    const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@manu.crea8' });
+    const { requestYouTubeVerification } = require('../services/ugc/onboarding/youtubeVerification');
+    const { readOnboardingStatus } = require('../services/ugc/onboarding/registration');
+    const link = { profileUrl: 'https://www.youtube.com/@manu.crea8', deferYouTubeVerification: true };
+    const account = await creators.createAccount(adminId, creator.id, link);
+    assert.equal((await creators.createAccount(adminId, creator.id, link)).id, account.id);
     const Settings = require('../models/UgcAutomationSettings');
     const Attempt = require('../models/UgcClassificationAttempt');
     const Classification = require('../models/UgcContentClassification');
@@ -104,6 +109,8 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     });
     const pages = [];
     let quotaExhausted = false;
+    let channelRequests = 0;
+    let channelAvailable = false;
     let scheduledRound = false;
     let hideSecondVideo = false;
     const youtube = createYouTubeAdapter({
@@ -111,6 +118,8 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
       request: async ({ path, query }) => {
         const reply = (items, nextPageToken) => ({ status: 200, body: { items, nextPageToken } });
         if (path.endsWith('/channels')) {
+          channelRequests += 1;
+          if (!channelAvailable) return reply([]);
           assert.ok(query.forHandle === 'manu.crea8' || query.forHandle === '@manu.crea8' || query.id === channel);
           return reply([{
           id: channel, snippet: { title: 'Background fixture' },
@@ -148,7 +157,25 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     let observedAt = now();
     const engine = createExecutionEngine({ youtube, unrestricted: true, now: () => observedAt });
     engine.youtubePublicCollection = true;
+    assert.equal((await readOnboardingStatus(account.id)).operation.status, 'not_started');
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'no_youtube_work');
+    assert.equal(channelRequests, 0);
+    const queue = () => requestYouTubeVerification(adminId, account.id, now());
+    assert.deepEqual((await Promise.all([queue(), queue()])).map((result) => result.stage), ['queued', 'queued']);
+    assert.equal((await readOnboardingStatus(account.id)).identity.verified, false);
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_channel_unavailable');
+    assert.equal((await readOnboardingStatus(account.id)).operation.retryable, true);
+    assert.equal(channelRequests, 1);
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'no_youtube_work');
+    channelAvailable = true;
+    assert.deepEqual((await Promise.all([queue(), queue()])).map((result) => result.stage), ['queued', 'queued']);
     assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_verified');
+    assert.equal(channelRequests, 2);
+    const verification = await readOnboardingStatus(account.id);
+    assert.equal(verification.identity.verified, true);
+    assert.equal(verification.identity.canonicalProfileUrl, `https://www.youtube.com/channel/${channel}`);
+    assert.equal(verification.youtubeClassification, 'approval_pending');
+    assert.equal((await queue()).stage, 'verified');
     assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_page_collected');
     assert.equal((await Account.findById(account.id).lean()).youtubeCollection.pageToken, 'second-page');
     assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'quota_exhausted');
@@ -291,6 +318,15 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.ok(await UgcContent.exists({ ownerPlatformAccountId: channel, platformContentId: 'workflow-1' }));
     assert.equal(await Attempt.countDocuments({ contentId: older._id }), 0);
     await Account.updateOne({ _id: account.id }, { $set: { status: 'archived', 'youtubeCollection.nextAt': now() } });
+    const legacyCreator = await creators.createCreator(adminId, { displayName: 'Legacy pending' });
+    const legacy = await creators.createAccount(adminId, legacyCreator.id, { profileUrl: 'https://www.youtube.com/@legacy-fixture' });
+    assert.equal((await readOnboardingStatus(legacy.id)).operation.status, 'queued');
+    assert.equal((await requestYouTubeVerification(adminId, legacy.id, now())).stage, 'queued');
+    await Account.updateOne({ _id: legacy.id }, { $set: {
+      status: 'archived', 'youtubeCollection.blocked': true, 'youtubeCollection.code': 'ambiguous_submission',
+    } });
+    assert.equal((await requestYouTubeVerification(adminId, legacy.id, now())).code, 'account_unavailable');
+
     assert.equal((await advanceYouTubeCollection({ engine, now: saved.youtubeCollection.nextAt })).code, 'no_youtube_work');
   });
 
