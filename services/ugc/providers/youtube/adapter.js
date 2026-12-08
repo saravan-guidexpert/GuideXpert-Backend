@@ -8,7 +8,7 @@ const {
 } = require('../../../../feasibility/youtube/normalize');
 const { presentChannel, presentVideos } = require('../../normalizers/youtube');
 const { providerError } = require('../shared/errors');
-const { assertLiveProviderAllowed } = require('../shared/execution');
+const { assertLiveProviderAllowed, createLiveTransport } = require('../shared/execution');
 
 const VIDEO_BATCH = 50;
 
@@ -143,20 +143,52 @@ function createYouTubeAdapter({ request } = {}) {
     };
   }
 
+  async function fetchCategory(categoryId) {
+    if (typeof categoryId !== 'string' || !/^\d{1,10}$/.test(categoryId)) {
+      throw providerError('invalid_configuration', 'A valid YouTube category id is required.', { retryable: false });
+    }
+    const body = await call('/youtube/v3/videoCategories', { part: 'snippet', id: categoryId, hl: 'en' });
+    const category = Array.isArray(body?.items) ? body.items.find((item) => item.id === categoryId) : null;
+    const label = typeof category?.snippet?.title === 'string' ? category.snippet.title.trim() : '';
+    return {
+      id: categoryId,
+      label: label || null,
+      source: 'youtube',
+      status: label ? 'available' : 'unavailable',
+      retrievedAt: new Date().toISOString(),
+      quota: { sharedUnits: 1 },
+    };
+  }
+
   return {
     provider: PROVIDER,
     resolveAccount,
     fetchProfile: resolveAccount,
     fetchContentPage,
+    fetchCategory,
   };
 }
 
 function createLiveYouTubeAdapter(env = process.env) {
   assertLiveProviderAllowed(env);
-  if (!env.YOUTUBE_API_KEY) {
+  const key = String(env.YOUTUBE_API_KEY || '').trim();
+  if (!key) {
     throw providerError('invalid_configuration', 'YouTube provider configuration is incomplete.', { retryable: false });
   }
-  throw providerError('provider_execution_disabled', 'Live YouTube execution is not wired in this phase.', { retryable: false });
+  if (env.UGC_YOUTUBE_PUBLIC_COLLECTION_ENABLED !== 'true'
+    || env.VERCEL !== '1' || env.VERCEL_ENV !== 'production'
+    || (env.VERCEL_TARGET_ENV && env.VERCEL_TARGET_ENV !== 'production')
+    || (process.env.VERCEL && process.env.VERCEL_ENV !== 'production')) {
+    throw providerError('provider_execution_disabled', 'YouTube public collection requires production activation.', { retryable: false });
+  }
+  const transport = createLiveTransport(env);
+  return createYouTubeAdapter({
+    request({ path, query }) {
+      const url = new URL(path, 'https://www.googleapis.com');
+      for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
+      return transport({ method: 'GET', url, headers: { 'X-Goog-Api-Key': key } });
+    },
+  });
 }
 
 module.exports = {

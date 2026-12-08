@@ -72,6 +72,7 @@ const ROUTES = [
   ['GET', '/analytics/instagram/accounts'],
   ['GET', '/analytics/instagram'],
   ['GET', '/analytics/creators'],
+  ['GET', `/analytics/creators/${ID}/genre-portfolio`],
   ['GET', `/analytics/creators/${ID}`],
   ['GET', `/analytics/accounts/${ID}/content`],
   ['GET', `/analytics/accounts/${ID}`],

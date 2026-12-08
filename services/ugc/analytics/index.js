@@ -96,15 +96,24 @@ async function attachStoredClassifications(report, rawItems) {
   };
 }
 
-async function genreAttachment(kind, id) {
+async function genreAttachment(kind, id, options = {}) {
   try {
     const intelligence = require('../classification/intelligence');
+    if (kind === 'account' && options.scoped) {
+      return await intelligence.readScopedGenreCoverage(options.scoped, options.audience, options.platform);
+    }
     if (kind === 'account') return await intelligence.readAccountGenreCoverage(id);
     if (kind === 'creator') return await intelligence.readCreatorGenreCoverage(id);
     return await intelligence.readContentIntelligence(id);
   } catch (err) {
     return { availability: 'unavailable', reason: 'classification_read_failed', liveInference: 'disabled', fabricated: false };
   }
+}
+
+function latestAudience(snapshots, platform) {
+  const latest = (snapshots || [])[snapshots.length - 1];
+  if (!latest) return null;
+  return platform === 'youtube' ? latest.subscriberCount : latest.followerCount;
 }
 
 function dateOrNull(value, name, errors) {
@@ -201,7 +210,11 @@ async function readAccountAnalytics(input) {
   const visible = normalized.query.operational ? restrictYouTubeIdentity(built) : built;
   const report = normalized.query.operational ? restrictYouTubeReport(visible, normalized.query.capabilities) : visible;
   const stamped = await attachStoredClassifications(report, bundle.items);
-  const genres = await genreAttachment('account', account._id);
+  const genres = await genreAttachment('account', account._id, {
+    scoped: bundle.scoped,
+    audience: latestAudience(bundle.accountSnapshots, account.platform),
+    platform: account.platform,
+  });
   return { ok: true, contractVersion: CONTRACT_VERSION, ...stamped, genres, youtubePolicy: normalized.query.operational ? publicPolicy(normalized.query.capabilities) : undefined };
 }
 
@@ -235,7 +248,23 @@ async function readCreatorAnalytics(input) {
   const accountsWithGenres = [];
   for (const built of accounts) {
     const accountId = built.accountOverview && built.accountOverview.account && built.accountOverview.account.id;
-    accountsWithGenres.push({ ...built, genres: accountId ? await genreAttachment('account', accountId) : creatorGenres });
+    const account = found.accounts.find((row) => String(row._id) === String(accountId));
+    const scoped = accountId
+      ? bundle.scoped.filter((item) => String(item.association.accountId) === String(accountId))
+      : [];
+    const accountSnapshots = accountId
+      ? bundle.accountSnapshots.filter((snapshot) => String(snapshot.accountId) === String(accountId))
+      : [];
+    accountsWithGenres.push({
+      ...built,
+      genres: accountId
+        ? await genreAttachment('account', accountId, {
+          scoped,
+          audience: latestAudience(accountSnapshots, account && account.platform),
+          platform: account && account.platform,
+        })
+        : creatorGenres,
+    });
   }
   return {
     ok: true,

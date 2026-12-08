@@ -698,7 +698,7 @@ function createExecutionEngine(options = {}) {
           actualUsd: 0,
           chargeState: 'known',
           patch: { quotaProject: 'unverified' },
-          result: { content: page.content, missingVideoIds: page.missingVideoIds, quota: page.quota },
+          result: { content: page.content, missingVideoIds: page.missingVideoIds, pagination: page.pagination || null, quota: page.quota },
         });
       }
       const channelCall = await runBounded(owned, () => adapters.youtube.resolveAccount(execution.request.profileUrl), startedAt);
@@ -746,7 +746,7 @@ function createExecutionEngine(options = {}) {
         actualUsd: 0,
         chargeState: 'known',
         patch: { quotaProject: 'unverified' },
-        result: { profile: channel.profile, content: page.content, missingVideoIds: page.missingVideoIds, quota: page.quota },
+        result: { profile: channel.profile, content: page.content, missingVideoIds: page.missingVideoIds, pagination: page.pagination || null, quota: page.quota },
       });
     } catch (err) {
       return commitOutcome(owned, {

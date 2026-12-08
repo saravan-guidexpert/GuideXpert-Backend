@@ -297,3 +297,20 @@ test('youtube quota exhaustion is not retried and a missing statistic stays miss
   assert.equal(page.content[0].viewCount.availability, 'missing');
   assert.equal(page.content[0].viewCount.value, null);
 });
+
+test('YouTube resolves official category labels and preserves an unavailable category', async () => {
+  const adapter = createYouTubeAdapter({
+    request: async ({ path, query }) => {
+      assert.equal(path, '/youtube/v3/videoCategories');
+      return {
+        status: 200,
+        body: { items: query.id === '27' ? [{ id: '27', snippet: { title: 'Education' } }] : [] },
+      };
+    },
+  });
+  const available = await adapter.fetchCategory('27');
+  assert.equal(available.label, 'Education');
+  assert.equal(available.source, 'youtube');
+  assert.equal((await adapter.fetchCategory('99')).status, 'unavailable');
+  await assert.rejects(adapter.fetchCategory('../bad'), { code: 'invalid_configuration' });
+});
