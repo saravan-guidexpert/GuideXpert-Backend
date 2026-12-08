@@ -8,7 +8,7 @@ const {
 } = require('../../../../feasibility/youtube/normalize');
 const { presentChannel, presentVideos } = require('../../normalizers/youtube');
 const { providerError } = require('../shared/errors');
-const { assertLiveProviderAllowed } = require('../shared/execution');
+const { assertLiveProviderAllowed, createLiveTransport } = require('../shared/execution');
 
 const VIDEO_BATCH = 50;
 
@@ -20,6 +20,9 @@ function classifyYouTube(response) {
   const reason = response && response.body && response.body.error && response.body.error.errors && response.body.error.errors[0]
     ? response.body.error.errors[0].reason
     : '';
+  if (['invalidPageToken', 'pageTokenInvalid'].includes(reason)) {
+    return providerError('youtube_invalid_page_token', 'The YouTube uploads page token is no longer valid.', { retryable: false });
+  }
   const classified = classifyApiError({
     status: response && response.status,
     reason,
@@ -40,16 +43,16 @@ function classifyYouTube(response) {
   });
 }
 
-function createYouTubeAdapter({ request } = {}) {
+function createYouTubeAdapter({ request, resolveCategories = false } = {}) {
   if (typeof request !== 'function') {
     throw providerError('invalid_configuration', 'A YouTube transport is required.', { retryable: false });
   }
 
-  async function call(path, params) {
+  async function call(path, params, signal) {
     if (Object.prototype.hasOwnProperty.call(params, 'key')) {
       throw providerError('invalid_configuration', 'The YouTube key must not be sent as a query parameter.', { retryable: false });
     }
-    const response = await request({ method: 'GET', path, query: params });
+    const response = await request({ method: 'GET', path, query: params, signal });
     if (!response || response.status >= 400) throw classifyYouTube(response);
     return response.body;
   }
@@ -90,12 +93,13 @@ function createYouTubeAdapter({ request } = {}) {
     if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 50) {
       throw providerError('budget_restriction', 'A YouTube page must request between 1 and 50 videos.', { retryable: false });
     }
+    const signal = AbortSignal.timeout(5000);
     const playlist = await call('/youtube/v3/playlistItems', {
       part: 'contentDetails',
       playlistId: uploadsPlaylistId,
       maxResults,
       ...(pageToken ? { pageToken } : {}),
-    });
+    }, signal);
     const entries = Array.isArray(playlist.items) ? playlist.items : [];
     const ids = [];
     const missing = [];
@@ -121,14 +125,35 @@ function createYouTubeAdapter({ request } = {}) {
         part: 'snippet,contentDetails,statistics,status',
         id: batch.join(','),
         maxResults: VIDEO_BATCH,
-      });
-      const returned = new Set((listed.items || []).map((item) => item.id));
+      }, signal);
+      const listedItems = Array.isArray(listed.items) ? listed.items : [];
+      const accessible = resolveCategories ? listedItems.filter((item) => item.status?.privacyStatus === 'public'
+        && !['deleted', 'failed', 'rejected'].includes(item.status?.uploadStatus)) : listedItems;
+      const returned = new Set(accessible.map((item) => item.id));
       for (const id of batch) {
         if (!returned.has(id)) missing.push(id);
       }
-      videos.push(...(listed.items || []));
+      videos.push(...accessible);
     }
     const presented = presentVideos(videos, new Date().toISOString(), { endpoint: 'videos.list' });
+    const idsToResolve = [...new Set(presented.videos.map((video) => video.categoryId?.value)
+      .filter((id) => typeof id === 'string' && /^\d{1,10}$/.test(id)))];
+    let categoryCalls = 0;
+    let labels = new Map();
+    if (resolveCategories && idsToResolve.length) {
+      const catalog = await call('/youtube/v3/videoCategories', { part: 'snippet', id: idsToResolve.join(','), hl: 'en' }, signal);
+      categoryCalls = 1;
+      labels = new Map((catalog?.items || []).map((item) => [item.id, item.snippet?.title]));
+    }
+    if (resolveCategories) {
+      const retrievedAt = new Date().toISOString();
+      for (const video of presented.videos) {
+        const id = video.categoryId?.value || null;
+        const title = labels.get(id);
+        const label = typeof title === 'string' ? title.trim().slice(0, 120) || null : null;
+        video.officialCategory = { id, label, source: 'youtube', retrievedAt, status: label ? 'available' : 'unavailable' };
+      }
+    }
     return {
       operation: 'fetchContentPage',
       outcome: 'succeeded',
@@ -139,7 +164,25 @@ function createYouTubeAdapter({ request } = {}) {
       quota: quotaFor([
         { endpoint: 'playlistItems.list', count: 1 },
         { endpoint: 'videos.list', count: batches },
+        ...(categoryCalls ? [{ endpoint: 'videoCategories.list', count: categoryCalls }] : []),
       ]),
+    };
+  }
+
+  async function fetchCategory(categoryId) {
+    if (typeof categoryId !== 'string' || !/^\d{1,10}$/.test(categoryId)) {
+      throw providerError('invalid_configuration', 'A valid YouTube category id is required.', { retryable: false });
+    }
+    const body = await call('/youtube/v3/videoCategories', { part: 'snippet', id: categoryId, hl: 'en' });
+    const category = Array.isArray(body?.items) ? body.items.find((item) => item.id === categoryId) : null;
+    const label = typeof category?.snippet?.title === 'string' ? category.snippet.title.trim() : '';
+    return {
+      id: categoryId,
+      label: label || null,
+      source: 'youtube',
+      status: label ? 'available' : 'unavailable',
+      retrievedAt: new Date().toISOString(),
+      quota: { sharedUnits: 1 },
     };
   }
 
@@ -148,15 +191,32 @@ function createYouTubeAdapter({ request } = {}) {
     resolveAccount,
     fetchProfile: resolveAccount,
     fetchContentPage,
+    fetchCategory,
   };
 }
 
 function createLiveYouTubeAdapter(env = process.env) {
   assertLiveProviderAllowed(env);
-  if (!env.YOUTUBE_API_KEY) {
+  const key = String(env.YOUTUBE_API_KEY || '').trim();
+  if (!key) {
     throw providerError('invalid_configuration', 'YouTube provider configuration is incomplete.', { retryable: false });
   }
-  throw providerError('provider_execution_disabled', 'Live YouTube execution is not wired in this phase.', { retryable: false });
+  if (env.UGC_YOUTUBE_PUBLIC_COLLECTION_ENABLED !== 'true'
+    || env.UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED !== 'true'
+    || env.VERCEL !== '1' || env.VERCEL_ENV !== 'production'
+    || (env.VERCEL_TARGET_ENV && env.VERCEL_TARGET_ENV !== 'production')
+    || (process.env.VERCEL && process.env.VERCEL_ENV !== 'production')) {
+    throw providerError('provider_execution_disabled', 'YouTube public collection requires production activation.', { retryable: false });
+  }
+  const transport = createLiveTransport(env);
+  return createYouTubeAdapter({
+    resolveCategories: true,
+    request({ path, query, signal }) {
+      const url = new URL(path, 'https://www.googleapis.com');
+      for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
+      return transport({ method: 'GET', url, signal: signal || AbortSignal.timeout(5000), headers: { 'X-Goog-Api-Key': key } });
+    },
+  });
 }
 
 module.exports = {

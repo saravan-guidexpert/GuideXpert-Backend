@@ -111,6 +111,14 @@ function presentAccount(account, creatorStatus, retrievalByAccount) {
     syncStatus: account.syncStatus,
     lastSyncedAt: account.lastSyncedAt || null,
     availableForSync: false,
+    ...(account.platform === 'youtube' && account.youtubeCollection ? {
+      youtubeCollection: {
+        status: account.youtubeCollection.status || null,
+        code: account.youtubeCollection.code || null,
+        completedAt: account.youtubeCollection.completedAt || null,
+        nextAt: account.youtubeCollection.nextAt || null,
+      },
+    } : {}),
     effectivelyActive: creatorStatus === 'active' && account.status === 'active',
     archivedAt: account.archivedAt || null,
     createdAt: account.createdAt,
@@ -370,7 +378,7 @@ async function listAccounts(creatorId, query) {
 }
 
 async function createAccount(adminId, creatorId, body) {
-  assertAllowlist(body || {}, ACCOUNT_FIELDS);
+  assertAllowlist(body || {}, [...ACCOUNT_FIELDS, 'youtubeAutoSync']);
   if (typeof body.profileUrl !== 'string') {
     throw new UgcError('invalid_request', 400, 'Profile URL must be text.');
   }
@@ -380,6 +388,9 @@ async function createAccount(adminId, creatorId, body) {
     throw new UgcError('creator_archived', 409, 'Archived creators cannot accept platform accounts.');
   }
   const identity = parseProfileUrl(body.profileUrl);
+  if (body.youtubeAutoSync !== undefined && (identity.platform !== 'youtube' || typeof body.youtubeAutoSync !== 'boolean')) {
+    throw new UgcError('invalid_request', 400, 'YouTube automatic synchronization must be a boolean on a YouTube account.');
+  }
   try {
     const account = await UgcCreatorAccount.create({
       creatorId: id,
@@ -390,6 +401,7 @@ async function createAccount(adminId, creatorId, body) {
       normalizedAccountKey: identity.normalizedAccountKey,
       status: 'active',
       identityStatus: 'pending_verification',
+      ...(identity.platform === 'youtube' && body.youtubeAutoSync !== undefined ? { youtubeCollection: { autoSyncEnabled: body.youtubeAutoSync } } : {}),
       syncStatus: 'never_synced',
       lastSyncedAt: null,
       createdBy: adminId,

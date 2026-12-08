@@ -226,7 +226,7 @@ router.get('/accounts/:accountId', gate, handle(async (req, res) => {
 }));
 
 router.get('/content/studio', gate, handle(async (req, res) => {
-  const input = readQuery(req.query, ['q', 'creatorId', 'accountId', 'primaryGenre', 'secondaryGenre', 'detailedGenre',
+  const input = readQuery(req.query, ['q', 'creatorId', 'accountId', 'officialCategory', 'primaryGenre', 'secondaryGenre', 'detailedGenre',
     'topic', 'language', 'classificationStatus', 'reviewStatus', 'evidenceMode', 'contentIntent', 'minLikes', 'maxLikes',
     'minViews', 'minComments', 'undated', 'activity', 'activityFrom', 'activityTo', 'mode', 'day', 'calendarFrom', 'calendarTo']);
   sendResult(res, await readContentStudio(input));

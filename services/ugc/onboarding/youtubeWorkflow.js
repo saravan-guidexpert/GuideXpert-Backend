@@ -1,0 +1,170 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const Account = require('../../../models/UgcCreatorAccount');
+const Creator = require('../../../models/UgcCreator');
+const SyncPolicy = require('../../../models/UgcSyncPolicy');
+const Execution = require('../../../models/UgcProviderExecution');
+const { ingestExecution } = require('../ingestion/orchestrator');
+const { nextWindowOpen } = require('../sync/cadence');
+const { systemActorObjectId } = require('../financial/mode');
+
+const PAGE_SIZE = 50;
+const MAX_PAGES = 10000;
+const REFRESH_MS = 7 * 86400000;
+const eligible = {
+  platform: 'youtube', status: 'active', deletionStatus: null,
+  onboardingStage: { $nin: ['paused', 'archived'] },
+};
+
+async function runExecution(engine, account, state) {
+  const operation = state.phase === 'uploads' ? 'youtube_uploads' : 'youtube_channel';
+  const idempotencyKey = `youtube:${account._id}:${state.cycle}:${operation}:${state.page}:${state.retry || 0}`;
+  let execution = await Execution.findOne({ idempotencyKey }).lean();
+  if (!execution) {
+    const result = await engine.createExecution({
+      accountId: account._id, creatorId: account.creatorId, actorId: systemActorObjectId(),
+      operation, idempotencyKey, unrestricted: true,
+      ...(operation === 'youtube_uploads' ? {
+        uploadsPlaylistId: state.uploadsPlaylistId, pageToken: state.pageToken || null, maxResults: PAGE_SIZE,
+      } : {}),
+    });
+    if (!result.ok) return { code: result.code };
+    execution = result.execution;
+  }
+  if (execution.status === 'queued') {
+    await engine.submitExecution(execution._id, 'ugc-youtube-collection');
+    execution = await engine.readExecution(execution._id);
+  }
+  if (execution?.status === 'succeeded') return { execution };
+  return { code: execution?.error?.code || execution?.status || 'execution_unavailable' };
+}
+
+async function advanceYouTubeCollection({ engine, now = new Date() }) {
+  if (!engine?.youtubePublicCollection) return { code: 'youtube_collection_disabled' };
+  const lease = randomUUID();
+  const account = await Account.findOneAndUpdate({
+    ...eligible,
+    'youtubeCollection.blocked': { $ne: true },
+    $and: [
+      { $or: [{ 'youtubeCollection.nextAt': null }, { 'youtubeCollection.nextAt': { $lte: now } }] },
+      { $or: [{ 'youtubeCollection.leaseUntil': null }, { 'youtubeCollection.leaseUntil': { $lte: now } }] },
+    ],
+  }, { $set: {
+    'youtubeCollection.lease': lease,
+    'youtubeCollection.leaseUntil': new Date(Date.now() + 120000),
+  } }, { new: true, sort: { 'youtubeCollection.lastStepAt': 1, _id: 1 } }).lean();
+  if (!account) return { code: 'no_youtube_work' };
+  const owned = { ...eligible, _id: account._id, 'youtubeCollection.lease': lease };
+  const state = account.youtubeCollection || {};
+  const checkpoint = (fields, extra = {}) => Account.updateOne(owned, { $set: {
+    ...extra,
+    ...Object.fromEntries(Object.entries(fields).map(([name, value]) => [`youtubeCollection.${name}`, value])),
+  } });
+  const defer = (code, minutes = 15, extra = {}) => checkpoint({
+    code, status: 'blocked', nextAt: new Date(now.getTime() + minutes * 60000), ...extra,
+  });
+  try {
+    const [creator, policy] = await Promise.all([
+      Creator.exists({ _id: account.creatorId, status: 'active' }),
+      SyncPolicy.findOne({ accountId: account._id }).lean(),
+    ]);
+    if (!creator || policy?.paused) {
+      await defer('account_paused');
+      return { code: 'account_paused' };
+    }
+    if (state.completedAt && (policy?.enabled === false || state.autoSyncEnabled === false || account.autoOnboarding?.autoSyncEnabled === false)) {
+      await defer('automatic_sync_disabled', 60);
+      return { code: 'automatic_sync_disabled' };
+    }
+    if (!state.cycle || state.phase === 'complete') {
+      const fullRefresh = !state.lastFullAt || now - new Date(state.lastFullAt) >= REFRESH_MS;
+      const start = {
+        cycle: randomUUID(), phase: 'profile', page: 0, pageToken: null, retry: 0, restarts: 0,
+        stopVideoId: fullRefresh ? null : state.headVideoId || null,
+        currentHeadVideoId: null, status: 'processing', code: null,
+      };
+      Object.assign(state, start);
+      const saved = await checkpoint(start);
+      if (!saved.matchedCount) return { code: 'account_unavailable' };
+    }
+    const { execution, code } = await runExecution(engine, account, state);
+    if (!execution) {
+      if (code === 'youtube_invalid_page_token' && (state.restarts || 0) < 2) {
+        await defer(code, 5, { cycle: randomUUID(), pageToken: null, page: 0, retry: 0, restarts: (state.restarts || 0) + 1 });
+        return { code };
+      }
+      const retry = ['quota_exhausted', 'rate_limited', 'temporary_provider_failure'].includes(code);
+      const ambiguous = ['ambiguous_submission', 'timed_out'].includes(code);
+      await defer(code, code === 'quota_exhausted' ? 60 : 15, {
+        ...(retry ? { retry: (state.retry || 0) + 1 } : {}),
+        ...(ambiguous || code === 'youtube_invalid_page_token' ? { blocked: true } : {}),
+      });
+      return { code };
+    }
+    if (state.phase === 'profile') {
+      const profile = execution.result?.profile;
+      const id = profile?.platformAccountId?.value;
+      const playlist = profile?.uploadsPlaylistId?.value;
+      if (!/^UC[A-Za-z0-9_-]{22}$/.test(id || '') || !/^UU[A-Za-z0-9_-]{22}$/.test(playlist || '')
+        || (account.platformAccountId && account.platformAccountId !== id)) {
+        await defer('youtube_channel_unavailable', 60, { blocked: true });
+        return { code: 'youtube_channel_unavailable' };
+      }
+      const verified = await checkpoint({}, {
+        identityStatus: 'verified', platformAccountId: id, onboardingStage: 'active',
+        'verification.displayName': profile.displayName?.value || '',
+        'verification.biography': (profile.description?.value || '').slice(0, 500),
+        'verification.profileImageRef': profile.avatarUrl?.value || '',
+        'verification.reportedUsername': profile.handle?.value || '',
+      });
+      if (!verified.matchedCount) return { code: 'account_unavailable' };
+      const ingestion = await ingestExecution(execution._id);
+      if (!ingestion.ok) {
+        await defer(ingestion.code || 'youtube_profile_ingestion_failed');
+        return { code: 'youtube_profile_ingestion_failed' };
+      }
+      await checkpoint({ phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now });
+      return { code: 'youtube_verified' };
+    }
+
+    const result = execution.result || {};
+    if ((result.content || []).length) {
+      const ingestion = await ingestExecution(execution._id);
+      if (!ingestion.ok) {
+        await defer(ingestion.code || 'youtube_video_ingestion_failed');
+        return { code: 'youtube_video_ingestion_failed' };
+      }
+    }
+    const ids = (result.content || []).map((item) => item.platformContentId?.value).filter(Boolean);
+    const currentHeadVideoId = state.currentHeadVideoId || ids[0] || null;
+    const reachedPreviousHead = state.stopVideoId && ids.includes(state.stopVideoId);
+    const next = reachedPreviousHead ? null : result.pagination?.nextPageToken || null;
+    if (next && (next === state.pageToken || state.page + 1 >= MAX_PAGES)) {
+      await defer('youtube_pagination_limit', 60, { blocked: true, status: 'partial' });
+      return { code: 'youtube_pagination_limit' };
+    }
+    if (next) {
+      await checkpoint({ pageToken: next, currentHeadVideoId, page: state.page + 1, retry: 0, nextAt: now, status: 'processing', code: null });
+    } else {
+      await checkpoint({
+        phase: 'complete', status: 'completed', completedAt: now, pageToken: null,
+        headVideoId: currentHeadVideoId,
+        ...(!reachedPreviousHead ? { lastFullAt: now } : {}),
+        nextAt: nextWindowOpen(new Date(now.getTime() + 1)).open, code: null,
+      });
+    }
+    return { code: next ? 'youtube_page_collected' : 'youtube_collection_completed' };
+  } catch (error) {
+    const code = error.code === 11000 ? 'duplicate_youtube_channel' : 'youtube_collection_failed';
+    await defer(code, 30, { blocked: error.code === 11000 });
+    return { code };
+  } finally {
+    await Account.updateOne({ _id: account._id, 'youtubeCollection.lease': lease }, {
+      $set: { 'youtubeCollection.lastStepAt': now },
+      $unset: { 'youtubeCollection.lease': 1, 'youtubeCollection.leaseUntil': 1 },
+    });
+  }
+}
+
+module.exports = { advanceYouTubeCollection };

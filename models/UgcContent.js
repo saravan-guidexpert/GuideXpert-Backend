@@ -18,6 +18,16 @@ const ugcContentSchema = new mongoose.Schema({
   contentType: { type: String, default: null, maxlength: 20 },
   contentTypeAvailability: { type: String, enum: AVAILABILITY, required: true },
   shortsClassification: { type: metricSchema, required: true },
+  officialCategory: {
+    type: new mongoose.Schema({
+      id: { type: String, default: null, maxlength: 10 },
+      label: { type: String, default: null, maxlength: 120 },
+      source: { type: String, enum: ['youtube'], required: true },
+      status: { type: String, enum: ['available', 'unavailable'], required: true },
+      retrievedAt: { type: Date, required: true },
+    }, { _id: false }),
+    default: undefined,
+  },
   title: { type: metricSchema, required: true },
   caption: { type: metricSchema, required: true },
   description: { type: metricSchema, required: true },

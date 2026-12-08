@@ -52,6 +52,7 @@ function toVideo(record, source) {
     likeCount: publicField(record.likeCount),
     commentCount: publicField(record.commentCount),
     thumbnailUrl: publicField(record.thumbnailUrl),
+    categoryId: publicField(record.categoryId),
     privacyStatus: publicField(record.privacyStatus),
     liveBroadcastContent: publicField(record.liveBroadcastContent),
     retrievedAt: record.collectedAt,

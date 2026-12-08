@@ -91,6 +91,11 @@ function makePipeline(input, query) {
     else matches['classification.status'] = input.classificationStatus;
   }
   if (Object.keys(matches).length) matches.platform = 'instagram';
+  if (input.officialCategory) {
+    matches['content.officialCategory.label'] = regex(input.officialCategory);
+    matches['content.officialCategory.retrievedAt'] = { $gt: retention };
+    matches['content.officialCategory.source'] = 'youtube';
+  }
   if (query.format) matches.format = query.format;
   if (input.undated === 'true') matches['content.publishedAt'] = null;
   const stages = [
@@ -112,7 +117,7 @@ function makePipeline(input, query) {
         { $or: [{ platform: { $ne: 'youtube' } }, { lastObservedAt: { $gt: retention } }] },
       ],
     } }, { $project: { platform: 1, platformContentId: 1, title: 1, caption: 1, description: 1, permalink: 1, permalinkSource: 1,
-      publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
+      officialCategory: 1, publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
     { $unwind: '$content' },
     { $match: { $expr: { $eq: ['$platform', '$content.platform'] } } },
     lookup(Snapshot, '_id', 'contentId', 'observations', snapshotRead(query.observedAt, activityRange)),
@@ -149,7 +154,8 @@ function makePipeline(input, query) {
 }
 
 function valid(input) {
-  return ['accountId', 'creatorId'].every((key) => !input[key] || mongoose.isObjectIdOrHexString(input[key]))
+  return (!input.officialCategory || (typeof input.officialCategory === 'string' && input.officialCategory.length <= 120))
+    && ['accountId', 'creatorId'].every((key) => !input[key] || mongoose.isObjectIdOrHexString(input[key]))
     && ['activityFrom', 'activityTo'].every((key) => !input[key] || Number.isFinite(Date.parse(input[key])))
     && (!input.activityFrom || !input.activityTo || Date.parse(input.activityFrom) <= Date.parse(input.activityTo))
     && ['day', 'calendarFrom', 'calendarTo'].every((key) => !input[key] || calendarKey(input[key]))

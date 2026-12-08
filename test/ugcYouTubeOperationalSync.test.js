@@ -81,6 +81,79 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     if (mongo) await mongo.stop();
   });
 
+  test('background verification ingests multiple YouTube pages and persists official categories', async () => {
+    const { advanceYouTubeCollection } = require('../services/ugc/onboarding/youtubeWorkflow');
+    const Account = require('../models/UgcCreatorAccount');
+    const channel = 'UCbbbbbbbbbbbbbbbbbbbbbb';
+    const playlist = 'UUbbbbbbbbbbbbbbbbbbbbbb';
+    const creator = await creators.createCreator(adminId, { displayName: 'Background fixture' });
+    const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@workflow-fixture' });
+    const pages = [];
+    let quotaExhausted = false;
+    let scheduledRound = false;
+    const youtube = createYouTubeAdapter({
+      resolveCategories: true,
+      request: async ({ path, query }) => {
+        const reply = (items, nextPageToken) => ({ status: 200, body: { items, nextPageToken } });
+        if (path.endsWith('/channels')) return reply([{
+          id: channel, snippet: { title: 'Background fixture' },
+          statistics: { hiddenSubscriberCount: true, viewCount: '20', videoCount: '2' },
+          contentDetails: { relatedPlaylists: { uploads: playlist } },
+        }]);
+        if (path.endsWith('/playlistItems')) {
+          assert.equal(query.maxResults, 50);
+          pages.push(query.pageToken || null);
+          if (scheduledRound) {
+            const ids = query.pageToken ? ['workflow-1'] : Array.from({ length: 7 }, (_, index) => `new-${index}`);
+            return reply(ids.map((videoId) => ({ contentDetails: { videoId } })), query.pageToken ? 'older-unused' : 'overlap-page');
+          }
+          if (query.pageToken && !quotaExhausted) {
+            quotaExhausted = true;
+            return { status: 403, body: { error: { errors: [{ reason: 'quotaExceeded' }] } } };
+          }
+          return reply([{ contentDetails: { videoId: query.pageToken ? 'workflow-2' : 'workflow-1' } }],
+            query.pageToken ? undefined : 'second-page');
+        }
+        if (path.endsWith('/videoCategories')) return reply([{ id: '27', snippet: { title: 'Education' } }]);
+        return reply(query.id.split(',').map((id) => ({
+          id,
+          snippet: { title: 'Fixture', channelId: channel, categoryId: '27', publishedAt: now().toISOString() },
+          contentDetails: { duration: 'PT37S' }, statistics: { viewCount: '5' },
+          status: { privacyStatus: 'public', uploadStatus: 'processed' },
+        })));
+      },
+    });
+    const engine = createExecutionEngine({ youtube, unrestricted: true, now });
+    engine.youtubePublicCollection = true;
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_verified');
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_page_collected');
+    assert.equal((await Account.findById(account.id).lean()).youtubeCollection.pageToken, 'second-page');
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'quota_exhausted');
+    const deferred = await Account.findById(account.id).lean();
+    assert.equal(deferred.youtubeCollection.pageToken, 'second-page');
+    assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'no_youtube_work');
+    assert.equal((await advanceYouTubeCollection({ engine, now: deferred.youtubeCollection.nextAt })).code, 'youtube_collection_completed');
+    assert.deepEqual(pages, [null, 'second-page', 'second-page']);
+    const videos = await UgcContent.find({ ownerPlatformAccountId: channel }).lean();
+    assert.equal(videos.length, 2);
+    assert.ok(videos.every((video) => video.officialCategory?.label === 'Education'));
+    const saved = await Account.findById(account.id).lean();
+    assert.equal(saved.identityStatus, 'verified');
+    assert.ok(saved.youtubeCollection.nextAt > now());
+    const due = saved.youtubeCollection.nextAt;
+    scheduledRound = true;
+    assert.equal((await advanceYouTubeCollection({ engine, now: due })).code, 'youtube_verified');
+    assert.equal((await advanceYouTubeCollection({ engine, now: due })).code, 'youtube_page_collected');
+    assert.equal((await advanceYouTubeCollection({ engine, now: due })).code, 'youtube_collection_completed');
+    assert.deepEqual(pages.slice(-2), [null, 'overlap-page']);
+    assert.equal(await UgcContent.countDocuments({ ownerPlatformAccountId: channel }), 9);
+    const afterSync = await Account.findById(account.id).lean();
+    await Account.updateOne({ _id: account.id }, { $set: { 'youtubeCollection.autoSyncEnabled': false } });
+    assert.equal((await advanceYouTubeCollection({ engine, now: afterSync.youtubeCollection.nextAt })).code, 'automatic_sync_disabled');
+    await Account.updateOne({ _id: account.id }, { $set: { status: 'archived', 'youtubeCollection.nextAt': now() } });
+    assert.equal((await advanceYouTubeCollection({ engine, now: saved.youtubeCollection.nextAt })).code, 'no_youtube_work');
+  });
+
   test('propagates the uploads playlist from the channel result into a later content refresh', async () => {
     const creator = await creators.createCreator(adminId, { displayName: 'YouTube fixture' });
     const account = await creators.createAccount(adminId, creator.id, { profileUrl: PROFILE_URL });

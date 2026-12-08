@@ -1,5 +1,7 @@
 'use strict';
 
+const { isExpired } = require('../policy/retention');
+
 const { summarize, engagement, viewEngagement, growth, metricPoints, usable } = require('./metrics');
 const { zonedParts, daysBetween, emptyActivity } = require('./time');
 const { publicPermalink } = require('../permalink');
@@ -80,6 +82,8 @@ function contentCard(item) {
     platformContentId: item.content.platformContentId,
     platform: item.content.platform,
     title: field(item.content.title),
+    ...(item.content.officialCategory && !isExpired(item.content.officialCategory.retrievedAt, new Date(), 'metadata')
+      ? { officialCategory: item.content.officialCategory } : {}),
     caption: field(item.content.caption),
     description: field(item.content.description),
     permalink: publicLink(item.content.permalink, item.content),
@@ -360,6 +364,14 @@ function accountOverview(bundle, items, query) {
       profileUrl: bundle.account.canonicalProfileUrl,
       status: bundle.account.status,
       identityStatus: bundle.account.identityStatus,
+      ...(bundle.account.platform === 'youtube' && bundle.account.youtubeCollection ? {
+        youtubeCollection: {
+          status: bundle.account.youtubeCollection.status || null,
+          code: bundle.account.youtubeCollection.code || null,
+          completedAt: bundle.account.youtubeCollection.completedAt || null,
+          nextAt: bundle.account.youtubeCollection.nextAt || null,
+        },
+      } : {}),
     },
     profile: {
       displayName: field(latest && latest.displayName),

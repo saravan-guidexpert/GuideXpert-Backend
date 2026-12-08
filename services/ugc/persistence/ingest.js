@@ -116,6 +116,7 @@ async function saveContent(spec, session) {
   if (newest) {
     set.lastObservedAt = spec.observedAt;
     set.lastSourceExecutionId = spec.sourceExecutionId;
+    if (spec.insert.officialCategory) set.officialCategory = spec.insert.officialCategory;
   }
   Object.assign(set, permalinkUpdate(existing, spec, newest));
   for (const name of ['title', 'caption', 'description', 'durationSeconds']) {
@@ -220,7 +221,7 @@ async function persistAccountMetrics(input) {
       ...validated.metrics,
     },
     session,
-  ), { allowArchived: true });
+  ), { allowArchived: context.account.platform !== 'youtube' });
   if (!saved) return failure('account_deletion_in_progress', 'Data for this account is being removed.');
   return { ok: true, created: saved.created, replayed: !saved.created, snapshot: saved.snapshot };
 }
@@ -254,6 +255,7 @@ async function persistContentItem(input) {
         schemaVersion: SCHEMA_VERSION,
         platform: context.account.platform,
         platformContentId: validated.platformContentId,
+        ...(context.account.platform === 'youtube' && input.content.officialCategory ? { officialCategory: input.content.officialCategory } : {}),
         ownerPlatformAccountId: validated.ownerPlatformAccountId,
         contentType: validated.kind.contentType,
         contentTypeAvailability: validated.kind.contentTypeAvailability,
@@ -330,7 +332,7 @@ async function persistContentItem(input) {
       association: associated.association,
       snapshot: snapshot.snapshot,
     };
-  }, { allowArchived: true });
+  }, { allowArchived: context.account.platform !== 'youtube' });
   let result;
   try {
     result = await persist();
