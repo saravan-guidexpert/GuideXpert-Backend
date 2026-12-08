@@ -15,7 +15,7 @@ const { addCalendarDays, STANDARD_RETENTION_DAYS } = require('../policy/retentio
 const { loadThumbnails } = require('../classification/reviewPreview');
 
 const CLASSIFIABLE_FORMATS = ['reel', 'video', 'carousel', 'image'];
-const UNCATEGORIZED = 'Uncategorized';
+const UNCATEGORIZED = 'Category unavailable';
 const ACTIVITY = ['published', 'collected', 'updated', 'classified', 'awaiting'];
 const MODES = ACTIVITY.slice(0, 4);
 const FIELDS = { likes: 'likeCount', views: 'viewCount', comments: 'commentCount' };
@@ -125,7 +125,7 @@ function makePipeline(input, query) {
         { $or: [{ platform: { $ne: 'youtube' } }, { lastObservedAt: { $gt: retention } }] },
       ],
     } }, { $project: { platform: 1, platformContentId: 1, title: 1, caption: 1, description: 1, permalink: 1, permalinkSource: 1,
-      officialCategory: 1, publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
+      officialCategory: 1, nativeMetadata: 1, publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
     { $unwind: '$content' },
     { $match: { $expr: { $eq: ['$platform', '$content.platform'] } } },
     lookup(Snapshot, '_id', 'contentId', 'observations', snapshotRead(query.observedAt, activityRange)),

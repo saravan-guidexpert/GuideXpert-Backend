@@ -28,6 +28,14 @@ const ugcContentSchema = new mongoose.Schema({
     }, { _id: false }),
     default: undefined,
   },
+  nativeMetadata: {
+    type: new mongoose.Schema({
+      tags: { type: [String], default: [] },
+      topics: { type: [String], default: [] },
+      retrievedAt: { type: Date, required: true },
+    }, { _id: false }),
+    default: undefined,
+  },
   title: { type: metricSchema, required: true },
   caption: { type: metricSchema, required: true },
   description: { type: metricSchema, required: true },

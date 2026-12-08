@@ -84,6 +84,8 @@ function contentCard(item) {
     title: field(item.content.title),
     ...(item.content.officialCategory && !isExpired(item.content.officialCategory.retrievedAt, new Date(), 'metadata')
       ? { officialCategory: item.content.officialCategory } : {}),
+    ...(item.content.nativeMetadata && !isExpired(item.content.nativeMetadata.retrievedAt, new Date(), 'metadata')
+      ? { nativeMetadata: { tags: item.content.nativeMetadata.tags || [], topics: item.content.nativeMetadata.topics || [] } } : {}),
     caption: field(item.content.caption),
     description: field(item.content.description),
     permalink: publicLink(item.content.permalink, item.content),

@@ -123,6 +123,7 @@ async function saveContent(spec, session) {
     set.lastObservedAt = spec.observedAt;
     set.lastSourceExecutionId = spec.sourceExecutionId;
     if (spec.insert.officialCategory) set.officialCategory = spec.insert.officialCategory;
+    if (spec.insert.nativeMetadata) set.nativeMetadata = spec.insert.nativeMetadata;
   }
   Object.assign(set, permalinkUpdate(existing, spec, newest));
   for (const name of ['title', 'caption', 'description', 'durationSeconds']) {
@@ -282,6 +283,7 @@ async function persistContentItem(input) {
         platform: context.account.platform,
         platformContentId: validated.platformContentId,
         ...(context.account.platform === 'youtube' && input.content.officialCategory ? { officialCategory: input.content.officialCategory } : {}),
+        ...(context.account.platform === 'youtube' && input.content.nativeMetadata ? { nativeMetadata: input.content.nativeMetadata } : {}),
         ownerPlatformAccountId: validated.ownerPlatformAccountId,
         contentType: validated.kind.contentType,
         contentTypeAvailability: validated.kind.contentTypeAvailability,
