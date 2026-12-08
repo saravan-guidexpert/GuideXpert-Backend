@@ -86,20 +86,25 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     const Account = require('../models/UgcCreatorAccount');
     const channel = 'UCbbbbbbbbbbbbbbbbbbbbbb';
     const playlist = 'UUbbbbbbbbbbbbbbbbbbbbbb';
-    const creator = await creators.createCreator(adminId, { displayName: 'Background fixture' });
-    const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@workflow-fixture' });
+    const { configureSchedule } = require('../services/ugc/onboarding/schedule');
+    const creator = await creators.createCreator(adminId, { displayName: 'Manu' });
+    const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@manu.crea8' });
     const pages = [];
     let quotaExhausted = false;
     let scheduledRound = false;
+    let hideSecondVideo = false;
     const youtube = createYouTubeAdapter({
       resolveCategories: true,
       request: async ({ path, query }) => {
         const reply = (items, nextPageToken) => ({ status: 200, body: { items, nextPageToken } });
-        if (path.endsWith('/channels')) return reply([{
+        if (path.endsWith('/channels')) {
+          assert.ok(query.forHandle === 'manu.crea8' || query.forHandle === '@manu.crea8' || query.id === channel);
+          return reply([{
           id: channel, snippet: { title: 'Background fixture' },
           statistics: { hiddenSubscriberCount: true, viewCount: '20', videoCount: '2' },
           contentDetails: { relatedPlaylists: { uploads: playlist } },
-        }]);
+          }]);
+        }
         if (path.endsWith('/playlistItems')) {
           assert.equal(query.maxResults, 50);
           pages.push(query.pageToken || null);
@@ -115,7 +120,7 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
             query.pageToken ? undefined : 'second-page');
         }
         if (path.endsWith('/videoCategories')) return reply([{ id: '27', snippet: { title: 'Education' } }]);
-        return reply(query.id.split(',').map((id) => ({
+        return reply(query.id.split(',').filter((id) => !hideSecondVideo || id !== 'workflow-2').map((id) => ({
           id,
           snippet: { title: 'Fixture', channelId: channel, categoryId: '27', publishedAt: now().toISOString() },
           contentDetails: { duration: 'PT37S' }, statistics: { viewCount: '5' },
@@ -123,7 +128,8 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
         })));
       },
     });
-    const engine = createExecutionEngine({ youtube, unrestricted: true, now });
+    let observedAt = now();
+    const engine = createExecutionEngine({ youtube, unrestricted: true, now: () => observedAt });
     engine.youtubePublicCollection = true;
     assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_verified');
     assert.equal((await advanceYouTubeCollection({ engine, now: now() })).code, 'youtube_page_collected');
@@ -150,6 +156,38 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     const afterSync = await Account.findById(account.id).lean();
     await Account.updateOne({ _id: account.id }, { $set: { 'youtubeCollection.autoSyncEnabled': false } });
     assert.equal((await advanceYouTubeCollection({ engine, now: afterSync.youtubeCollection.nextAt })).code, 'automatic_sync_disabled');
+    const disabled = await Account.findById(account.id).lean();
+    const configure = (enabled, paused = false) => configureSchedule(adminId, account.id, {
+      enabled, paused, cadence: enabled ? 'twice_daily_ist' : 'manual_only',
+    });
+    assert.equal((await configure(true, true)).code, 'paused');
+    assert.equal((await creators.getCreator(creator.id)).accounts[0].automaticSynchronization, 'paused');
+    assert.equal((await advanceYouTubeCollection({ engine, now: disabled.youtubeCollection.nextAt })).code, 'account_paused');
+    const paused = await Account.findById(account.id).lean();
+    assert.equal((await configure(false)).code, 'disabled');
+    assert.equal((await advanceYouTubeCollection({ engine, now: paused.youtubeCollection.nextAt })).code, 'automatic_sync_disabled');
+    const off = await Account.findById(account.id).lean();
+    assert.equal((await configure(true)).code, 'scheduled');
+    assert.equal((await creators.getCreator(creator.id)).accounts[0].automaticSynchronization, 'enabled');
+    assert.equal((await advanceYouTubeCollection({ engine, now: off.youtubeCollection.nextAt })).code, 'youtube_verified');
+
+    // The weekly full refresh encounters an unavailable video previously stored.
+    const older = await UgcContent.findOne({ ownerPlatformAccountId: channel, platformContentId: 'workflow-2' }).lean();
+    assert.ok(older);
+    observedAt = new Date(now().getTime() + 8 * 86400000);
+    await Account.updateOne({ _id: account.id }, { $set: {
+      'youtubeCollection.phase': 'complete', 'youtubeCollection.nextAt': observedAt,
+    } });
+    scheduledRound = false;
+    hideSecondVideo = true;
+    assert.equal((await advanceYouTubeCollection({ engine, now: observedAt })).code, 'youtube_verified');
+    assert.equal((await advanceYouTubeCollection({ engine, now: observedAt })).code, 'youtube_page_collected');
+    assert.equal((await advanceYouTubeCollection({ engine, now: observedAt })).code, 'youtube_collection_completed');
+    const refreshed = await Account.findById(account.id).lean();
+    assert.equal(refreshed.youtubeCollection.status, 'partial');
+    assert.equal(refreshed.youtubeCollection.unavailableVideos, 1);
+    assert.deepEqual((await UgcContent.findById(older._id).lean()).lastObservedAt, older.lastObservedAt);
+    assert.ok((await UgcContent.findOne({ ownerPlatformAccountId: channel, platformContentId: 'workflow-1' }).lean()).lastObservedAt > older.lastObservedAt);
     await Account.updateOne({ _id: account.id }, { $set: { status: 'archived', 'youtubeCollection.nextAt': now() } });
     assert.equal((await advanceYouTubeCollection({ engine, now: saved.youtubeCollection.nextAt })).code, 'no_youtube_work');
   });

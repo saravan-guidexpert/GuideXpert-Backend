@@ -14,7 +14,7 @@ const MAX_PAGES = 10000;
 const REFRESH_MS = 7 * 86400000;
 const eligible = {
   platform: 'youtube', status: 'active', deletionStatus: null,
-  onboardingStage: { $nin: ['paused', 'archived'] },
+  onboardingStage: { $ne: 'archived' },
 };
 
 async function runExecution(engine, account, state) {
@@ -69,12 +69,14 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       Creator.exists({ _id: account.creatorId, status: 'active' }),
       SyncPolicy.findOne({ accountId: account._id }).lean(),
     ]);
-    if (!creator || policy?.paused) {
+    const administratorPreference = policy?.preferenceSource === 'administrator';
+    if (!creator || policy?.paused || (!administratorPreference && account.onboardingStage === 'paused')) {
       await defer('account_paused');
       return { code: 'account_paused' };
     }
-    if (state.completedAt && (policy?.enabled === false || state.autoSyncEnabled === false || account.autoOnboarding?.autoSyncEnabled === false)) {
-      await defer('automatic_sync_disabled', 60);
+    const registrationOff = state.autoSyncEnabled === false || account.autoOnboarding?.autoSyncEnabled === false;
+    if (administratorPreference ? !policy.enabled : (state.completedAt && (registrationOff || policy?.cadence === 'manual_only'))) {
+      await defer('automatic_sync_disabled', 15);
       return { code: 'automatic_sync_disabled' };
     }
     if (!state.cycle || state.phase === 'complete') {

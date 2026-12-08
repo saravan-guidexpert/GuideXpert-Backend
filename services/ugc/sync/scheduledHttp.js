@@ -186,7 +186,19 @@ async function runDispatchRequest(input = {}) {
       // The durable execution and deletion checkpoints retain the unresolved work for the next pass.
     }
   }
-  const providerBudget = Math.min(budgetMs, Number.isFinite(input.functionBudgetMs) ? functionRemaining() : budgetMs);
+  let youtubeCollection = null;
+  if (automation.sync.ok && engine.youtubePublicCollection && functionRemaining() > 12000) {
+    const { advanceYouTubeCollection } = require('../onboarding/youtubeWorkflow');
+    try {
+      const workerEngine = mode.mode === 'production' && !input.engine
+        ? createLiveExecutionEngine(env, { invocationBudgetMs: Math.min(8000, functionRemaining() - 4000), requestTimeoutMs: 6000 })
+        : engine;
+      youtubeCollection = await advanceYouTubeCollection({ engine: workerEngine, now });
+    } catch {
+      youtubeCollection = { code: 'youtube_collection_failed' };
+    }
+  }
+  const providerBudget = Math.min(budgetMs, functionRemaining());
   const advanced = providerBudget <= 0 ? { ok: true, executed: false, results: [] } : await dispatchDurableOperations({
     engine,
     now: () => now,
@@ -301,18 +313,6 @@ async function runDispatchRequest(input = {}) {
     };
   } catch (err) {
     historicalQueue = { ok: false, queued: 0, processed: 0, code: (err && err.code) || 'historical_queue_failed' };
-  }
-  let youtubeCollection = null;
-  if (automation.sync.ok && engine.youtubePublicCollection && functionRemaining() > 12000) {
-    const { advanceYouTubeCollection } = require('../onboarding/youtubeWorkflow');
-    try {
-      const workerEngine = mode.mode === 'production'
-        ? createLiveExecutionEngine(env, { invocationBudgetMs: Math.min(8000, functionRemaining() - 4000), requestTimeoutMs: 6000 })
-        : engine;
-      youtubeCollection = await advanceYouTubeCollection({ engine: workerEngine, now });
-    } catch {
-      youtubeCollection = { code: 'youtube_collection_failed' };
-    }
   }
   const advancedCode = advanced.results && advanced.results.length
     ? (advanced.results[0].code || advanced.results[0].status || 'advanced')

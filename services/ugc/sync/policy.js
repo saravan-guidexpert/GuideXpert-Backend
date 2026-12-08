@@ -66,11 +66,16 @@ async function authorizePolicy(accountId, patch = {}) {
   const playlist = uploadsPlaylistId(patch.uploadsPlaylistId);
   if (playlist) set.uploadsPlaylistId = playlist;
   if (patch.cadence !== undefined) set.cadence = patch.cadence;
+  if (patch.preferenceSource !== undefined) {
+    set.preferenceSource = patch.preferenceSource;
+    set.paused = patch.paused === true;
+    set.pauseReason = set.paused ? 'paused_by_administrator' : null;
+  }
   const updated = await withAccountWrite(accountId, (session) => UgcSyncPolicy.findOneAndUpdate(
     { accountId },
     { $set: set },
     { new: true, session }
-  ).lean(), { allowArchived: true });
+  ).lean(), { allowArchived: patch.preferenceSource === undefined });
   if (!updated) return { ok: false, code: 'account_unavailable', message: 'The tracked account is no longer eligible.' };
   return { ok: true, policy: updated };
 }
