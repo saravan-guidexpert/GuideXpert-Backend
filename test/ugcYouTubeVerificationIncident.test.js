@@ -251,6 +251,19 @@ describe('YouTube verification incident', { timeout: 180000, concurrency: 1 }, (
     assert.equal(body.youtubeCollection.code, 'youtube_verified');
   });
 
+  test('does not let an account verified by an older release starve a newly verified one', async () => {
+    const old = await register();
+    await verify(old);
+    const fresh = await register();
+    await verify(fresh);
+    // Verified before verificationCompletedAt existed, still collecting, and stepped more recently.
+    await Account.updateOne({ _id: old }, { $unset: { 'youtubeCollection.verificationCompletedAt': 1 },
+      $set: { 'youtubeCollection.lastStepAt': later(0) } });
+    await Account.updateOne({ _id: fresh }, { $set: { 'youtubeCollection.lastStepAt': later(-5) } });
+    await dispatch(later(1));
+    assert.equal((await Account.findById(fresh).lean()).youtubeCollection.status, 'completed');
+  });
+
   test('builds the interactive engine only behind the production gates', async () => {
     const env = { VERCEL: '1', VERCEL_ENV: 'production', UGC_ENABLED: 'true', UGC_DISPATCHER_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released', UGC_SCOPED_VALIDATION_DB: 'true', UGC_PROVIDER_EXECUTION_ENABLED: 'true',
