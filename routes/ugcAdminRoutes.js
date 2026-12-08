@@ -134,11 +134,8 @@ router.post('/account-lifecycle/preview', superAdminGate, handle(async (req, res
 
 router.post('/account-lifecycle/confirm', superAdminGate, handle(async (req, res) => {
   const body = req.body || {};
-  const allowed = new Set(['accountId', 'confirmationKey', 'typeToConfirm', 'password']);
+  const allowed = new Set(['accountId', 'confirmationKey']);
   if (Object.keys(body).some((key) => !allowed.has(key))) throw new UgcError('unknown_field', 400, 'The request contains a field that cannot be written.');
-  if (typeof body.password !== 'string' || !body.password || !(await req.admin.comparePassword(body.password))) {
-    throw new UgcError('reauthentication_required', 401, 'Confirm your Super Admin password to continue.');
-  }
   const result = await lifecycle.confirmDeletion({ ...body, actorId: adminId(req) });
   res.status(202).json({ success: true, ...result });
 }));
