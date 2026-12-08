@@ -159,10 +159,12 @@ async function runDispatchRequest(input = {}) {
     };
   }
   let retention = null;
-  if (mode.mode === 'simulation' && env.UGC_RETENTION_CLEANUP_ENABLED === 'true' && functionRemaining() > 15000) {
+  if (env.UGC_RETENTION_CLEANUP_ENABLED === 'true' && functionRemaining() > 15000) {
     try {
       const { runRetentionSimulation } = require('../policy/retentionService');
-      const result = await runRetentionSimulation({ now, timeLimitMs: 2500 });
+      const result = mode.mode === 'production'
+        ? await require('../policy/transactionalRetention').runScheduledRetention({ timeLimitMs: 2500 })
+        : await runRetentionSimulation({ now, timeLimitMs: 2500 });
       retention = { ok: result.ok, executed: result.executed, code: result.code || null };
     } catch {
       retention = { ok: false, executed: false, code: 'cleanup_failed' };

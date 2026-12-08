@@ -87,6 +87,7 @@ const ugcProviderExecutionSchema = new mongoose.Schema({
     historicalCollectionId: { type: mongoose.Schema.Types.ObjectId, default: null },
     historicalChunkIndex: { type: Number, default: null },
   },
+  youtubePayloadRedactedAt: { type: Date, default: undefined },
   result: { type: mongoose.Schema.Types.Mixed, default: null },
   error: {
     code: { type: String, default: null, maxlength: 80 },

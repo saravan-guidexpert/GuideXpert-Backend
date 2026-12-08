@@ -1,5 +1,6 @@
 'use strict';
 
+const { fingerprintYouTubeId } = require('../policy/youtubeRetainedIdentity');
 const { randomUUID } = require('node:crypto');
 const Account = require('../../../models/UgcCreatorAccount');
 const Creator = require('../../../models/UgcCreator');
@@ -53,7 +54,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
   }, { $set: {
     'youtubeCollection.lease': lease,
     'youtubeCollection.leaseUntil': new Date(Date.now() + 120000),
-  } }, { new: true, sort: { 'youtubeCollection.lastStepAt': 1, _id: 1 } }).lean();
+  } }, { new: true, sort: { 'youtubeCollection.lastStepAt': 1, _id: 1 } }).select('+youtubeChannelFingerprint').lean();
   if (!account) return { code: 'no_youtube_work' };
   const owned = { ...eligible, _id: account._id, 'youtubeCollection.lease': lease };
   const state = account.youtubeCollection || {};
@@ -109,7 +110,8 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       const id = profile?.platformAccountId?.value;
       const playlist = profile?.uploadsPlaylistId?.value;
       if (!/^UC[A-Za-z0-9_-]{22}$/.test(id || '') || !/^UU[A-Za-z0-9_-]{22}$/.test(playlist || '')
-        || (account.platformAccountId && account.platformAccountId !== id)) {
+        || (account.platformAccountId && account.platformAccountId !== id)
+        || (account.youtubeChannelFingerprint && account.youtubeChannelFingerprint !== fingerprintYouTubeId(id))) {
         await defer('youtube_channel_unavailable', 60, { blocked: true });
         return { code: 'youtube_channel_unavailable' };
       }
@@ -126,7 +128,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
         await defer(ingestion.code || 'youtube_profile_ingestion_failed');
         return { code: 'youtube_profile_ingestion_failed' };
       }
-      await checkpoint({ phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now });
+      await checkpoint({ phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now }, { youtubeMetadataRedactedAt: null });
       return { code: 'youtube_verified' };
     }
 

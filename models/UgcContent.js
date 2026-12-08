@@ -48,6 +48,7 @@ const ugcContentSchema = new mongoose.Schema({
   collectionSource: { type: String, enum: ['historical_backfill', null], default: null },
   // A deletion worker sets this under a transaction before removing an orphaned item. Association writers
   // must touch this document before linking it so a concurrently collected shared post cannot be lost.
+  youtubeMetadataRedactedAt: { type: Date, default: undefined },
   deletionLockRef: { type: mongoose.Schema.Types.ObjectId, default: null },
   associationRevision: { type: Number, default: 0 },
   firstSourceExecutionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcProviderExecution', required: true },

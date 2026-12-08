@@ -370,6 +370,7 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
   });
 
   test('runs bounded retention only with the disposable dispatcher simulation', async () => {
+    await require('../models/UgcRetentionRun').createIndexes();
     armSimulation();
     const env = { ...process.env, UGC_RETENTION_CLEANUP_ENABLED: 'true' };
     const result = await handleDispatchRequest({ env, invocationBudgetMs: 20000 });

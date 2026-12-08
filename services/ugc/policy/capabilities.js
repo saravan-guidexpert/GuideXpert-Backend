@@ -50,6 +50,7 @@ function resolveCapabilities({ approval } = {}) {
     && approvedOn
     && typeof approval.evidenceRef === 'string'
     && approval.evidenceRef.trim() !== ''
+    && Array.isArray(approval.useCases)
     && useCases.length === approval.useCases.length
     && useCases.length > 0;
   if (!valid) return { ...base, reason: 'approval_evidence_incomplete' };
@@ -64,17 +65,23 @@ function resolveCapabilities({ approval } = {}) {
   };
 }
 
+async function readRecordedYouTubeApproval(now = new Date(), session = null) {
+  const Settings = require('../../../models/UgcAutomationSettings');
+  const settings = await Settings.findOne({ key: 'global' }).select('+youtubeApproval').session(session).lean();
+  const approval = settings?.youtubeApproval;
+  const rejected = resolveCapabilities();
+  if (approval?.source !== 'youtube_written_approval' || approval.revokedAt) return rejected;
+  const resolved = resolveCapabilities({ approval });
+  if (!resolved.derivedAnalytics || new Date(resolved.approvalDate) > now) return rejected;
+  if (approval.expiresAt && !(new Date(approval.expiresAt) > now)) return rejected;
+  return resolved;
+}
+
 async function readYouTubeGenreCapabilities(env = process.env, now = new Date()) {
   const disabled = { classification: false, performance: false };
   if (env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED !== 'true'
     || require('../../../config/deploymentRuntime').hostedSideEffectsBlocked(env)) return disabled;
-  const Settings = require('../../../models/UgcAutomationSettings');
-  const settings = await Settings.findOne({ key: 'global' }).select('+youtubeApproval').lean();
-  const approval = settings?.youtubeApproval;
-  if (approval?.source !== 'youtube_written_approval' || approval.revokedAt) return disabled;
-  const resolved = resolveCapabilities({ approval });
-  if (!resolved.derivedAnalytics || new Date(resolved.approvalDate) > now) return disabled;
-  if (approval.expiresAt && !(new Date(approval.expiresAt) > now)) return disabled;
+  const resolved = await readRecordedYouTubeApproval(now);
   const classification = resolved.approvedUseCases.includes('content_categorization');
   return { classification, performance: classification && resolved.approvedUseCases.includes('custom_channel_scores_and_ratios') };
 }
@@ -127,4 +134,5 @@ module.exports = {
   rejectClientCapabilityChange,
   resolveCapabilities,
   readYouTubeGenreCapabilities,
+  readRecordedYouTubeApproval,
 };
