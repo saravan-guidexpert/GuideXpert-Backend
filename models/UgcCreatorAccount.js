@@ -137,6 +137,10 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
       'archived',
     ],
   },
+  youtubeProfileObservedAt: { type: Date, default: undefined },
+  youtubeMetadataRedactedAt: { type: Date, default: undefined },
+  youtubeChannelFingerprint: { type: String, default: undefined, select: false },
+  youtubeCollection: { type: mongoose.Schema.Types.Mixed, default: undefined },
   verification: {
     displayName: { type: String, default: '', maxlength: 120 },
     biography: { type: String, default: '', maxlength: 500 },

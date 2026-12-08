@@ -23,6 +23,7 @@ const ugcAccountMetricSnapshotSchema = new mongoose.Schema({
   subscriberCount: { type: metricSchema, required: true },
   contentCount: { type: metricSchema, required: true },
   totalViews: { type: metricSchema, required: true },
+  youtubeMetadataRedactedAt: { type: Date, default: undefined },
   displayName: { type: metricSchema, required: true },
   handle: { type: metricSchema, required: true },
   biography: { type: metricSchema, required: true },

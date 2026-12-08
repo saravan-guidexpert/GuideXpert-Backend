@@ -62,6 +62,12 @@ router.get('/status', requireAdmin, sectionGate, (req, res) => {
   });
 });
 
+router.get('/compliance/retention-impact', creatorGate, handle(async (_req, res) => {
+  const { readRetentionImpact } = require('../services/ugc/policy/transactionalRetention');
+  res.set('Cache-Control', 'no-store');
+  res.status(200).json({ success: true, ...(await readRetentionImpact()) });
+}));
+
 router.get('/compliance', creatorGate, handle(async (req, res) => {
   const { readComplianceStatus } = require('../services/ugc/policy/compliance');
   const status = await readComplianceStatus();

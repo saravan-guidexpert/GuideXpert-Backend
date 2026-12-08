@@ -229,9 +229,18 @@ async function updateAutomaticSchedule(accountId, patch = {}, actorId, options =
   if (patch && (patch.budget || patch.authorization || patch.spendingLimit || patch.preflight)) {
     return failure('ignored_client_budget', 'Schedule controls do not accept financial evidence from the browser.');
   }
-  const eligible = await loadEligibleAccount(accountId);
-  if (!eligible.ok) return { ...eligible, providerRequests: 0 };
-  if (eligible.account.platform !== 'instagram') return failure('youtube_operational_restricted', 'YouTube automatic synchronization is not available.');
+  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const youtube = account?.platform === 'youtube';
+  if (youtube) {
+    const Creator = require('../../../models/UgcCreator');
+    if (account.status !== 'active' || account.deletionStatus || account.onboardingStage === 'archived'
+      || !(await Creator.exists({ _id: account.creatorId, status: 'active' }))) {
+      return failure('account_unavailable', 'The YouTube account is not active.');
+    }
+  } else {
+    const eligible = await loadEligibleAccount(accountId);
+    if (!eligible.ok) return { ...eligible, providerRequests: 0 };
+  }
   const requestedCadence = patch.cadence == null ? null : String(patch.cadence);
   if (requestedCadence && requestedCadence !== 'twice_daily_ist' && requestedCadence !== 'manual_only') {
     return failure('cadence_unavailable', 'Automatic collection runs at 06:00 and 16:00 IST only.');
@@ -256,9 +265,16 @@ async function updateAutomaticSchedule(accountId, patch = {}, actorId, options =
     nextEligibleAt,
     cadence,
     now: () => clock,
+    ...(youtube ? { paused: patch.paused, preferenceSource: options.source === 'default' ? 'default' : 'administrator' } : {}),
   });
   if (!saved.ok) return saved;
   const paused = patch.paused === true;
+  if (youtube) {
+    return {
+      ...saved, providerRequests: 0, actorId: actorId || null,
+      message: paused ? 'YouTube synchronization is paused.' : (enabled ? 'YouTube synchronization is on.' : 'YouTube synchronization is off.'),
+    };
+  }
   const policy = await UgcSyncPolicy.findOneAndUpdate(
     { accountId },
     { $set: { paused, pauseReason: paused ? 'paused_by_administrator' : null, preferenceSource: options.source === 'default' ? 'default' : 'administrator' } },

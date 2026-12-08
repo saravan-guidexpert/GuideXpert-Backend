@@ -69,16 +69,18 @@ async function attachStoredClassifications(report, rawItems) {
   const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
   const [rows, attempts] = await Promise.all([
     ids.length ? UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [],
-    ids.length ? UgcClassificationAttempt.find({ contentId: { $in: ids } }).select('contentId status').lean() : [],
+    ids.length ? UgcClassificationAttempt.find({ contentId: { $in: ids } }).select('contentId status platform').lean() : [],
   ]);
   const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
   const attemptByContent = new Map(attempts.map((row) => [String(row.contentId), row]));
-  const sourceByContent = new Map((rawItems || []).map((item) => [String(item.content._id), item.content.collectionSource || null]));
+  const sources = new Map((rawItems || []).map((item) => [String(item.content._id), item.content]));
+  const youtubeAllowed = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
   const stamp = (card) => ({
     ...card,
-    classification: classificationView(
+    classification: !youtubeAllowed && [sources, byContent, attemptByContent].some((source) => source.get(String(card.contentId))?.platform === 'youtube')
+      ? { availability: 'withheld' } : classificationView(
       byContent.get(String(card.contentId)) || null,
-      sourceByContent.get(String(card.contentId)),
+      sources.get(String(card.contentId))?.collectionSource,
       attemptByContent.get(String(card.contentId)) || null
     ),
   });

@@ -151,6 +151,7 @@ async function ingestExecution(executionId, options = {}) {
     ), { allowArchived: true });
     return failure(code, 'This execution is not eligible for ingestion.');
   }
+  if (execution.youtubePayloadRedactedAt) return failure('expired_provider_result', 'The stored provider result has expired.');
   const plan = planFor(execution);
   if (!plan.ok) return plan;
   const fingerprint = fingerprintResult(execution.result);
@@ -167,9 +168,12 @@ async function ingestExecution(executionId, options = {}) {
     }
     return { ok: true, replayed: true, status: 'completed', ingestion: existing };
   }
-  const claim = await withAccountWrite(execution.accountId, (session) => claimIngestion(
-    execution, fingerprint, { ...options, session, total: (plan.profile ? 1 : 0) + plan.content.length },
-  ), { allowArchived: true });
+  const claim = await withAccountWrite(execution.accountId, async (session) => {
+    if (execution.platform === 'youtube' && !(await UgcProviderExecution.exists({
+      _id: execution._id, youtubePayloadRedactedAt: null,
+    }).session(session))) return failure('expired_provider_result', 'The stored provider result has expired.');
+    return claimIngestion(execution, fingerprint, { ...options, session, total: (plan.profile ? 1 : 0) + plan.content.length });
+  }, { allowArchived: true });
   if (!claim) return failure('account_deletion_in_progress', 'The account is no longer eligible for ingestion.');
   if (!claim.ok) return claim;
   try {

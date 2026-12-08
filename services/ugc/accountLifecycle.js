@@ -848,7 +848,8 @@ async function finishDeletion(job, now, deadline) {
           syncStatus: 'never_synced',
         },
         $unset: {
-          archiveLifecycle: 1, autoOnboarding: 1, verification: 1, managementNotes: 1,
+          archiveLifecycle: 1, autoOnboarding: 1, youtubeCollection: 1, verification: 1, managementNotes: 1,
+          youtubeProfileObservedAt: 1, youtubeMetadataRedactedAt: 1, youtubeChannelFingerprint: 1,
           tags: 1, lastSyncedAt: 1, initialCollectionMode: 1, priority: 1, audit: 1, workRevision: 1,
         },
       },

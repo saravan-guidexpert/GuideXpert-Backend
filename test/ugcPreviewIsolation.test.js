@@ -75,3 +75,21 @@ test('the deployed entry refuses writes, cron handlers and MongoDB before loadin
     assert.equal(result.status, 0, result.stderr);
   }
 });
+
+test('derived analytics flags never disable the standard provider engine', () => {
+  const { createLiveExecutionEngine } = require('../services/ugc/execution/live');
+  const env = {
+    ...production,
+    APIFY_API_TOKEN: 'fixture-token',
+    UGC_INSTAGRAM_PRIMARY_ACTOR: require('../services/ugc/providers/instagram/adapter').PRIMARY_ACTOR,
+    YOUTUBE_API_KEY: 'fixture-key',
+    UGC_YOUTUBE_PUBLIC_COLLECTION_ENABLED: 'true',
+    UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED: 'true',
+    UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED: 'true',
+  };
+  assert.equal(createLiveExecutionEngine(env).youtubePublicCollection, true);
+  const instagramOnly = createLiveExecutionEngine({ ...env, UGC_YOUTUBE_PUBLIC_COLLECTION_ENABLED: 'false' });
+  assert.equal(instagramOnly.production, true);
+  assert.equal(instagramOnly.youtubePublicCollection, false);
+  assert.throws(() => createLiveExecutionEngine({ ...env, VERCEL_ENV: 'preview' }), { code: 'provider_execution_disabled' });
+});

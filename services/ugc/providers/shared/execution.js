@@ -18,6 +18,7 @@ function createLiveTransport(env = process.env) {
     try {
       response = await fetch(options.url, {
         method: options.method || 'GET',
+        signal: options.signal,
         headers,
         body: options.body == null ? undefined : JSON.stringify(options.body),
       });

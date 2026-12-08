@@ -14,6 +14,8 @@ const { assessEvidence, evidenceFromStoredContent, prepareMediaAcquisition, prep
 const { admitClassification } = require('./budget');
 const { classificationWritesBlocked } = require('./writeGate');
 const { classifyLiveWithAdmission } = require('./openai');
+const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
+const { isExpired } = require('../policy/retention');
 const { verifyRunningGrant } = require('./historicalUpgradeGrant');
 
 const CONFIDENCE_REVIEW_THRESHOLD = 0.85;
@@ -376,12 +378,22 @@ async function reopenAttemptForMultimediaUpgrade(identity, evidence, existingAtt
   return { ok: true, attempt: updated, upgraded: true, priorAttemptPreserved: upgrade };
 }
 
+async function youtubeEvidenceAllowed(contentId, env, now = new Date()) {
+  if (!(await readYouTubeGenreCapabilities(env, now)).classification) return false;
+  const UgcContent = require('../../../models/UgcContent');
+  const row = await UgcContent.findOne({ _id: contentId, platform: 'youtube' }).select('lastObservedAt').lean();
+  return Boolean(row && row.lastObservedAt && !isExpired(row.lastObservedAt, now, 'metadata'));
+}
+
 async function enqueueClassification(content, evidence, options = {}) {
   if (classificationWritesBlocked(process.env, options)) {
     return failure('persistent_validation_database', 'Classifications are not written to the validation database.');
   }
   const identity = contentIdentity(content);
   if (!identity) return failure('invalid_content', 'A canonical content identity is required.');
+  if (identity.platform === 'youtube' && !(await youtubeEvidenceAllowed(identity.contentId, options.env, options.now))) {
+    return failure('youtube_categorization_unavailable', 'YouTube categorization requires recorded approval and current metadata.');
+  }
   const { contentHasEligibleAccount } = require('../contentWorkGate');
   if (!(await contentHasEligibleAccount(identity.contentId))) return failure('account_unavailable', 'No active account remains associated with this content.');
   if (!evidence || evidence.fingerprint == null) return failure('invalid_evidence', 'Evidence is required.');
@@ -460,6 +472,7 @@ async function enqueueClassification(content, evidence, options = {}) {
         attemptCount: 0,
         maxAttempts: MAX_ATTEMPTS,
         ambiguous: false,
+        ...(identity.platform === 'youtube' ? { queueSource: options.queueSource || 'new_post' } : {}),
       }], { session });
       return row;
     });
@@ -576,6 +589,17 @@ async function deferRejectedAttempt(attempt, err, now) {
 
 async function processAttempt(attempt, evidence, options = {}) {
   if (!attempt || attempt.status !== 'processing') return failure('not_processing', 'Only a claimed attempt can be processed.');
+  if (attempt.platform === 'youtube') {
+    if (!(await youtubeEvidenceAllowed(attempt.contentId, options.env, options.now))) {
+      const retryAt = new Date((options.now || new Date()).getTime() + 3600000);
+      await restoreClaim(attempt, 'pending', 'youtube_categorization_unavailable', null, retryAt);
+      return failure('youtube_categorization_unavailable', 'YouTube categorization requires recorded approval and current metadata.');
+    }
+    // Rebuild the evidence from the current stored metadata at the submission boundary.
+    evidence = await loadStoredEvidence(attempt);
+    options = { ...options, images: undefined, multimediaUpgrade: false };
+    if (!evidence) return failure('evidence_missing', 'YouTube metadata is unavailable.');
+  }
   const { contentHasEligibleAccount } = require('../contentWorkGate');
   if (!(await contentHasEligibleAccount(attempt.contentId))) {
     if (attempt.submissionStarted === true || attempt.ambiguous === true) {
@@ -918,8 +942,9 @@ async function loadStoredEvidence(attempt) {
 
 const VISUAL_TYPES = new Set(['reel', 'video', 'carousel', 'image']);
 
-async function restoreClaim(attempt, status, code, message) {
+async function restoreClaim(attempt, status, code, message, queueNextAt) {
   const patch = { status, leaseToken: null, leaseExpiresAt: null, leaseOwner: null };
+  if (queueNextAt) patch.queueNextAt = queueNextAt;
   if (code) patch.error = { code, message: message || code, retryable: false, submission: null };
   return UgcClassificationAttempt.findOneAndUpdate(
     { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing', submissionStarted: { $ne: true } },
@@ -966,7 +991,7 @@ async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
   let providerCalls = 0;
   let stopped = null;
   for (let index = 0; index < limit; index += 1) {
-    const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs, platform: 'instagram' });
+    const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs, platform: options.platform || 'instagram' });
     if (!attempt) break;
     const { contentHasEligibleAccount } = require('../contentWorkGate');
     if (!(await contentHasEligibleAccount(attempt.contentId))) {
@@ -991,7 +1016,7 @@ async function runGovernedOpenAiPass({ options, env, now, limit, admission }) {
       }));
       continue;
     }
-    if (contentType && VISUAL_TYPES.has(contentType)) {
+    if (attempt.platform === 'instagram' && contentType && VISUAL_TYPES.has(contentType)) {
       // Visual content is classified only from its media. A caption-only request would use up its one classification.
       results.push(await restoreClaim(attempt, 'awaiting_evidence', 'awaiting_multimedia_evidence', 'Waiting for media evidence. No caption-only request was sent.'));
       continue;
@@ -1057,9 +1082,12 @@ async function runClassificationPass(options = {}) {
   }
   const limit = Math.min(4, Math.max(1, Number.isInteger(options.limit) ? options.limit : 2));
   const now = options.now || new Date();
+  if (options.platform === 'youtube' && !(await readYouTubeGenreCapabilities(options.env, now)).classification) {
+    return { ok: true, providerCalls: 0, processed: 0, code: 'youtube_categorization_unavailable' };
+  }
   await recoverExpiredLeases({ now });
   const admission = admitClassification({ blocked: options.budgetBlocked === true }, options.env || process.env);
-  const requested = options.provider || (admission.admitted ? 'openai' : 'mock');
+  const requested = options.provider || (admission.admitted ? 'openai' : (options.platform === 'youtube' ? 'unavailable' : 'mock'));
   if (requested !== 'mock' && requested !== 'openai') {
     // An unknown provider sends nothing. Queued attempts stay as they are and wait.
     return { ok: true, liveSubmission: 'disabled', providerCalls: 0, processed: 0, results: [], code: 'provider_unavailable', admission };
@@ -1081,7 +1109,7 @@ async function runClassificationPass(options = {}) {
     for (;;) {
       if (claimed >= limit) return;
       claimed += 1;
-      const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs });
+      const attempt = await claimAttempt({ owner: options.owner || 'classification-pass', now, leaseMs: options.leaseMs, platform: options.platform || 'instagram' });
       if (!attempt) return;
       const { contentHasEligibleAccount } = require('../contentWorkGate');
       if (!(await contentHasEligibleAccount(attempt.contentId))) {

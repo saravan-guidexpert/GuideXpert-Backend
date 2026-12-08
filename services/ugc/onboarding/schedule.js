@@ -19,6 +19,13 @@ async function configureSchedule(actorId, accountId, input = {}) {
   if (!account || account.status === 'archived' || account.onboardingStage === 'archived') {
     return failure('account_unavailable', 'An archived influencer cannot be scheduled.');
   }
+  if (account.platform === 'youtube') {
+    const paused = input.paused === true;
+    const enabled = input.enabled === true && cadence !== 'manual_only';
+    const saved = await updateAutomaticSchedule(accountId, { cadence, enabled, paused }, actorId);
+    if (!saved.ok) return saved;
+    return { ...saved, persisted: true, enabled: saved.policy.enabled, code: paused ? 'paused' : (enabled ? 'scheduled' : 'disabled') };
+  }
   if (account.identityStatus !== 'verified' || !account.platformAccountId) {
     if (input.enabled === true && input.paused !== true) {
       return failure('identity_unverified', 'An unverified influencer cannot be scheduled.');

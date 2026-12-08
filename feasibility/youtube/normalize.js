@@ -7,6 +7,7 @@ const DOCUMENTED_METHOD_COST = {
   'channels.list': { units: 1, bucket: 'shared' },
   'playlistItems.list': { units: 1, bucket: 'shared' },
   'videos.list': { units: 1, bucket: 'shared' },
+  'videoCategories.list': { units: 1, bucket: 'shared' },
   'search.list': { units: 1, bucket: 'search' },
 };
 

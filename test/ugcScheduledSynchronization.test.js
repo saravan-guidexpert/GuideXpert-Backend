@@ -369,6 +369,48 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(idle.body.providerRequests, 0);
   });
 
+  test('runs bounded retention only with the disposable dispatcher simulation', async () => {
+    await require('../models/UgcRetentionRun').createIndexes();
+    armSimulation();
+    const env = { ...process.env, UGC_RETENTION_CLEANUP_ENABLED: 'true' };
+    const result = await handleDispatchRequest({ env, invocationBudgetMs: 20000 });
+    assert.equal(result.body.retention.executed, true);
+    const preview = await handleDispatchRequest({ env: { ...env, VERCEL: '1', VERCEL_ENV: 'preview' } });
+    assert.equal(preview.status, 403);
+    assert.equal(preview.body.retention, undefined);
+  });
+
+  test('gives YouTube a turn before heavy historical and multimedia work', async (t) => {
+    armSimulation();
+    const order = [];
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const fixtureEngine = engine();
+    fixtureEngine.youtubePublicCollection = true;
+    t.mock.method(require('../services/ugc/onboarding/youtubeWorkflow'), 'advanceYouTubeCollection', async () => {
+      order.push('youtube');
+      clock += 8000;
+      return { code: 'youtube_page_collected' };
+    });
+    t.mock.method(require('../services/ugc/historical/worker'), 'advanceHistoricalCollections', async ({ budgetMs }) => {
+      order.push('historical');
+      clock += budgetMs;
+      return { ok: true, results: [] };
+    });
+    t.mock.method(require('../services/ugc/classification/historicalMultimediaUpgrade'), 'processQueuedHistoricalUpgrades', async () => {
+      order.push('multimedia');
+      clock += 10000;
+      return { processed: 1 };
+    });
+    const result = await handleDispatchRequest({ env: process.env, engine: fixtureEngine, invocationBudgetMs: 20000, functionBudgetMs: 55000 });
+    assert.equal(result.body.youtubeCollection?.code, 'youtube_page_collected');
+    assert.deepEqual(order, ['youtube', 'historical', 'multimedia']);
+    assert.equal(state.posts, 0);
+    const shortRun = await handleDispatchRequest({ env: process.env, engine: fixtureEngine, invocationBudgetMs: 1000, functionBudgetMs: 10000 });
+    assert.equal(shortRun.body.youtubeCollection, null);
+    assert.equal(order.filter((step) => step === 'youtube').length, 1);
+  });
+
   test('runs a mocked multi-day schedule through the cron handlers without a second submission', async () => {
     const row = await account();
     const historical = await charges(row);

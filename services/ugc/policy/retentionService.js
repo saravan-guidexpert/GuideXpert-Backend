@@ -8,6 +8,9 @@ const UgcContentClassification = require('../../../models/UgcContentClassificati
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcRetentionRun = require('../../../models/UgcRetentionRun');
+const Attempt = require('../../../models/UgcClassificationAttempt');
+const { disposableDatabase, connectionIdentity } = require('../sync/productionScheduleGate');
+const { hostedSideEffectsBlocked, isProductionVercel } = require('../../../config/deploymentRuntime');
 const { resolveCapabilities } = require('./capabilities');
 const { isExpired } = require('./retention');
 
@@ -165,6 +168,10 @@ async function planCleanup(options) {
 
 async function claimRun(now) {
   await UgcRetentionRun.createIndexes();
+  await UgcRetentionRun.updateMany(
+    { status: 'running', startedAt: { $lte: new Date(now.getTime() - 120000) } },
+    { $set: { status: 'failed', errorCode: 'cleanup_lease_expired', finishedAt: now } },
+  );
   try {
     return await UgcRetentionRun.create({
       runKey: `retention-${now.getTime()}-${Math.random().toString(16).slice(2, 10)}`,
@@ -206,7 +213,8 @@ async function executeCleanup(options = {}) {
   const started = Date.now();
   const budgetMs = Number.isFinite(options.timeLimitMs) ? options.timeLimitMs : DEFAULT_TIME_LIMIT_MS;
   if (options.execute !== true) return planCleanup({ ...options, now });
-  if (persistentDatabase()) {
+  if (persistentDatabase() || !disposableDatabase(connectionIdentity(UgcContent.db))
+    || hostedSideEffectsBlocked() || isProductionVercel()) {
     const plan = await planCleanup({ ...options, now });
     return { ok: false, code: 'persistent_database_refused', executed: false, plan };
   }
@@ -225,7 +233,11 @@ async function executeCleanup(options = {}) {
     }
     const events = [];
     const snapshotIds = plan.delete.ugc_content_metric_snapshots;
-    const contentIds = plan.delete.ugc_content;
+    const contentIds = [];
+    for (const id of plan.delete.ugc_content) {
+      if (await Attempt.exists({ contentId: id, submissionStarted: true, status: { $in: ['processing', 'submission_unknown'] } })) continue;
+      contentIds.push(id);
+    }
     const accountIds = plan.delete.ugc_account_metric_snapshots;
     const redactIds = plan.redact.ugc_creator_accounts;
     if (snapshotIds.length) {
@@ -236,6 +248,7 @@ async function executeCleanup(options = {}) {
       await UgcContentAssociation.deleteMany({ contentId: { $in: contentIds } });
       await UgcContentMetricSnapshot.deleteMany({ contentId: { $in: contentIds } });
       await UgcContentClassification.deleteMany({ contentId: { $in: contentIds }, platform: 'youtube' });
+      await Attempt.deleteMany({ contentId: { $in: contentIds }, platform: 'youtube' });
       await UgcContent.deleteMany({ _id: { $in: contentIds }, platform: 'youtube' });
       events.push(audit('delete', 'ugc_content', contentIds));
     }
@@ -257,13 +270,13 @@ async function executeCleanup(options = {}) {
     const clear = again.delete.ugc_account_metric_snapshots.length === 0
       && again.delete.ugc_content_metric_snapshots.length === 0
       && again.delete.ugc_content.length === 0;
-    await finishRun(run, 'completed', summary, null);
+    await finishRun(run, clear ? 'completed' : 'partial', summary, null);
     return {
       ok: true,
       mode: 'execute',
       executed: true,
       idempotent: clear,
-      deleted: plan.delete,
+      deleted: { ...plan.delete, ugc_content: contentIds },
       audit: events,
       remaining: again.delete,
       runId: String(run._id),
@@ -274,7 +287,15 @@ async function executeCleanup(options = {}) {
   }
 }
 
+async function runRetentionSimulation({ now, timeLimitMs }) {
+  if (!disposableDatabase(connectionIdentity(UgcContent.db)) || hostedSideEffectsBlocked() || isProductionVercel()) {
+    return { ok: false, executed: false, code: 'disposable_database_required' };
+  }
+  return executeCleanup({ execute: true, now, timeLimitMs, batchSize: 5 });
+}
+
 module.exports = {
+  runRetentionSimulation,
   DEFAULT_BATCH,
   DEFAULT_TIME_LIMIT_MS,
   executeCleanup,

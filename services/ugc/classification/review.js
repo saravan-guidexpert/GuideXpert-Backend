@@ -110,6 +110,16 @@ async function reviewClassification(input = {}) {
   const row = await UgcContentClassification.findById(input.classificationId);
   if (!row) return failure('not_found', 'The classification is not available.');
   const at = input.now || new Date();
+  if (row.platform === 'youtube') {
+    const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
+    const { isExpired } = require('../policy/retention');
+    const Content = require('../../../models/UgcContent');
+    const content = await Content.findById(row.contentId).select('lastObservedAt').lean();
+    if (!(await readYouTubeGenreCapabilities(process.env, at)).classification
+      || !content?.lastObservedAt || isExpired(content.lastObservedAt, at, 'metadata')) {
+      return failure('youtube_categorization_unavailable', 'YouTube review requires recorded approval and current metadata.');
+    }
+  }
   const original = row.modelOutput;
   let primary = row.primaryGenre;
   let secondary = row.secondaryGenres;

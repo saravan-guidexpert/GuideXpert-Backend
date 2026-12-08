@@ -87,18 +87,33 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-async function retrievalMap(accounts) {
+async function accountReadContext(accounts) {
   const ids = accounts.map((account) => account._id).filter(Boolean);
-  if (!ids.length) return new Map();
+  if (!ids.length) return { retrieval: new Map(), policies: new Map() };
   const rows = await UgcAccountMetricSnapshot.aggregate([
     { $match: { accountId: { $in: ids }, platform: 'youtube' } },
     { $sort: { observedAt: -1 } },
     { $group: { _id: '$accountId', observedAt: { $first: '$observedAt' } } },
   ]).option({ maxTimeMS: QUERY_MS });
-  return new Map(rows.map((row) => [String(row._id), row.observedAt]));
+  const youtubeIds = accounts.filter((account) => account.platform === 'youtube').map((account) => account._id);
+  const policies = youtubeIds.length ? await UgcSyncPolicy.find({ accountId: { $in: youtubeIds } })
+    .select('accountId preferenceSource enabled paused cadence').maxTimeMS(QUERY_MS).lean() : [];
+  return {
+    retrieval: new Map(rows.map((row) => [String(row._id), row.observedAt])),
+    policies: new Map(policies.map((row) => [String(row.accountId), row])),
+  };
 }
 
-function presentAccount(account, creatorStatus, retrievalByAccount) {
+function youtubeSchedule(account, policy) {
+  const explicit = policy?.preferenceSource === 'administrator';
+  if (policy?.paused || (!explicit && account.onboardingStage === 'paused')) return 'paused';
+  const enabled = explicit ? policy.enabled
+    : policy?.cadence !== 'manual_only' && account.youtubeCollection?.autoSyncEnabled !== false
+      && account.autoOnboarding?.autoSyncEnabled !== false;
+  return enabled ? 'enabled' : 'disabled';
+}
+
+function presentAccount(account, creatorStatus, context = {}) {
   const view = {
     id: String(account._id),
     creatorId: String(account.creatorId),
@@ -111,6 +126,17 @@ function presentAccount(account, creatorStatus, retrievalByAccount) {
     syncStatus: account.syncStatus,
     lastSyncedAt: account.lastSyncedAt || null,
     availableForSync: false,
+    ...(account.platform === 'youtube' ? {
+      automaticSynchronization: youtubeSchedule(account, context.policies?.get(String(account._id))),
+    } : {}),
+    ...(account.platform === 'youtube' && account.youtubeCollection ? {
+      youtubeCollection: {
+        status: account.youtubeCollection.status || null,
+        code: account.youtubeCollection.code || null,
+        completedAt: account.youtubeCollection.completedAt || null,
+        nextAt: account.youtubeCollection.nextAt || null,
+      },
+    } : {}),
     effectivelyActive: creatorStatus === 'active' && account.status === 'active',
     archivedAt: account.archivedAt || null,
     createdAt: account.createdAt,
@@ -118,7 +144,7 @@ function presentAccount(account, creatorStatus, retrievalByAccount) {
     providerIdentity: 'current',
   };
   if (account.platform !== 'youtube' || account.identityStatus !== 'verified') return view;
-  const retrievedAt = retrievalByAccount && retrievalByAccount.get(String(account._id));
+  const retrievedAt = context.retrieval && context.retrieval.get(String(account._id));
   if (!isExpired(retrievedAt, new Date(), 'metadata', resolveCapabilities({}))) return view;
   return {
     ...view,
@@ -281,7 +307,7 @@ async function listCreators(query) {
       .lean(),
   ]);
   const grouped = await accountsFor(creators.map((creator) => creator._id));
-  const retrieval = await retrievalMap([...grouped.values()].flat());
+  const retrieval = await accountReadContext([...grouped.values()].flat());
   return {
     creators: creators.map((creator) => {
       const accounts = grouped.get(String(creator._id)) || [];
@@ -298,7 +324,7 @@ async function getCreator(creatorId) {
   const creator = await requireCreator(id);
   const grouped = await accountsFor([creator._id]);
   const accounts = grouped.get(String(creator._id)) || [];
-  return presentCreator(creator, accounts, accounts.length, await retrievalMap(accounts));
+  return presentCreator(creator, accounts, accounts.length, await accountReadContext(accounts));
 }
 
 async function updateCreator(adminId, creatorId, body) {
@@ -315,7 +341,7 @@ async function updateCreator(adminId, creatorId, body) {
   if (!creator) throw new UgcError('not_found', 404, 'Creator not found.');
   const grouped = await accountsFor([creator._id]);
   const accounts = grouped.get(String(creator._id)) || [];
-  return presentCreator(creator, accounts, accounts.length, await retrievalMap(accounts));
+  return presentCreator(creator, accounts, accounts.length, await accountReadContext(accounts));
 }
 
 async function setCreatorStatus(adminId, creatorId, status) {
@@ -324,7 +350,7 @@ async function setCreatorStatus(adminId, creatorId, status) {
   if (existing.status === status) {
     const grouped = await accountsFor([existing._id]);
     const accounts = grouped.get(String(existing._id)) || [];
-    return { creator: presentCreator(existing, accounts, accounts.length, await retrievalMap(accounts)), unchanged: true };
+    return { creator: presentCreator(existing, accounts, accounts.length, await accountReadContext(accounts)), unchanged: true };
   }
   const update = status === 'archived'
     ? { status, archivedAt: new Date(), archivedBy: adminId, updatedBy: adminId }
@@ -337,7 +363,7 @@ async function setCreatorStatus(adminId, creatorId, status) {
   const current = creator || existing;
   const grouped = await accountsFor([current._id]);
   const accounts = grouped.get(String(current._id)) || [];
-  return { creator: presentCreator(current, accounts, accounts.length, await retrievalMap(accounts)), unchanged: !creator };
+  return { creator: presentCreator(current, accounts, accounts.length, await accountReadContext(accounts)), unchanged: !creator };
 }
 
 async function listAccounts(creatorId, query) {
@@ -360,7 +386,7 @@ async function listAccounts(creatorId, query) {
       .maxTimeMS(QUERY_MS)
       .lean(),
   ]);
-  const retrieval = await retrievalMap(accounts);
+  const retrieval = await accountReadContext(accounts);
   return {
     accounts: accounts.map((account) => presentAccount(account, creator.status, retrieval)),
     page,
@@ -370,7 +396,7 @@ async function listAccounts(creatorId, query) {
 }
 
 async function createAccount(adminId, creatorId, body) {
-  assertAllowlist(body || {}, ACCOUNT_FIELDS);
+  assertAllowlist(body || {}, [...ACCOUNT_FIELDS, 'youtubeAutoSync']);
   if (typeof body.profileUrl !== 'string') {
     throw new UgcError('invalid_request', 400, 'Profile URL must be text.');
   }
@@ -380,6 +406,9 @@ async function createAccount(adminId, creatorId, body) {
     throw new UgcError('creator_archived', 409, 'Archived creators cannot accept platform accounts.');
   }
   const identity = parseProfileUrl(body.profileUrl);
+  if (body.youtubeAutoSync !== undefined && (identity.platform !== 'youtube' || typeof body.youtubeAutoSync !== 'boolean')) {
+    throw new UgcError('invalid_request', 400, 'YouTube automatic synchronization must be a boolean on a YouTube account.');
+  }
   try {
     const account = await UgcCreatorAccount.create({
       creatorId: id,
@@ -390,6 +419,7 @@ async function createAccount(adminId, creatorId, body) {
       normalizedAccountKey: identity.normalizedAccountKey,
       status: 'active',
       identityStatus: 'pending_verification',
+      ...(identity.platform === 'youtube' && body.youtubeAutoSync !== undefined ? { youtubeCollection: { autoSyncEnabled: body.youtubeAutoSync } } : {}),
       syncStatus: 'never_synced',
       lastSyncedAt: null,
       createdBy: adminId,
@@ -450,7 +480,7 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
     throw new UgcError('account_deletion_locked', 409, 'An account in deletion history cannot be changed or restored.');
   }
   if (existing.status === status) {
-    const retrieval = await retrievalMap([existing]);
+    const retrieval = await accountReadContext([existing]);
     return { account: presentAccount(existing, creator.status, retrieval), unchanged: true };
   }
   const now = new Date();
@@ -500,7 +530,7 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
   if (!account) {
     const latest = await requireOwnedAccount(creatorObjectId, accountObjectId);
     if (latest.deletionStatus) throw new UgcError('account_deletion_locked', 409, 'An account in deletion history cannot be changed or restored.');
-    return { account: presentAccount(latest, creator.status, await retrievalMap([latest])), unchanged: true };
+    return { account: presentAccount(latest, creator.status, await accountReadContext([latest])), unchanged: true };
   }
   const current = account;
   if (account && status === 'archived') {
@@ -511,14 +541,14 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
     const enabled = archiveLifecycle.syncEnabled === true;
     await UgcSyncPolicy.updateOne({ accountId: accountObjectId }, { $set: {
       enabled,
-      paused: enabled && archiveLifecycle.syncPaused === true,
+      paused: (enabled || existing.platform === 'youtube') && archiveLifecycle.syncPaused === true,
       nextEligibleAt: enabled && archiveLifecycle.syncPaused !== true
         ? (archiveLifecycle.syncNextEligibleAt || now)
         : null,
     } });
   }
   return {
-    account: presentAccount(current, creator.status, await retrievalMap([current])),
+    account: presentAccount(current, creator.status, await accountReadContext([current])),
     unchanged: !account,
   };
 }

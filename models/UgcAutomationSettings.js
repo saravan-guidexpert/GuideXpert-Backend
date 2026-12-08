@@ -14,6 +14,9 @@ const stateSchema = new mongoose.Schema({
 // authorization: automation is not gated by any of them.
 const ugcAutomationSettingsSchema = new mongoose.Schema({
   key: { type: String, required: true, maxlength: 20 },
+  // Owner-recorded YouTube approval. The automation dashboard never accepts or returns this field.
+  youtubeRetentionRevision: { type: Number, default: 0 },
+  youtubeApproval: { type: mongoose.Schema.Types.Mixed, select: false },
   automaticSyncEnabled: { type: Boolean, default: true },
   automaticClassificationEnabled: { type: Boolean, default: true },
   paused: { type: stateSchema, default: () => ({}) },

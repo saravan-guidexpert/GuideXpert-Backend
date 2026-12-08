@@ -158,6 +158,18 @@ async function runDispatchRequest(input = {}) {
       results: [],
     };
   }
+  let retention = null;
+  if (env.UGC_RETENTION_CLEANUP_ENABLED === 'true' && functionRemaining() > 15000) {
+    try {
+      const { runRetentionSimulation } = require('../policy/retentionService');
+      const result = mode.mode === 'production'
+        ? await require('../policy/transactionalRetention').runScheduledRetention({ timeLimitMs: 2500 })
+        : await runRetentionSimulation({ now, timeLimitMs: 2500 });
+      retention = { ok: result.ok, executed: result.executed, code: result.code || null };
+    } catch {
+      retention = { ok: false, executed: false, code: 'cleanup_failed' };
+    }
+  }
   let engine = input.engine || (fixture && fixture.engine) || null;
   if (!engine && mode.mode === 'production') {
     try {
@@ -186,7 +198,19 @@ async function runDispatchRequest(input = {}) {
       // The durable execution and deletion checkpoints retain the unresolved work for the next pass.
     }
   }
-  const providerBudget = Math.min(budgetMs, Number.isFinite(input.functionBudgetMs) ? functionRemaining() : budgetMs);
+  let youtubeCollection = null;
+  if (automation.sync.ok && engine.youtubePublicCollection && functionRemaining() > 12000) {
+    const { advanceYouTubeCollection } = require('../onboarding/youtubeWorkflow');
+    try {
+      const workerEngine = mode.mode === 'production' && !input.engine
+        ? createLiveExecutionEngine(env, { invocationBudgetMs: Math.min(8000, functionRemaining() - 4000), requestTimeoutMs: 6000 })
+        : engine;
+      youtubeCollection = await advanceYouTubeCollection({ engine: workerEngine, now });
+    } catch {
+      youtubeCollection = { code: 'youtube_collection_failed' };
+    }
+  }
+  const providerBudget = Math.min(budgetMs, functionRemaining());
   const advanced = providerBudget <= 0 ? { ok: true, executed: false, results: [] } : await dispatchDurableOperations({
     engine,
     now: () => now,
@@ -239,6 +263,20 @@ async function runDispatchRequest(input = {}) {
       historical = { ok: true, code: 'invocation_budget', processed: 0, results: [] };
     }
   }
+  let youtubeGenre = null;
+  // Alternate the existing classification slot with approved YouTube work. Instagram keeps its slot
+  // when YouTube has no due attempt, and the historical multimedia path remains independent.
+  if (automation.classification.ok && functionRemaining() > 12000
+    && Math.floor(now.getTime() / 300000) % 2 === 0
+    && env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true') {
+    try {
+      const { runYouTubeClassification } = require('../classification/youtubeQueue');
+      const result = await runYouTubeClassification({ env, now });
+      youtubeGenre = { queued: result.queued, processed: result.processed, code: result.code };
+    } catch {
+      youtubeGenre = { code: 'youtube_genre_failed' };
+    }
+  }
   let historicalUpgrade = null;
   const multimediaEnabled = classificationEnabled() && mediaDownloadEnabled() && automation.any.ok;
   if (functionRemaining() > 8000 && multimediaEnabled) {
@@ -259,7 +297,7 @@ async function runDispatchRequest(input = {}) {
   const spentOnUpgrade = Boolean(historicalUpgrade && Number(historicalUpgrade.processed) > 0);
   let classification = null;
   const classificationRemaining = functionRemaining();
-  if (classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
+  if (!youtubeGenre?.processed && classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
       classification = await runClassificationPass({
@@ -314,6 +352,9 @@ async function runDispatchRequest(input = {}) {
       executed: advanced.executed === true,
       providerRequests: 0,
       accountDeletions,
+      youtubeCollection,
+      youtubeGenre,
+      retention,
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,

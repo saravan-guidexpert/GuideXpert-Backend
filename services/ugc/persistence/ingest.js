@@ -6,6 +6,8 @@
  * source execution, so a later charge revision does not create another
  * observation and does not require the charge to be final.
  */
+const { isExpired } = require('../policy/retention');
+const { retiredVideoId } = require('../policy/youtubeRetainedIdentity');
 const { withAccountWrite } = require('../accountWriteGate');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
@@ -90,7 +92,8 @@ function permalinkUpdate(existing, spec, newest) {
 }
 
 async function saveContent(spec, session) {
-  const filter = { platform: spec.platform, platformContentId: spec.platformContentId };
+  const ids = spec.platform === 'youtube' ? [spec.platformContentId, retiredVideoId(spec.platformContentId)] : [spec.platformContentId];
+  const filter = { platform: spec.platform, platformContentId: { $in: ids } };
   const existing = await UgcContent.findOne(filter).session(session);
   if (!existing) {
     try {
@@ -106,6 +109,9 @@ async function saveContent(spec, session) {
   }
   if (existing.deletionLockRef) return { conflict: true, contentDeleting: true, content: existing.toObject() };
   const set = {};
+  const retired = spec.platform === 'youtube' && existing.youtubeMetadataRedactedAt;
+  if (retired && isExpired(spec.observedAt, retired, 'metadata')) return { conflict: true, contentDeleting: true, content: existing.toObject() };
+  if (retired) set.platformContentId = spec.platformContentId;
   const observed = spec.observedAt.getTime();
   if (!existing.ownerPlatformAccountId && spec.ownerPlatformAccountId) set.ownerPlatformAccountId = spec.ownerPlatformAccountId;
   if (observed < new Date(existing.firstDiscoveredAt).getTime()) {
@@ -116,6 +122,7 @@ async function saveContent(spec, session) {
   if (newest) {
     set.lastObservedAt = spec.observedAt;
     set.lastSourceExecutionId = spec.sourceExecutionId;
+    if (spec.insert.officialCategory) set.officialCategory = spec.insert.officialCategory;
   }
   Object.assign(set, permalinkUpdate(existing, spec, newest));
   for (const name of ['title', 'caption', 'description', 'durationSeconds']) {
@@ -144,7 +151,10 @@ async function saveContent(spec, session) {
       contentType: { availability: set.contentTypeAvailability || existing.contentTypeAvailability },
       shortsClassification: existing.shortsClassification,
     });
-    await UgcContent.updateOne({ _id: existing._id, deletionLockRef: null }, { $set: set, $inc: { associationRevision: 1 } }, { session });
+    await UgcContent.updateOne({ _id: existing._id, deletionLockRef: null }, {
+      $set: set, $inc: { associationRevision: 1 },
+      ...(retired ? { $unset: { youtubeMetadataRedactedAt: 1 } } : {}),
+    }, { session });
   }
   return { created: false, content: await UgcContent.findById(existing._id).session(session).lean() };
 }
@@ -169,6 +179,7 @@ async function saveAssociation(spec, session) {
       set.lastObservedAt = spec.observedAt;
       set.lastSourceExecutionId = spec.sourceExecutionId;
       if (spec.publishedAt) set.publishedAt = spec.publishedAt;
+      if (spec.platform === 'youtube') set.trackedPlatformAccountId = spec.trackedPlatformAccountId;
     }
     if (Object.keys(set).length > 0) await UgcContentAssociation.updateOne({ _id: existing._id }, { $set: set }, { session });
     return { created: false, association: await UgcContentAssociation.findById(existing._id).session(session).lean() };
@@ -200,27 +211,42 @@ async function saveAssociation(spec, session) {
   }
 }
 
+async function youtubePayloadCurrent(context, session) {
+  if (context.account.platform !== 'youtube') return true;
+  const account = await UgcCreatorAccount.findById(context.account._id)
+    .select('youtubeMetadataRedactedAt').session(session).lean();
+  if (account?.youtubeMetadataRedactedAt && isExpired(context.observedAt, account.youtubeMetadataRedactedAt, 'metadata')) return false;
+  return UgcProviderExecution.exists({ _id: context.execution._id, youtubePayloadRedactedAt: null }).session(session);
+}
+
 async function persistAccountMetrics(input) {
   const context = await loadContext(input, PROFILE_OPERATIONS);
   if (!context.ok) return context;
   const validated = validateProfile(input.profile, context.account);
   if (!validated.ok) return validated;
-  const saved = await withAccountWrite(context.account._id, (session) => insertSnapshot(
-    UgcAccountMetricSnapshot,
-    { sourceExecutionId: context.execution._id, accountId: context.account._id },
-    {
-      schemaVersion: SCHEMA_VERSION,
-      accountId: context.account._id,
-      creatorId: context.account.creatorId,
-      platform: context.account.platform,
-      platformAccountId: context.account.platformAccountId,
-      provider: input.profile.provider,
-      observedAt: context.observedAt,
-      sourceExecutionId: context.execution._id,
-      ...validated.metrics,
-    },
-    session,
-  ), { allowArchived: true });
+  const saved = await withAccountWrite(context.account._id, async (session) => {
+    if (!(await youtubePayloadCurrent(context, session))) return null;
+    const stored = await insertSnapshot(
+      UgcAccountMetricSnapshot,
+      { sourceExecutionId: context.execution._id, accountId: context.account._id },
+      {
+        schemaVersion: SCHEMA_VERSION,
+        accountId: context.account._id,
+        creatorId: context.account.creatorId,
+        platform: context.account.platform,
+        platformAccountId: context.account.platformAccountId,
+        provider: input.profile.provider,
+        observedAt: context.observedAt,
+        sourceExecutionId: context.execution._id,
+        ...validated.metrics,
+      },
+      session,
+    );
+    if (context.account.platform === 'youtube') {
+      await UgcCreatorAccount.updateOne({ _id: context.account._id }, { $max: { youtubeProfileObservedAt: context.observedAt } }, { session });
+    }
+    return stored;
+  }, { allowArchived: context.account.platform !== 'youtube' });
   if (!saved) return failure('account_deletion_in_progress', 'Data for this account is being removed.');
   return { ok: true, created: saved.created, replayed: !saved.created, snapshot: saved.snapshot };
 }
@@ -240,6 +266,7 @@ async function persistContentItem(input) {
     durationSeconds: validated.duration,
   };
   const persist = () => withAccountWrite(context.account._id, async (session) => {
+    if (!(await youtubePayloadCurrent(context, session))) return null;
     const saved = await saveContent({
       platform: context.account.platform,
       platformContentId: validated.platformContentId,
@@ -254,6 +281,7 @@ async function persistContentItem(input) {
         schemaVersion: SCHEMA_VERSION,
         platform: context.account.platform,
         platformContentId: validated.platformContentId,
+        ...(context.account.platform === 'youtube' && input.content.officialCategory ? { officialCategory: input.content.officialCategory } : {}),
         ownerPlatformAccountId: validated.ownerPlatformAccountId,
         contentType: validated.kind.contentType,
         contentTypeAvailability: validated.kind.contentTypeAvailability,
@@ -330,7 +358,7 @@ async function persistContentItem(input) {
       association: associated.association,
       snapshot: snapshot.snapshot,
     };
-  }, { allowArchived: true });
+  }, { allowArchived: context.account.platform !== 'youtube' });
   let result;
   try {
     result = await persist();
@@ -379,7 +407,7 @@ async function persistContentItem(input) {
         liveSubmission: 'disabled',
       };
     }
-  } else if (saved.content && saved.content.platform === 'instagram') {
+  } else if (saved.content && ['instagram', 'youtube'].includes(saved.content.platform)) {
     try {
       const { noteIngestedContent } = require('../classification/eligibility');
       result.classificationEligibility = await noteIngestedContent(saved.content);

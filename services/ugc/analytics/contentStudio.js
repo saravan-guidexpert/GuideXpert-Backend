@@ -69,9 +69,9 @@ function makePipeline(input, query) {
   const retention = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
   const ownership = RELATIONSHIPS[query.ownership];
   const classification = [
-    { $match: { active: true, platform: { $ne: 'youtube' }, $or: [{ classifiedAt: null }, { classifiedAt: { $lte: query.observedAt } }] } },
+    { $match: { active: true, ...(!query.youtubeGenre ? { platform: { $ne: 'youtube' } } : {}), $or: [{ classifiedAt: null }, { classifiedAt: { $lte: query.observedAt } }] } },
     { $sort: { classifiedAt: -1, _id: -1 } }, { $limit: 1 },
-    { $project: { status: 1, reviewStatus: 1, primaryGenre: 1, secondaryGenres: 1, detailedGenre: 1, topics: 1, language: 1,
+    { $project: { status: 1, reviewStatus: 1, primaryGenre: 1, secondaryGenres: 1, detailedGenre: 1, subgenre: 1, topics: 1, language: 1,
       languages: 1, contentTitle: 1, contentIntent: 1, evidenceMode: 1, classifiedAt: 1,
       reviewedAt: { $max: { $map: {
         input: { $filter: { input: { $ifNull: ['$corrections', []] }, as: 'entry', cond: { $lte: ['$$entry.at', query.observedAt] } } },
@@ -90,7 +90,12 @@ function makePipeline(input, query) {
     if (input.classificationStatus === 'not_classified') matches.classification = null;
     else matches['classification.status'] = input.classificationStatus;
   }
-  if (Object.keys(matches).length) matches.platform = 'instagram';
+  if (Object.keys(matches).length && !query.youtubeGenre) matches.platform = 'instagram';
+  if (input.officialCategory) {
+    matches['content.officialCategory.label'] = regex(input.officialCategory);
+    matches['content.officialCategory.retrievedAt'] = { $gt: retention };
+    matches['content.officialCategory.source'] = 'youtube';
+  }
   if (query.format) matches.format = query.format;
   if (input.undated === 'true') matches['content.publishedAt'] = null;
   const stages = [
@@ -112,7 +117,7 @@ function makePipeline(input, query) {
         { $or: [{ platform: { $ne: 'youtube' } }, { lastObservedAt: { $gt: retention } }] },
       ],
     } }, { $project: { platform: 1, platformContentId: 1, title: 1, caption: 1, description: 1, permalink: 1, permalinkSource: 1,
-      publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
+      officialCategory: 1, publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
     { $unwind: '$content' },
     { $match: { $expr: { $eq: ['$platform', '$content.platform'] } } },
     lookup(Snapshot, '_id', 'contentId', 'observations', snapshotRead(query.observedAt, activityRange)),
@@ -149,7 +154,8 @@ function makePipeline(input, query) {
 }
 
 function valid(input) {
-  return ['accountId', 'creatorId'].every((key) => !input[key] || mongoose.isObjectIdOrHexString(input[key]))
+  return (!input.officialCategory || (typeof input.officialCategory === 'string' && input.officialCategory.length <= 120))
+    && ['accountId', 'creatorId'].every((key) => !input[key] || mongoose.isObjectIdOrHexString(input[key]))
     && ['activityFrom', 'activityTo'].every((key) => !input[key] || Number.isFinite(Date.parse(input[key])))
     && (!input.activityFrom || !input.activityTo || Date.parse(input.activityFrom) <= Date.parse(input.activityTo))
     && ['day', 'calendarFrom', 'calendarTo'].every((key) => !input[key] || calendarKey(input[key]))
@@ -162,6 +168,7 @@ function valid(input) {
 
 async function readContentStudio(input) {
   const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
+  if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
   if (!normalized.ok) return normalized;
   if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
   const { query } = normalized;
@@ -252,7 +259,7 @@ async function readContentStudio(input) {
         || (row.account.handle ? { value: row.account.handle, availability: 'present' } : null) },
       engagement: youtube ? null : engagementReport([row], row.association.relationship === 'owned' ? row.audience : null, row.platform),
       creator: { id: String(row.creator._id), displayName: row.creator.displayName },
-      classification: youtube ? { availability: 'withheld' } : row.classification ? { ...row.classification, availability: 'present' } : { availability: 'unavailable' },
+      classification: youtube && !query.youtubeGenre ? { availability: 'withheld' } : row.classification ? { ...row.classification, availability: 'present' } : { availability: 'unavailable' },
       activity: youtube ? null : {
         published: inActivity(row.content.publishedAt), collected: inActivity(row.firstCollected),
         classified: row.classification?.status === 'classified' && inActivity(row.classification.classifiedAt),
