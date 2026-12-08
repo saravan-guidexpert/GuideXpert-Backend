@@ -56,7 +56,7 @@ async function historyByContent(contentIds, cutoff) {
   return new Map(rows.map((row) => [String(row._id), row.snapshots.map(snapshotFields)]));
 }
 
-async function loadItems(accounts, query) {
+function associationFilter(accounts, query) {
   const relationships = RELATIONSHIPS[query.ownership];
   const filter = { accountId: { $in: accounts.map((account) => account._id) } };
   if (relationships) filter.relationship = { $in: relationships };
@@ -65,7 +65,22 @@ async function loadItems(accounts, query) {
     if (query.publishedFrom) filter.publishedAt.$gte = query.publishedFrom;
     if (query.publishedTo) filter.publishedAt.$lte = query.publishedTo;
   }
-  const associations = await UgcContentAssociation.find(filter)
+  return filter;
+}
+
+function inContentScope(content, query) {
+  return content
+    && !(content.publishedAt && new Date(content.publishedAt) > query.observedAt)
+    && (!query.format || formatName(content) === query.format);
+}
+
+function outsideYouTubeRetention(content, snapshot, query) {
+  return (snapshot && isExpired(snapshot.observedAt, query.now, 'statistic', query.capabilities))
+    || isExpired(content.lastObservedAt, query.now, 'metadata', query.capabilities);
+}
+
+async function loadItems(accounts, query) {
+  const associations = await UgcContentAssociation.find(associationFilter(accounts, query))
     .sort({ publishedAt: -1, contentId: 1 })
     .limit(query.sampleLimit + 1)
     .lean();
@@ -81,6 +96,7 @@ async function loadItems(accounts, query) {
   const contentById = new Map(contentRows.map((row) => [String(row._id), row]));
   const cutoff = new Date(query.observedAt);
   const items = [];
+  const scoped = [];
   const matchedCountByAccount = {};
   const excludedWithoutObservationByAccount = {};
   let matchedCount = 0;
@@ -92,20 +108,22 @@ async function loadItems(accounts, query) {
     const accountKey = String(association.accountId);
     matchedCountByAccount[accountKey] = (matchedCountByAccount[accountKey] || 0) + 1;
     matchedCount += 1;
-    if (query.format && formatName(content) !== query.format) continue;
+    if (!inContentScope(content, query)) continue;
     const account = accounts.find((row) => String(row._id) === String(association.accountId));
     const snapshot = latest.get(String(content._id)) || null;
     let snapshots = history.get(String(content._id)) || [];
     if (query.operational && account && account.platform === 'youtube') {
-      const expiredStatistic = snapshot && isExpired(snapshot.observedAt, query.now, 'statistic', query.capabilities);
-      const expiredMetadata = isExpired(content.lastObservedAt, query.now, 'metadata', query.capabilities);
-      if (expiredStatistic || expiredMetadata) {
+      if (outsideYouTubeRetention(content, snapshot, query)) {
         excludedWithoutObservation += 1;
         excludedWithoutObservationByAccount[accountKey] = (excludedWithoutObservationByAccount[accountKey] || 0) + 1;
         continue;
       }
       snapshots = snapshots.filter((row) => !isExpired(row.observedAt, query.now, 'statistic', query.capabilities));
     }
+    // Keep every filtered association, including posts with no metric observation.
+    // Genre classification coverage must describe the whole collected sample, while
+    // performance deliberately stays missing for posts without observations.
+    scoped.push({ content, association, snapshot });
     if (!snapshot) {
       excludedWithoutObservation += 1;
       excludedWithoutObservationByAccount[accountKey] = (excludedWithoutObservationByAccount[accountKey] || 0) + 1;
@@ -116,7 +134,15 @@ async function loadItems(accounts, query) {
   // Stored thumbnails come from the persisted provider execution. Read only.
   const thumbnails = await loadThumbnails(items.map((item) => item.content), query.now || new Date());
   for (const item of items) item.thumbnail = thumbnails.get(String(item.content._id)) || null;
-  return { items, truncated, matchedCount, matchedCountByAccount, excludedWithoutObservation, excludedWithoutObservationByAccount };
+  return {
+    items,
+    scoped,
+    truncated,
+    matchedCount,
+    matchedCountByAccount,
+    excludedWithoutObservation,
+    excludedWithoutObservationByAccount,
+  };
 }
 
 async function loadBundle(accounts, creator, query) {
@@ -143,4 +169,8 @@ module.exports = {
   HISTORY_PER_CONTENT,
   RELATIONSHIPS,
   loadBundle,
+  associationFilter,
+  inContentScope,
+  latestSnapshots,
+  outsideYouTubeRetention,
 };

@@ -424,7 +424,6 @@ function publicDeletion(job, requestedBy = null) {
 }
 
 async function confirmDeletion(input = {}) {
-  if (input.typeToConfirm !== 'DELETE') fail('confirmation_required', 'Type DELETE to confirm account deletion.');
   const accountId = parseId(input.accountId, 'Account id');
   if (typeof input.confirmationKey !== 'string' || input.confirmationKey.length < 32 || input.confirmationKey.length > 128) {
     fail('invalid_confirmation', 'The deletion confirmation is invalid.');

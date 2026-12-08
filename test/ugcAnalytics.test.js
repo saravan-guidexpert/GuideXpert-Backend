@@ -15,7 +15,7 @@ const UgcContentClassification = require('../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
 const UgcBudgetDay = require('../models/UgcBudgetDay');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
-const { readAccountAnalytics, readAccountContent, readContentAnalytics, readCreatorAnalytics } = require('../services/ugc/analytics');
+const { readAccountAnalytics, readAccountContent, readContentAnalytics, readCreatorAnalytics, readCreatorGenrePortfolio } = require('../services/ugc/analytics');
 const { reviseSettledCharge } = require('../services/ugc/execution/budget');
 
 const NOW = new Date('2026-11-30T18:00:00.000Z');
@@ -398,6 +398,67 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(ownedOnly.accountOverview.collected.tracked, 0);
     assert.equal(collaboratorOnly.performance.likes.sum, 8);
     assert.equal(collaboratorOnly.performance.topPerforming.items[0].relationshipEvidence, 'owner_id_differs_from_tracked_account');
+  });
+
+  test('aggregates the full filtered genre portfolio across connected accounts and protects restricted metrics', async () => {
+    const owner = await creator();
+    const first = await account(owner, 'instagram', '111');
+    const second = await account(owner, 'instagram', '222');
+    const youtube = await account(owner, 'youtube', 'UCtest');
+    const publishedAt = '2026-11-29T21:00:00.000Z';
+    const observed = await content('instagram', 'observed', { contentType: 'image', publishedAt });
+    const missing = await content('instagram', 'missing', { contentType: 'image', publishedAt });
+    const zero = await content('instagram', 'zero', { contentType: 'image', publishedAt });
+    const unclassified = await content('instagram', 'unclassified', { contentType: 'image', publishedAt });
+    const video = await content('youtube', 'restricted', { contentType: 'video', publishedAt });
+    await Promise.all([
+      link(first, observed, 'owned'), link(second, observed, 'collaborator'),
+      link(first, missing, 'owned'), link(second, zero, 'owned'),
+      link(second, unclassified, 'owned'), link(youtube, video, 'owned'),
+    ]);
+    await UgcContentClassification.collection.insertMany([observed, missing, zero, video].map((item, index) => ({
+      contentId: item._id,
+      active: true,
+      primaryGenre: index < 2 ? 'education_learning' : 'lifestyle',
+      secondaryGenres: ['sports'],
+      status: 'classified',
+    })));
+    await Promise.all([
+      observation(first, observed, '2026-11-30T00:00:00Z', { views: metric('present', 100), likes: metric('present', 8), comments: metric('missing') }),
+      observation(second, observed, NOW, { views: metric('present', 40), likes: metric('missing'), comments: metric('present', 4) }),
+      observation(second, zero, NOW, { views: metric('zero', 0), likes: metric('zero', 0), comments: metric('missing') }),
+      observation(second, unclassified, NOW, { views: metric('present', 5), likes: metric('missing'), comments: metric('missing') }),
+      observation(youtube, video, NOW, { views: metric('present', 900), likes: metric('present', 80), comments: metric('missing') }),
+    ]);
+
+    const read = async (filters = {}) => {
+      const result = await readCreatorGenrePortfolio({
+        creatorId: owner._id, now: () => NOW, sampleLimit: 1, pageSize: 1, ...filters,
+      });
+      assert.equal(result.ok, true);
+      return result.genrePortfolio;
+    };
+    const report = await read();
+    assert.equal(report.collected, 5);
+    assert.equal(report.classified, 4);
+    assert.equal(report.views.sum, 45);
+    assert.equal(report.views.contributingCount, 3);
+    assert.equal(report.youtubePerformanceRestricted, true);
+    assert.deepEqual(report.distribution.map(({ genre, count, percentage }) => [genre, count, percentage]), [
+      ['education_learning', 2, 50],
+      ['lifestyle', 2, 50],
+    ]);
+    const groups = Object.fromEntries(report.performance.map((row) => [row.genre, row]));
+    assert.equal(groups.education_learning.views.average, 40);
+    assert.equal(groups.education_learning.views.contributingCount, 1);
+    assert.equal(groups.education_learning.likes.sum, null);
+    assert.equal(groups.education_learning.comments.sum, 4);
+    assert.equal(groups.lifestyle.views.sum, 0);
+    assert.equal(groups.lifestyle.likes.contributingCount, 1);
+    assert.equal((await read({ platform: 'youtube' })).views.sum, null);
+    assert.equal((await read({ platform: 'instagram', format: 'image', ownership: 'collaborator' })).collected, 1);
+    assert.equal((await read({ publishedFrom: '2026-11-30T00:00:00Z' })).collected, 0);
+    assert.equal((await read({ publishedFrom: '2026-11-29T18:30:00Z', publishedTo: '2026-11-30T18:29:59.999Z' })).collected, 5);
   });
 
   test('bounds pages, labels observed posting activity, and rejects an archived account', async () => {

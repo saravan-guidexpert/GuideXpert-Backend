@@ -72,24 +72,9 @@ function isNewSyncPost(contentRow, attemptRow) {
   return contentRow.platform === 'instagram';
 }
 
-async function coverageFor(contentIds, associations = [], audience = null, platform = null, contentRows = null) {
-  const ids = [...new Set((contentIds || []).map(String))];
-  const objectIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
-  const [rows, attempts, snapshots] = await Promise.all([
-    objectIds.length ? UgcContentClassification.find({ contentId: { $in: objectIds }, active: true }).lean() : [],
-    objectIds.length ? UgcClassificationAttempt.find({ contentId: { $in: objectIds } }).select('contentId status reviewRequired queueSource').lean() : [],
-    latestSnapshots(objectIds),
-  ]);
+function assembleCoverage({ ids, items, rows, attempts, contentById, audience, platform }) {
   const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
   const attemptByContent = new Map(attempts.map((row) => [String(row.contentId), row]));
-  const contentById = contentRows ? new Map(contentRows.map((row) => [String(row._id), row])) : null;
-  const published = new Map((associations || []).map((row) => [String(row.contentId), row.publishedAt || null]));
-  const items = ids.map((contentId) => ({
-    contentId,
-    publishedAt: published.get(contentId) || null,
-    snapshot: snapshots.get(contentId) || null,
-    classification: byContent.get(contentId) || null,
-  }));
   const report = readGenreAnalytics({ items });
   const pending = attempts.filter((row) => isQueuedAttempt(row)).length;
   const awaitingQueue = contentById
@@ -188,6 +173,59 @@ async function coverageFor(contentIds, associations = [], audience = null, platf
     contentIntelligence,
     report,
   };
+}
+
+async function coverageFor(contentIds, associations = [], audience = null, platform = null, contentRows = null) {
+  const ids = [...new Set((contentIds || []).map(String))];
+  const objectIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const [rows, attempts, snapshots] = await Promise.all([
+    objectIds.length ? UgcContentClassification.find({ contentId: { $in: objectIds }, active: true }).lean() : [],
+    objectIds.length ? UgcClassificationAttempt.find({ contentId: { $in: objectIds } }).select('contentId status reviewRequired queueSource').lean() : [],
+    latestSnapshots(objectIds),
+  ]);
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  const contentById = contentRows ? new Map(contentRows.map((row) => [String(row._id), row])) : null;
+  const published = new Map((associations || []).map((row) => [String(row.contentId), row.publishedAt || null]));
+  const items = ids.map((contentId) => ({
+    contentId,
+    publishedAt: published.get(contentId) || null,
+    snapshot: snapshots.get(contentId) || null,
+    classification: byContent.get(contentId) || null,
+  }));
+  return assembleCoverage({ ids, items, rows, attempts, contentById, audience, platform });
+}
+
+/**
+ * Read-only coverage for the exact association set the analytics query already
+ * resolved. Keeps genre counts and performance aligned with date, ownership,
+ * platform and format filters, while including posts without observations in
+ * the classification totals.
+ */
+async function readScopedGenreCoverage(scoped = [], audience = null, platform = null) {
+  const unique = new Map();
+  for (const entry of scoped || []) {
+    const content = entry && entry.content;
+    if (!content || !content._id) continue;
+    unique.set(String(content._id), entry);
+  }
+  const ids = [...unique.keys()];
+  const objectIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const [rows, attempts] = await Promise.all([
+    objectIds.length ? UgcContentClassification.find({ contentId: { $in: objectIds }, active: true }).lean() : [],
+    objectIds.length ? UgcClassificationAttempt.find({ contentId: { $in: objectIds } }).select('contentId status reviewRequired queueSource').lean() : [],
+  ]);
+  const byContent = new Map(rows.map((row) => [String(row.contentId), row]));
+  const contentById = new Map([...unique.values()].map((entry) => [String(entry.content._id), entry.content]));
+  const items = ids.map((contentId) => {
+    const entry = unique.get(contentId);
+    return {
+      contentId,
+      publishedAt: (entry.association && entry.association.publishedAt) || entry.content.publishedAt || null,
+      snapshot: entry.snapshot || null,
+      classification: byContent.get(contentId) || null,
+    };
+  });
+  return assembleCoverage({ ids, items, rows, attempts, contentById, audience, platform });
 }
 
 async function readAccountGenreCoverage(accountId) {
@@ -858,6 +896,7 @@ async function discoverInfluencers(filters = {}) {
 module.exports = {
   readAccountGenreCoverage,
   readCreatorGenreCoverage,
+  readScopedGenreCoverage,
   readContentIntelligence,
   readGenreWorkspace,
   readClassificationQueue,
