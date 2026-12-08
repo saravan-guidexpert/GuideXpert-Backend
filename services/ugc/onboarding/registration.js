@@ -486,6 +486,7 @@ async function readOnboardingStatus(accountId) {
   if (blocked) return blocked;
   if (!mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const account = await UgcCreatorAccount.findById(accountId).lean();
+  if (account?.platform === 'youtube') return require('./youtubeVerification').readYouTubeOnboardingStatus(account);
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
   const [creator, policy, synchronization, snapshots, historicalJob, classificationSummary] = await Promise.all([
     loadCreator(account.creatorId),

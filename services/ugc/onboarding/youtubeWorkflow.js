@@ -47,6 +47,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
   const account = await Account.findOneAndUpdate({
     ...eligible,
     'youtubeCollection.blocked': { $ne: true },
+    'youtubeCollection.verificationRequested': { $ne: false },
     $and: [
       { $or: [{ 'youtubeCollection.nextAt': null }, { 'youtubeCollection.nextAt': { $lte: now } }] },
       { $or: [{ 'youtubeCollection.leaseUntil': null }, { 'youtubeCollection.leaseUntil': { $lte: now } }] },
@@ -85,7 +86,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       const start = {
         cycle: randomUUID(), phase: 'profile', page: 0, pageToken: null, retry: 0, restarts: 0,
         stopVideoId: fullRefresh ? null : state.headVideoId || null,
-        currentHeadVideoId: null, unavailableVideos: 0, status: 'processing', code: null,
+        currentHeadVideoId: null, unavailableVideos: 0, pagesCollected: 0, officialCategoriesCollected: 0, status: 'processing', code: null,
       };
       Object.assign(state, start);
       const saved = await checkpoint(start);
@@ -99,9 +100,11 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       }
       const retry = ['quota_exhausted', 'rate_limited', 'temporary_provider_failure'].includes(code);
       const ambiguous = ['ambiguous_submission', 'timed_out'].includes(code);
+      const verificationFailed = state.phase === 'profile' && !retry && !ambiguous
+        && !['queued', 'submitting', 'submitted', 'running'].includes(code);
       await defer(code, code === 'quota_exhausted' ? 60 : 15, {
         ...(retry ? { retry: (state.retry || 0) + 1 } : {}),
-        ...(ambiguous || code === 'youtube_invalid_page_token' ? { blocked: true } : {}),
+        ...(ambiguous || verificationFailed || code === 'youtube_invalid_page_token' ? { blocked: true } : {}),
       });
       return { code };
     }
@@ -128,7 +131,10 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
         await defer(ingestion.code || 'youtube_profile_ingestion_failed');
         return { code: 'youtube_profile_ingestion_failed' };
       }
-      await checkpoint({ phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now }, { youtubeMetadataRedactedAt: null });
+      await checkpoint({
+        phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now,
+        verificationCompletedAt: state.verificationCompletedAt || now,
+      }, { youtubeMetadataRedactedAt: null });
       return { code: 'youtube_verified' };
     }
 
@@ -143,6 +149,8 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
     const ids = (result.content || []).map((item) => item.platformContentId?.value).filter(Boolean);
     const currentHeadVideoId = state.currentHeadVideoId || ids[0] || null;
     const unavailableVideos = (state.unavailableVideos || 0) + (Array.isArray(result.missingVideoIds) ? result.missingVideoIds.length : 0);
+    const officialCategoriesCollected = (state.officialCategoriesCollected || 0)
+      + (result.content || []).filter((item) => item.officialCategory?.status === 'available').length;
     const reachedPreviousHead = state.stopVideoId && ids.includes(state.stopVideoId);
     const next = reachedPreviousHead ? null : result.pagination?.nextPageToken || null;
     if (next && (next === state.pageToken || state.page + 1 >= MAX_PAGES)) {
@@ -150,10 +158,10 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       return { code: 'youtube_pagination_limit' };
     }
     if (next) {
-      await checkpoint({ pageToken: next, currentHeadVideoId, unavailableVideos, page: state.page + 1, retry: 0, nextAt: now, status: 'processing', code: null });
+      await checkpoint({ pageToken: next, currentHeadVideoId, unavailableVideos, officialCategoriesCollected, page: state.page + 1, retry: 0, pagesCollected: (state.pagesCollected || 0) + 1, nextAt: now, status: 'processing', code: null });
     } else {
       await checkpoint({
-        phase: 'complete', status: unavailableVideos ? 'partial' : 'completed', completedAt: now, pageToken: null, unavailableVideos,
+        phase: 'complete', officialCategoriesCollected, pagesCollected: (state.pagesCollected || 0) + 1, status: unavailableVideos ? 'partial' : 'completed', completedAt: now, pageToken: null, unavailableVideos,
         headVideoId: currentHeadVideoId,
         ...(!reachedPreviousHead ? { lastFullAt: now } : {}),
         nextAt: nextWindowOpen(new Date(now.getTime() + 1)).open, code: null,
