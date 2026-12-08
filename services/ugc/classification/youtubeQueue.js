@@ -10,6 +10,7 @@ async function runYouTubeClassification({ env, now = new Date(), provider } = {}
   if (!(await readYouTubeGenreCapabilities(env, now)).classification) {
     return { queued: 0, processed: 0, code: 'youtube_categorization_unavailable' };
   }
+  // Finding older unqueued videos must never stop already queued ones from being classified.
   const candidates = await Content.aggregate([
     { $match: { platform: 'youtube', deletionLockRef: null, lastObservedAt: { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) } } },
     { $sort: { lastObservedAt: -1, _id: 1 } },
@@ -29,13 +30,13 @@ async function runYouTubeClassification({ env, now = new Date(), provider } = {}
     } },
     { $match: { 'eligible.0': { $exists: true } } },
     { $limit: 10 },
-  ]).option({ maxTimeMS: 1500 });
+  ]).option({ maxTimeMS: 8000 }).catch(() => []);
   let queued = 0;
   for (const content of candidates) {
     const result = await noteIngestedContent(content, { env, now, queueSource: 'historical' });
     if (result.recorded && !result.duplicate) queued += 1;
   }
-  const result = await runClassificationPass({ env, now, platform: 'youtube', limit: 1, provider, deadlineMs: 6000, owner: 'ugc-youtube-genre' });
+  const result = await runClassificationPass({ env, now, platform: 'youtube', limit: 1, provider, deadlineMs: 15000, owner: 'ugc-youtube-genre' });
   return { queued, processed: result.processed || 0, code: result.code || null, results: result.results || [] };
 }
 
