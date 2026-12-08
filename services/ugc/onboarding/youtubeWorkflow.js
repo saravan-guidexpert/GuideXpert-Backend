@@ -13,6 +13,15 @@ const { systemActorObjectId } = require('../financial/mode');
 const PAGE_SIZE = 50;
 const MAX_PAGES = 10000;
 const REFRESH_MS = 7 * 86400000;
+const LEASE_MS = 300000; // Saving a 50-video page has taken over two minutes in production.
+const RETRY_MINUTES = [1, 5, 15, 60, 180];
+const MAX_FAILURES = 6;
+const NEEDS_ADMINISTRATOR = new Set(['invalid_api_key', 'authorization_failure', 'invalid_configuration',
+  'youtube_channel_unavailable', 'account_not_found', 'duplicate_youtube_channel']);
+const QUOTA = new Set(['quota_exhausted', 'rate_limited']);
+const IN_FLIGHT = new Set(['queued', 'submitting', 'submitted', 'running', 'claim_rejected', 'stale_worker']);
+// Written by the previous release, which blocked these permanently.
+const LEGACY_BLOCKED = ['ambiguous_submission', 'timed_out'];
 const eligible = {
   platform: 'youtube', status: 'active', deletionStatus: null,
   onboardingStage: { $ne: 'archived' },
@@ -41,21 +50,43 @@ async function runExecution(engine, account, state) {
   return { code: execution?.error?.code || execution?.status || 'execution_unavailable' };
 }
 
-async function advanceYouTubeCollection({ engine, now = new Date() }) {
-  if (!engine?.youtubePublicCollection) return { code: 'youtube_collection_disabled' };
-  const lease = randomUUID();
-  const account = await Account.findOneAndUpdate({
+// A read whose process stopped or timed out still holds the one-active-execution slot. Close it so it can repeat.
+async function releaseInterrupted(accountId, now) {
+  await Execution.updateMany({
+    accountId, platform: 'youtube',
+    $or: [{ status: { $in: ['ambiguous_submission', 'timed_out'] } }, { status: 'submitting', leaseExpiresAt: { $lte: now } }],
+  }, { $set: {
+    status: 'failed', leaseToken: null, leaseExpiresAt: null, leaseOwner: null,
+    settlementPending: false, pendingStatus: null, completedAt: now,
+  } });
+}
+
+async function claimAccount(lease, now, accountId) {
+  const query = {
     ...eligible,
-    'youtubeCollection.blocked': { $ne: true },
+    ...(accountId ? { _id: accountId } : {}),
     'youtubeCollection.verificationRequested': { $ne: false },
     $and: [
+      { $or: [{ 'youtubeCollection.blocked': { $ne: true } },
+        { 'youtubeCollection.code': { $in: LEGACY_BLOCKED }, 'youtubeCollection.failures': null }] },
       { $or: [{ 'youtubeCollection.nextAt': null }, { 'youtubeCollection.nextAt': { $lte: now } }] },
       { $or: [{ 'youtubeCollection.leaseUntil': null }, { 'youtubeCollection.leaseUntil': { $lte: now } }] },
     ],
-  }, { $set: {
+  };
+  const claim = (filter) => Account.findOneAndUpdate(filter, { $set: {
     'youtubeCollection.lease': lease,
-    'youtubeCollection.leaseUntil': new Date(Date.now() + 120000),
+    'youtubeCollection.leaseUntil': new Date(Date.now() + LEASE_MS),
+    'youtubeCollection.blocked': false,
   } }, { new: true, sort: { 'youtubeCollection.lastStepAt': 1, _id: 1 } }).select('+youtubeChannelFingerprint').lean();
+  // Accounts waiting for identity verification go before historical collection.
+  return await claim({ ...query, 'youtubeCollection.verificationCompletedAt': null, 'youtubeCollection.completedAt': null })
+    || claim(query);
+}
+
+async function advanceYouTubeCollection({ engine, now = new Date(), accountId = null }) {
+  if (!engine?.youtubePublicCollection) return { code: 'youtube_collection_disabled' };
+  const lease = randomUUID();
+  const account = await claimAccount(lease, now, accountId);
   if (!account) return { code: 'no_youtube_work' };
   const owned = { ...eligible, _id: account._id, 'youtubeCollection.lease': lease };
   const state = account.youtubeCollection || {};
@@ -66,6 +97,17 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
   const defer = (code, minutes = 15, extra = {}) => checkpoint({
     code, status: 'blocked', nextAt: new Date(now.getTime() + minutes * 60000), ...extra,
   });
+  // Every failure takes a new execution key, so a rejected or stale result is never replayed forever.
+  const fail = async (code, stage = 'provider') => {
+    const failures = (state.failures || 0) + 1;
+    const blocked = NEEDS_ADMINISTRATOR.has(code) || (!QUOTA.has(code) && failures >= MAX_FAILURES);
+    const minutes = RETRY_MINUTES[Math.min(failures, RETRY_MINUTES.length) - 1];
+    await checkpoint({
+      code, status: 'blocked', failureStage: stage, failures, blocked, retry: (state.retry || 0) + 1,
+      nextAt: blocked ? null : new Date(now.getTime() + (QUOTA.has(code) ? Math.max(minutes, 60) : minutes) * 60000),
+    });
+    return { code };
+  };
   try {
     const [creator, policy] = await Promise.all([
       Creator.exists({ _id: account.creatorId, status: 'active' }),
@@ -92,21 +134,22 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       const saved = await checkpoint(start);
       if (!saved.matchedCount) return { code: 'account_unavailable' };
     }
+    await releaseInterrupted(account._id, now);
     const { execution, code } = await runExecution(engine, account, state);
     if (!execution) {
       if (code === 'youtube_invalid_page_token' && (state.restarts || 0) < 2) {
         await defer(code, 5, { cycle: randomUUID(), pageToken: null, page: 0, retry: 0, unavailableVideos: 0, restarts: (state.restarts || 0) + 1 });
         return { code };
       }
-      const retry = ['quota_exhausted', 'rate_limited', 'temporary_provider_failure'].includes(code);
-      const ambiguous = ['ambiguous_submission', 'timed_out'].includes(code);
-      const verificationFailed = state.phase === 'profile' && !retry && !ambiguous
-        && !['queued', 'submitting', 'submitted', 'running'].includes(code);
-      await defer(code, code === 'quota_exhausted' ? 60 : 15, {
-        ...(retry ? { retry: (state.retry || 0) + 1 } : {}),
-        ...(ambiguous || verificationFailed || code === 'youtube_invalid_page_token' ? { blocked: true } : {}),
-      });
-      return { code };
+      if (code === 'youtube_invalid_page_token') {
+        await defer(code, 5, { blocked: true });
+        return { code };
+      }
+      if (IN_FLIGHT.has(code)) {
+        await defer(code, 1);
+        return { code };
+      }
+      return await fail(code);
     }
     if (state.phase === 'profile') {
       const profile = execution.result?.profile;
@@ -115,8 +158,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       if (!/^UC[A-Za-z0-9_-]{22}$/.test(id || '') || !/^UU[A-Za-z0-9_-]{22}$/.test(playlist || '')
         || (account.platformAccountId && account.platformAccountId !== id)
         || (account.youtubeChannelFingerprint && account.youtubeChannelFingerprint !== fingerprintYouTubeId(id))) {
-        await defer('youtube_channel_unavailable', 60, { blocked: true });
-        return { code: 'youtube_channel_unavailable' };
+        return await fail('youtube_channel_unavailable');
       }
       const verified = await checkpoint({}, {
         identityStatus: 'verified', platformAccountId: id, onboardingStage: 'active',
@@ -128,11 +170,12 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       if (!verified.matchedCount) return { code: 'account_unavailable' };
       const ingestion = await ingestExecution(execution._id);
       if (!ingestion.ok) {
-        await defer(ingestion.code || 'youtube_profile_ingestion_failed');
+        await fail(ingestion.code || 'youtube_profile_ingestion_failed', 'persistence');
         return { code: 'youtube_profile_ingestion_failed' };
       }
       await checkpoint({
         phase: 'uploads', uploadsPlaylistId: playlist, status: 'processing', code: null, nextAt: now,
+        failures: 0, failureStage: null, retry: 0,
         verificationCompletedAt: state.verificationCompletedAt || now,
       }, { youtubeMetadataRedactedAt: null });
       return { code: 'youtube_verified' };
@@ -142,7 +185,7 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
     if ((result.content || []).length) {
       const ingestion = await ingestExecution(execution._id);
       if (!ingestion.ok) {
-        await defer(ingestion.code || 'youtube_video_ingestion_failed');
+        await fail(ingestion.code || 'youtube_video_ingestion_failed', 'persistence');
         return { code: 'youtube_video_ingestion_failed' };
       }
     }
@@ -158,20 +201,19 @@ async function advanceYouTubeCollection({ engine, now = new Date() }) {
       return { code: 'youtube_pagination_limit' };
     }
     if (next) {
-      await checkpoint({ pageToken: next, currentHeadVideoId, unavailableVideos, officialCategoriesCollected, page: state.page + 1, retry: 0, pagesCollected: (state.pagesCollected || 0) + 1, nextAt: now, status: 'processing', code: null });
+      await checkpoint({ pageToken: next, currentHeadVideoId, unavailableVideos, officialCategoriesCollected, page: state.page + 1, retry: 0, failures: 0, failureStage: null, pagesCollected: (state.pagesCollected || 0) + 1, nextAt: now, status: 'processing', code: null });
     } else {
       await checkpoint({
         phase: 'complete', officialCategoriesCollected, pagesCollected: (state.pagesCollected || 0) + 1, status: unavailableVideos ? 'partial' : 'completed', completedAt: now, pageToken: null, unavailableVideos,
         headVideoId: currentHeadVideoId,
         ...(!reachedPreviousHead ? { lastFullAt: now } : {}),
-        nextAt: nextWindowOpen(new Date(now.getTime() + 1)).open, code: null,
+        nextAt: nextWindowOpen(new Date(now.getTime() + 1)).open, code: null, failures: 0, failureStage: null, retry: 0,
       });
     }
     return { code: next ? 'youtube_page_collected' : 'youtube_collection_completed' };
   } catch (error) {
     const code = error.code === 11000 ? 'duplicate_youtube_channel' : 'youtube_collection_failed';
-    await defer(code, 30, { blocked: error.code === 11000 });
-    return { code };
+    return await fail(code, 'persistence');
   } finally {
     await Account.updateOne({ _id: account._id, 'youtubeCollection.lease': lease }, {
       $set: { 'youtubeCollection.lastStepAt': now },

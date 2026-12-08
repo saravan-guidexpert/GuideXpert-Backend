@@ -7,16 +7,21 @@ const {
 } = require('../../../feasibility/youtube/normalize');
 const { publicField, stringId } = require('./contract');
 
+// YouTube returns "" for a channel or video with no description. That is an absent value, not a present one.
+function text(metric) {
+  return publicField(typeof metric?.value === 'string' && !metric.value.trim() ? null : metric);
+}
+
 function toChannel(record, source) {
   return {
     platform: 'youtube',
     provider: record.provider,
     platformAccountId: stringId(record.sourceId),
-    displayName: publicField(record.title),
-    handle: publicField(record.handle),
+    displayName: text(record.title),
+    handle: text(record.handle),
     profileUrl: publicField(record.sourceUrl),
     avatarUrl: publicField(record.thumbnailUrl),
-    description: publicField(record.description),
+    description: text(record.description),
     followerCount: { value: null, availability: 'unsupported' },
     subscriberCount: publicField(record.subscriberCount),
     followingCount: { value: null, availability: 'unsupported' },
@@ -43,8 +48,8 @@ function toVideo(record, source) {
     platformAccountId: stringId(record.channelId),
     contentUrl: publicField(record.sourceUrl),
     contentType: publicField(record.shorts),
-    title: publicField(record.title),
-    caption: publicField(record.description),
+    title: text(record.title),
+    caption: text(record.description),
     publishedAt: publicField(record.publishedAt),
     durationSeconds: publicField(record.durationSeconds),
     viewCount: publicField(record.viewCount),

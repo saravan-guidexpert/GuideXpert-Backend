@@ -194,6 +194,7 @@ async function readCreatorGenrePortfolio(input) {
   const filter = { creatorId: creator._id, status: 'active' };
   const { query } = normalized;
   if (query.platform) filter.platform = query.platform;
+  filter['verification.publicAccessibility'] = { $ne: 'restricted' };
   const accounts = await UgcCreatorAccount.find(filter).select('_id platform').lean();
   return { ok: true, genrePortfolio: await buildGenrePortfolio(accounts, query) };
 }

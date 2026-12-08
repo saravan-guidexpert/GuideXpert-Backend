@@ -25,7 +25,8 @@ function classifyYouTube(response) {
   }
   const classified = classifyApiError({
     status: response && response.status,
-    reason,
+    // An invalid key arrives as reason "badRequest"; only the message names the key.
+    reason: `${reason} ${response?.body?.error?.message || ''}`,
     message: response && response.body && response.body.error && response.body.error.message,
   });
   const codeByClass = {

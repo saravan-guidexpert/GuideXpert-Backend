@@ -205,14 +205,14 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.equal(classified.modelCalled, false);
     assert.notEqual(classified.primaryGenre, 'unclassified');
     const portfolioInput = { creatorId: creator.id, now };
-    const distribution = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
-    assert.equal(distribution.classified, 1);
-    assert.equal(distribution.youtubePerformanceRestricted, true);
-    assert.equal(distribution.views.contributingCount, 0);
+    // Stored AI rows never enter the portfolio: YouTube genres are the official categories.
+    const portfolio = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
+    assert.equal(portfolio.aiScope, false);
+    assert.equal(portfolio.classified, 0);
+    assert.equal(portfolio.views.sum, null);
+    assert.equal(portfolio.youtube.source, 'youtube');
+    assert.deepEqual(portfolio.youtube.categories, [{ label: 'Education', count: 2 }]);
     await Settings.updateOne({ key: 'global' }, { $addToSet: { 'youtubeApproval.useCases': 'custom_channel_scores_and_ratios' } });
-    const performance = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
-    assert.equal(performance.youtubePerformanceRestricted, false);
-    assert.ok(performance.performance.some((entry) => entry.views.contributingCount > 0));
     const review = await require('../services/ugc/classification/review').reviewClassification({
       classificationId: classified._id, reviewerId: String(adminId), action: 'approve', now: now(),
     });

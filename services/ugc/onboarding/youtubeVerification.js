@@ -13,8 +13,37 @@ const { readYouTubeGenreCapabilities, readRecordedYouTubeApproval } = require('.
 const { admitClassification } = require('../classification/budget');
 const { readClassificationSummary } = require('../classification/accountSummary');
 
-const retryableFailure = new Set(['youtube_channel_unavailable', 'account_not_found']);
-const uncertain = new Set(['ambiguous_submission', 'timed_out']);
+const QUOTA = new Set(['quota_exhausted', 'rate_limited']);
+
+// What the administrator sees for each stored failure. Provider messages are never passed through.
+const FAILURES = {
+  youtube_channel_unavailable: ['Channel not found', 'YouTube returned no public channel for this URL or handle. Check it, then retry.'],
+  account_not_found: ['Channel not found', 'YouTube returned no public channel for this URL or handle. Check it, then retry.'],
+  invalid_api_key: ['Invalid API credentials', 'The server YouTube API key was rejected. An administrator must correct it, then retry.'],
+  authorization_failure: ['Administrator action required', 'The YouTube Data API is disabled or restricted for the server key.'],
+  invalid_configuration: ['Administrator action required', 'The server YouTube configuration is incomplete.'],
+  duplicate_youtube_channel: ['Administrator action required', 'This channel is already registered on another account.'],
+  quota_exhausted: ['Quota exhausted', 'The YouTube API quota is used up for now.'],
+  rate_limited: ['Quota exhausted', 'YouTube is limiting requests for now.'],
+  temporary_provider_failure: ['Temporary provider failure', 'YouTube did not answer in time.'],
+  ambiguous_submission: ['Temporary provider failure', 'YouTube did not answer in time.'],
+  timed_out: ['Temporary provider failure', 'YouTube did not answer in time.'],
+  invocation_budget: ['Temporary provider failure', 'The check ran out of time.'],
+};
+
+function failureView(state) {
+  if (!state.code || ['account_paused', 'automatic_sync_disabled'].includes(state.code)) return null;
+  const [title, message] = state.failureStage === 'persistence' && !FAILURES[state.code]
+    ? ['Database persistence failed', 'The channel was found but could not be saved.']
+    : FAILURES[state.code] || ['YouTube API unavailable', 'YouTube returned a response that could not be used.'];
+  const nextRetryAt = !state.blocked && state.nextAt ? new Date(state.nextAt).toISOString() : null;
+  return { title, message: `${message} ${nextRetryAt ? 'Recovery is scheduled.' : 'Administrator action is required.'}`, nextRetryAt };
+}
+
+// A quota or rate limit wait is respected even when someone clicks again.
+function waitingOnQuota(state, now) {
+  return QUOTA.has(state.code) && state.nextAt && new Date(state.nextAt) > now;
+}
 
 function isVerified(account) {
   const state = account.youtubeCollection || {};
@@ -32,42 +61,53 @@ function verificationStatus(account, now) {
 }
 
 function canRetry(account, now) {
-  return verificationStatus(account, now) === 'failed'
-    && retryableFailure.has(account.youtubeCollection?.code);
+  const state = account.youtubeCollection || {};
+  return ['failed', 'queued'].includes(verificationStatus(account, now))
+    && Boolean(state.code) && !waitingOnQuota(state, now);
 }
 
-async function requestYouTubeVerification(actorId, id, now = new Date()) {
+async function requestYouTubeVerification(actorId, id, now = new Date(), { createEngine } = {}) {
   if (!isValidObjectId(id)) return null;
   const account = await Account.findOne({ _id: id, platform: 'youtube' }).lean();
   if (!account) return null;
   const unavailable = { ok: false, code: 'account_unavailable', message: 'This YouTube account is unavailable.' };
   if (account.status !== 'active' || account.deletionStatus || account.onboardingStage === 'archived'
     || !(await Creator.exists({ _id: account.creatorId, status: 'active' }))) return unavailable;
-  const result = (row) => ({ ok: true, stage: verificationStatus(row, now), providerRequests: 0 });
   const state = account.youtubeCollection || {};
-  const retry = canRetry(account, now);
-  if (state.blocked && !retry && !isVerified(account)) {
-    return { ok: false, code: 'verification_retry_unavailable', message: 'Review the existing verification attempt before retrying.' };
-  }
-  if (state.verificationRequested !== false && !retry) return result(account);
+  const result = (row, providerRequests = 0) => ({
+    ok: true, stage: verificationStatus(row, now), providerRequests, failure: failureView(row.youtubeCollection || {}),
+  });
+  const verified = isVerified(account);
+  const leased = state.leaseUntil && new Date(state.leaseUntil) > now;
+  // Duplicate clicks, finished accounts and quota waits change nothing.
+  if (leased || waitingOnQuota(state, now) || (verified && !state.blocked)) return result(account);
   const saved = await withAccountWrite(id, async (session) => {
     if (!(await Creator.exists({ _id: account.creatorId, status: 'active' }).session(session))) return null;
     return Account.findOneAndUpdate({
       _id: id, platform: 'youtube', status: 'active', deletionStatus: null,
       onboardingStage: { $ne: 'archived' },
       $or: [{ 'youtubeCollection.leaseUntil': null }, { 'youtubeCollection.leaseUntil': { $lte: now } }],
-      ...(retry ? { 'youtubeCollection.blocked': true, 'youtubeCollection.code': state.code }
-        : { 'youtubeCollection.verificationRequested': false }),
     }, {
       $set: {
         updatedBy: actorId, 'youtubeCollection.verificationRequested': true, 'youtubeCollection.nextAt': now,
-        ...(retry ? { 'youtubeCollection.blocked': false, 'youtubeCollection.code': null,
-          'youtubeCollection.cycle': null, 'youtubeCollection.status': 'queued' } : {}),
+        'youtubeCollection.blocked': false, 'youtubeCollection.failures': 0, 'youtubeCollection.code': null,
+        'youtubeCollection.status': 'queued',
+        // A failed attempt is never replayed. Verification starts a new cycle; collection keeps its page.
+        ...(state.code ? (verified ? { 'youtubeCollection.retry': (state.retry || 0) + 1 }
+          : { 'youtubeCollection.cycle': null }) : {}),
       },
     }, { new: true, session }).lean();
   });
-  const current = saved || await Account.findOne({ _id: id, platform: 'youtube', status: 'active', deletionStatus: null }).lean();
-  return current ? result(current) : unavailable;
+  let providerRequests = 0;
+  const engine = saved && !verified ? await createEngine?.() : null;
+  if (engine?.youtubePublicCollection) {
+    // The same durable step the dispatcher runs, awaited here. If it is cut short, the dispatcher resumes it.
+    const { advanceYouTubeCollection } = require('./youtubeWorkflow');
+    const step = await advanceYouTubeCollection({ engine, now, accountId: saved._id });
+    if (step.code !== 'no_youtube_work') providerRequests = 1;
+  }
+  const current = await Account.findOne({ _id: id, platform: 'youtube', status: 'active', deletionStatus: null }).lean();
+  return current ? result(current, providerRequests) : unavailable;
 }
 
 async function readYouTubeOnboardingStatus(account, now = new Date()) {
@@ -94,7 +134,6 @@ async function readYouTubeOnboardingStatus(account, now = new Date()) {
     blockers.push('YouTube collection is waiting for production activation.');
   }
   if (automatic === 'paused') blockers.push('Synchronization is paused for this account.');
-  if (operation === 'failed' && uncertain.has(state.code)) blockers.push('The provider outcome is unknown. This verification will not be submitted again automatically.');
   const result = {
     ok: true, providerRequests: 0,
     account: { id: String(account._id), creatorId: String(account.creatorId), platform: 'youtube',
@@ -107,7 +146,7 @@ async function readYouTubeOnboardingStatus(account, now = new Date()) {
       canonicalProfileUrl: currentIdentity ? `https://www.youtube.com/channel/${account.platformAccountId}` : null,
       biography: currentIdentity ? account.verification?.biography || null : null,
     },
-    operation: { status: operation, retryable: canRetry(account, now), code: state.code || null },
+    operation: { status: operation, retryable: canRetry(account, now), code: state.code || null, ...(verified ? {} : failureView(state)) },
     blockers,
   };
   if (!verified) return result;

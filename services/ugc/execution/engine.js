@@ -623,8 +623,9 @@ function createExecutionEngine(options = {}) {
         error: { code: 'invocation_budget', message: 'The local invocation budget ended before the next provider request. That request was not sent.' },
       };
     }
+    // Only YouTube reads use this. A GET starts no run and no charge, so a timeout is safe to repeat.
     if (bounded.timedOut) {
-      return { nextStatus: 'ambiguous_submission', error: { code: 'ambiguous_submission', message: timeoutMessage } };
+      return { nextStatus: 'failed', error: { code: 'temporary_provider_failure', message: timeoutMessage } };
     }
     return { nextStatus: 'failed', error: sanitizeError(bounded.error, secrets) };
   }
@@ -682,7 +683,7 @@ function createExecutionEngine(options = {}) {
           maxResults: execution.request.maxResults || 5,
         }), startedAt);
         if (!bounded.ok) {
-          const stop = boundedStop(bounded, 'The YouTube request exceeded the local time limit. Quota consumption is unknown and it was not retried.');
+          const stop = boundedStop(bounded, 'The YouTube request exceeded the local time limit. Quota consumption is unknown. The read can be repeated safely.');
           return commitOutcome(bounded.execution || owned, {
             nextStatus: stop.nextStatus,
             actualUsd: null,
@@ -703,7 +704,7 @@ function createExecutionEngine(options = {}) {
       }
       const channelCall = await runBounded(owned, () => adapters.youtube.resolveAccount(execution.request.profileUrl), startedAt);
       if (!channelCall.ok) {
-        const stop = boundedStop(channelCall, 'The YouTube request exceeded the local time limit. Quota consumption is unknown and it was not retried.');
+        const stop = boundedStop(channelCall, 'The YouTube request exceeded the local time limit. Quota consumption is unknown. The read can be repeated safely.');
         return commitOutcome(channelCall.execution || owned, {
           nextStatus: stop.nextStatus,
           actualUsd: null,
@@ -729,7 +730,7 @@ function createExecutionEngine(options = {}) {
         maxResults: execution.request.maxResults || 5,
       }), startedAt);
       if (!pageCall.ok) {
-        const stop = boundedStop(pageCall, 'The uploads request exceeded the local time limit. The remaining quota is unknown and it was not retried.');
+        const stop = boundedStop(pageCall, 'The uploads request exceeded the local time limit. The remaining quota is unknown. The read can be repeated safely.');
         return commitOutcome(current, {
           nextStatus: stop.nextStatus,
           actualUsd: null,

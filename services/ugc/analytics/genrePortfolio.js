@@ -5,16 +5,25 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const { readGenreAnalytics } = require('../classification/analytics');
 const { genreById } = require('../classification/taxonomy');
-const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
+const { isExpired } = require('../policy/retention');
 const { summarize } = require('./metrics');
 const { associationFilter, inContentScope, latestSnapshots, outsideYouTubeRetention } = require('./load');
+
+const UNCATEGORIZED = 'Uncategorized';
+
+function officialLabel(category, now) {
+  return category?.source === 'youtube' && category.label && !isExpired(category.retrievedAt, now, 'metadata')
+    ? category.label : UNCATEGORIZED;
+}
 
 async function buildGenrePortfolio(accounts, query) {
   const items = [];
   const seen = new Set();
   const youtubeAccounts = new Set(accounts.filter((account) => account.platform === 'youtube').map((account) => String(account._id)));
-  const capabilities = youtubeAccounts.size ? await readYouTubeGenreCapabilities() : {};
-  const restricted = !capabilities.performance && youtubeAccounts.size > 0;
+  // YouTube genres are the official video categories. They are tallied apart from
+  // the AI portfolio and never combined with performance metrics.
+  const categories = new Map();
+  let youtubeCollected = 0;
   const associations = UgcContentAssociation.find(associationFilter(accounts, query))
     .select('accountId contentId publishedAt').lean().cursor();
 
@@ -25,7 +34,7 @@ async function buildGenrePortfolio(accounts, query) {
     const ids = [...byId.values()].map((row) => row.contentId);
     if (!ids.length) return;
     const [contents, snapshots, classifications] = await Promise.all([
-      UgcContent.find({ _id: { $in: ids } }).select('contentType contentTypeAvailability publishedAt lastObservedAt').lean(),
+      UgcContent.find({ _id: { $in: ids } }).select('contentType contentTypeAvailability publishedAt lastObservedAt officialCategory').lean(),
       latestSnapshots(ids, query.observedAt),
       UgcContentClassification.find({ contentId: { $in: ids }, active: true })
         .select('contentId active primaryGenre status reviewStatus').lean(),
@@ -38,13 +47,16 @@ async function buildGenrePortfolio(accounts, query) {
       const snapshot = snapshots.get(contentId) || null;
       const youtube = youtubeAccounts.has(String(association.accountId));
       if (youtube && outsideYouTubeRetention(content, snapshot, query)) continue;
+      // The content library lists a YouTube video only while it has a retained observation.
+      if (youtube && !snapshot) continue;
       seen.add(contentId);
-      items.push({
-        contentId,
-        publishedAt: association.publishedAt,
-        snapshot: youtube && restricted ? null : snapshot,
-        classification: youtube && !capabilities.classification ? null : byContent.get(contentId),
-      });
+      if (youtube) {
+        const label = officialLabel(content.officialCategory, query.now);
+        categories.set(label, (categories.get(label) || 0) + 1);
+        youtubeCollected += 1;
+        continue;
+      }
+      items.push({ contentId, publishedAt: association.publishedAt, snapshot, classification: byContent.get(contentId) });
     }
   }, { batchSize: 250 });
 
@@ -54,8 +66,13 @@ async function buildGenrePortfolio(accounts, query) {
     classified: report.coverage.classified,
     minimumNicheSample: report.dominant.minimumSample,
     views: summarize(items.map(({ snapshot }) => snapshot?.viewCount)),
-    youtubePerformanceRestricted: restricted,
-    youtubeCategorizationRestricted: youtubeAccounts.size > 0 && !capabilities.classification,
+    aiScope: accounts.some((account) => account.platform !== 'youtube'),
+    youtube: youtubeAccounts.size ? {
+      source: 'youtube',
+      collected: youtubeCollected,
+      categories: [...categories].map(([label, count]) => ({ label, count }))
+        .sort((left, right) => (left.label === UNCATEGORIZED) - (right.label === UNCATEGORIZED) || left.label.localeCompare(right.label)),
+    } : null,
     distribution: report.primaryDistribution.map((row) => ({
       ...row,
       name: genreById(row.genre)?.name || row.genre,

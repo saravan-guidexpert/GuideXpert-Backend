@@ -439,14 +439,14 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
       return result.genrePortfolio;
     };
     const report = await read();
-    assert.equal(report.collected, 5);
-    assert.equal(report.classified, 4);
+    assert.equal(report.collected, 4);
+    assert.equal(report.classified, 3);
+    assert.deepEqual(report.youtube, { source: 'youtube', collected: 1, categories: [{ label: 'Uncategorized', count: 1 }] });
     assert.equal(report.views.sum, 45);
     assert.equal(report.views.contributingCount, 3);
-    assert.equal(report.youtubePerformanceRestricted, true);
     assert.deepEqual(report.distribution.map(({ genre, count, percentage }) => [genre, count, percentage]), [
-      ['education_learning', 2, 50],
-      ['lifestyle', 2, 50],
+      ['education_learning', 2, (2 / 3) * 100],
+      ['lifestyle', 1, (1 / 3) * 100],
     ]);
     const groups = Object.fromEntries(report.performance.map((row) => [row.genre, row]));
     assert.equal(groups.education_learning.views.average, 40);
@@ -458,7 +458,7 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal((await read({ platform: 'youtube' })).views.sum, null);
     assert.equal((await read({ platform: 'instagram', format: 'image', ownership: 'collaborator' })).collected, 1);
     assert.equal((await read({ publishedFrom: '2026-11-30T00:00:00Z' })).collected, 0);
-    assert.equal((await read({ publishedFrom: '2026-11-29T18:30:00Z', publishedTo: '2026-11-30T18:29:59.999Z' })).collected, 5);
+    assert.equal((await read({ publishedFrom: '2026-11-29T18:30:00Z', publishedTo: '2026-11-30T18:29:59.999Z' })).collected, 4);
   });
 
   test('bounds pages, labels observed posting activity, and rejects an archived account', async () => {
