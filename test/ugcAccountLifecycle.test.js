@@ -343,7 +343,7 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     assert.equal(await UgcHistoricalCollection.countDocuments({ accountId: account._id }), 0);
   });
 
-  test('requires Super Admin preview and password reauthentication', async () => {
+  test('requires Super Admin preview and rejects unauthorized or invalid confirmation tokens', async () => {
     const owner = await makeCreator('Protected Account');
     const account = await makeAccount(owner, 'instagram', 'protected');
     const denied = await request('/api/admin/ugc/account-lifecycle/preview', {
@@ -359,15 +359,20 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     });
     assert.equal(previewResponse.status, 200);
     const preview = previewResponse.body.preview;
-    const deniedPassword = await request('/api/admin/ugc/account-lifecycle/confirm', {
-      token: tokenFor(superAdmin), method: 'POST', body: {
+    const deniedOperator = await request('/api/admin/ugc/account-lifecycle/confirm', {
+      token: tokenFor(admin), method: 'POST', body: {
         accountId: preview.accountId,
         confirmationKey: preview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'wrong-password',
       },
     });
-    assert.equal(deniedPassword.status, 401);
+    assert.equal(deniedOperator.status, 403);
+    const missingToken = await request('/api/admin/ugc/account-lifecycle/confirm', {
+      token: tokenFor(superAdmin), method: 'POST', body: {
+        accountId: preview.accountId,
+        confirmationKey: 'short',
+      },
+    });
+    assert.equal(missingToken.status, 400);
     assert.equal(await UgcAccountDeletion.countDocuments({}), 0);
   });
 
@@ -443,8 +448,6 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       token: tokenFor(superAdmin), method: 'POST', body: {
         accountId: firstPreview.accountId,
         confirmationKey: firstPreview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'test-password',
       },
     });
     assert.equal(stale.status, 409);
@@ -459,8 +462,6 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       token: tokenFor(superAdmin), method: 'POST', body: {
         accountId: freshPreview.accountId,
         confirmationKey: freshPreview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'test-password',
       },
     });
     assert.equal(confirmed.status, 202);
@@ -509,8 +510,6 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       token: tokenFor(superAdmin), method: 'POST', body: {
         accountId: freshPreview.accountId,
         confirmationKey: freshPreview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'test-password',
       },
     });
     assert.equal(duplicate.status, 202);
@@ -532,8 +531,6 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       token: tokenFor(superAdmin), method: 'POST', body: {
         accountId: preview.accountId,
         confirmationKey: preview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'test-password',
       },
     });
     assert.equal(confirmed.status, 202);
@@ -577,8 +574,6 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
       token: tokenFor(superAdmin), method: 'POST', body: {
         accountId: preview.accountId,
         confirmationKey: preview.confirmationKey,
-        typeToConfirm: 'DELETE',
-        password: 'test-password',
       },
     });
     assert.equal(confirmed.status, 202);
@@ -664,7 +659,7 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
   function confirm(preview, adminUser = superAdmin, accountId = preview.accountId) {
     return request('/api/admin/ugc/account-lifecycle/confirm', {
       token: tokenFor(adminUser), method: 'POST', body: {
-        accountId, confirmationKey: preview.confirmationKey, typeToConfirm: 'DELETE', password: 'test-password',
+        accountId, confirmationKey: preview.confirmationKey,
       },
     });
   }
