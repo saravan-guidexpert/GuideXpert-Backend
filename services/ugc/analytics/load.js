@@ -96,6 +96,7 @@ async function loadItems(accounts, query) {
   const contentById = new Map(contentRows.map((row) => [String(row._id), row]));
   const cutoff = new Date(query.observedAt);
   const items = [];
+  const scoped = [];
   const matchedCountByAccount = {};
   const excludedWithoutObservationByAccount = {};
   let matchedCount = 0;
@@ -119,6 +120,10 @@ async function loadItems(accounts, query) {
       }
       snapshots = snapshots.filter((row) => !isExpired(row.observedAt, query.now, 'statistic', query.capabilities));
     }
+    // Keep every filtered association, including posts with no metric observation.
+    // Genre classification coverage must describe the whole collected sample, while
+    // performance deliberately stays missing for posts without observations.
+    scoped.push({ content, association, snapshot });
     if (!snapshot) {
       excludedWithoutObservation += 1;
       excludedWithoutObservationByAccount[accountKey] = (excludedWithoutObservationByAccount[accountKey] || 0) + 1;
@@ -129,7 +134,15 @@ async function loadItems(accounts, query) {
   // Stored thumbnails come from the persisted provider execution. Read only.
   const thumbnails = await loadThumbnails(items.map((item) => item.content), query.now || new Date());
   for (const item of items) item.thumbnail = thumbnails.get(String(item.content._id)) || null;
-  return { items, truncated, matchedCount, matchedCountByAccount, excludedWithoutObservation, excludedWithoutObservationByAccount };
+  return {
+    items,
+    scoped,
+    truncated,
+    matchedCount,
+    matchedCountByAccount,
+    excludedWithoutObservation,
+    excludedWithoutObservationByAccount,
+  };
 }
 
 async function loadBundle(accounts, creator, query) {
