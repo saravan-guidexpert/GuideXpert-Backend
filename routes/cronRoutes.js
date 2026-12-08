@@ -520,12 +520,24 @@ async function ugcDispatch(req, res) {
   }
 }
 
+async function ugcYouTubeGenres(req, res) {
+  try {
+    const { handleYouTubeGenreRequest } = require('../services/ugc/sync/scheduledHttp');
+    const result = await handleYouTubeGenreRequest({ env: process.env });
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return failCron(res, error, '[Cron] ugc-youtube-genres:');
+  }
+}
+
 // External cron-job.org may use UGC_EXTERNAL_CRON_SECRET on GET only (Bearer).
 // POST and all other cron routes remain shared CRON_SECRET / GUIDEXPERT_CRON_SECRET.
 router.get('/ugc-schedule', verifyUgcScheduleCronAccess, ugcSchedule);
 router.post('/ugc-schedule', verifyCronSecret, ugcSchedule);
 router.get('/ugc-dispatch', verifyCronSecret, ugcDispatch);
 router.post('/ugc-dispatch', verifyCronSecret, ugcDispatch);
+router.get('/ugc-youtube-genres', verifyCronSecret, ugcYouTubeGenres);
+router.post('/ugc-youtube-genres', verifyCronSecret, ugcYouTubeGenres);
 
 // Read-only auth probe for external UGC scheduling. No schedule/dispatch side effects.
 router.get('/ugc-external-auth', verifyUgcExternalCronBearer, (req, res) => {

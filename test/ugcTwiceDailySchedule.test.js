@@ -246,7 +246,7 @@ describe('twice-daily Instagram scheduling', { timeout: 180000, concurrency: 1 }
     const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, '../vercel.json'), 'utf8'));
     const ugcCrons = (vercel.crons || []).filter((cron) => String(cron.path).includes('ugc-'));
     for (const cron of ugcCrons) {
-      assert.match(String(cron.path), /^\/api\/cron\/ugc-(schedule|dispatch)$/);
+      assert.match(String(cron.path), /^\/api\/cron\/ugc-(schedule|dispatch|youtube-genres)$/);
     }
   });
 

@@ -108,6 +108,38 @@ async function createInteractiveYouTubeEngine(input = {}) {
   }
 }
 
+// YouTube genre classification has its own invocation, so slow collection cannot skip it and it takes
+// nothing from the Instagram classification slot. It classifies one video at a time until its time is used.
+async function handleYouTubeGenreRequest(input = {}) {
+  const env = input.env || process.env;
+  const inactive = activationCode('dispatch', env);
+  if (inactive) return disabled(inactive);
+  const mode = decideScheduledMode(env, ugcIdentity(input));
+  if (!mode.ok) return disabled(mode.code);
+  const automation = await readAutomation(input, env);
+  if (!automation.classification.ok) return skipped(automation.classification.code);
+  const { runYouTubeClassification } = require('../classification/youtubeQueue');
+  const started = Date.now();
+  const budgetMs = Number.isFinite(input.budgetMs) ? input.budgetMs : 30000;
+  let processed = 0;
+  let queued = 0;
+  let code = null;
+  do {
+    const remaining = budgetMs - (Date.now() - started);
+    const step = await runYouTubeClassification({
+      env, now: input.now || new Date(), provider: input.provider || (mode.mode === 'simulation' ? 'mock' : undefined),
+      // One step never runs past the invocation budget (the cron function limit is 60 s).
+      deadlineMs: Math.max(3000, Math.min(15000, remaining)),
+    });
+    processed += step.processed;
+    queued += step.queued;
+    // A rate limit, missing approval or unavailable provider ends this run. The queue keeps its place.
+    code = step.code || (step.results || []).find((row) => row?.ok === false)?.code || null;
+    if (!step.processed || code) break;
+  } while (Date.now() - started < budgetMs);
+  return { status: 200, body: { success: true, code: code || (processed ? 'classified' : 'no_work'), processed, queued } };
+}
+
 async function handleScheduleRequest(input = {}) {
   const env = input.env || process.env;
   const inactive = activationCode('schedule', env);
@@ -280,19 +312,6 @@ async function runDispatchRequest(input = {}) {
       historical = { ok: true, code: 'invocation_budget', processed: 0, results: [] };
     }
   }
-  let youtubeGenre = null;
-  // Approved YouTube work runs on every dispatch (no alternating slots) in a bounded batch sized to the time left
-  // in this invocation. Instagram classification and the historical multimedia path keep their own slots below.
-  if (automation.classification.ok && functionRemaining() > 12000
-    && env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true') {
-    try {
-      const { runYouTubeClassification } = require('../classification/youtubeQueue');
-      const result = await runYouTubeClassification({ env, now, deadlineMs: Math.min(15000, functionRemaining() - 8000) });
-      youtubeGenre = { queued: result.queued, processed: result.processed, code: result.code };
-    } catch {
-      youtubeGenre = { code: 'youtube_genre_failed' };
-    }
-  }
   let historicalUpgrade = null;
   const multimediaEnabled = classificationEnabled() && mediaDownloadEnabled() && automation.any.ok;
   if (functionRemaining() > 8000 && multimediaEnabled) {
@@ -369,7 +388,6 @@ async function runDispatchRequest(input = {}) {
       providerRequests: 0,
       accountDeletions,
       youtubeCollection,
-      youtubeGenre,
       retention,
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
@@ -435,4 +453,5 @@ module.exports = {
   handleScheduleRequest,
   handleDispatchRequest,
   createInteractiveYouTubeEngine,
+  handleYouTubeGenreRequest,
 };

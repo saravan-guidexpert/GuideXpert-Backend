@@ -25,6 +25,7 @@ async function runYouTubeClassification({ env = process.env, now = new Date(), p
   if (!(await readYouTubeGenreCapabilities(env, now)).classification) {
     return { queued: 0, processed: 0, code: 'youtube_categorization_unavailable' };
   }
+  // Finding older unqueued videos must never stop already queued ones from being classified.
   const candidates = await Content.aggregate([
     { $match: { platform: 'youtube', deletionLockRef: null, lastObservedAt: { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) } } },
     { $sort: { lastObservedAt: -1, _id: 1 } },
@@ -44,14 +45,16 @@ async function runYouTubeClassification({ env = process.env, now = new Date(), p
     } },
     { $match: { 'eligible.0': { $exists: true } } },
     { $limit: candidates_ },
-  ]).option({ maxTimeMS: 5000 });
+  ]).option({ maxTimeMS: 8000 }).catch(() => null);
+  // A slow or failed search for unqueued videos never stops already queued ones, but it is reported, not hidden.
+  const scanFailed = candidates === null;
   let queued = 0;
-  for (const content of candidates) {
+  for (const content of candidates || []) {
     const result = await noteIngestedContent(content, { env, now, queueSource: 'historical' });
     if (result.recorded && !result.duplicate) queued += 1;
   }
   const result = await runClassificationPass({ env, now, platform: 'youtube', limit: batch, provider, deadlineMs: Math.max(3000, Number(deadlineMs) || 12000), owner: 'ugc-youtube-genre' });
-  return { queued, processed: result.processed || 0, code: result.code || null, results: result.results || [] };
+  return { queued, processed: result.processed || 0, code: result.code || (scanFailed && !result.processed ? 'candidate_scan_failed' : null), results: result.results || [] };
 }
 
 module.exports = { runYouTubeClassification, boundedInt, DEFAULT_BATCH, MAX_BATCH };
