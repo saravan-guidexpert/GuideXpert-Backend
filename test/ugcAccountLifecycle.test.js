@@ -270,6 +270,47 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     await Promise.all(allModels.map((Model) => Model.deleteMany({})));
   });
 
+  test('hides deletion tombstones before directory search, counts, and pagination', async () => {
+    const creators = require('../services/ugc/creatorService');
+    const { listInfluencers, readOnboardingStatus } = require('../services/ugc/onboarding/registration');
+    const { readAnalyticsOverview, readAnalyticsDirectory } = require('../services/ugc/analytics/directory');
+    const { readSynchronizationHistory } = require('../services/ugc/operations/readiness');
+    const only = await makeCreator('Deleted only');
+    const mixed = await makeCreator('Mixed creator');
+    const archived = await makeCreator('Archived creator');
+    const keep = await makeAccount(mixed, 'youtube', 'UCkeep000000000000000001');
+    const restorable = await makeAccount(archived, 'instagram', 'restore_fixture', { status: 'archived' });
+    const states = ['requested', 'preparing', 'processing', 'blocked', 'failed', 'completed'];
+    for (const [index, state] of states.entries()) {
+      const row = await makeAccount(index === 0 ? mixed : only, index % 2 ? 'youtube' : 'instagram',
+        `gone_${index}`, { status: 'archived' });
+      await UgcCreatorAccount.updateOne({ _id: row._id }, { $set: { deletionStatus: state } });
+      assert.equal((await readOnboardingStatus(row.id)).ok, false);
+    }
+    for (const status of ['active', 'archived', 'all']) {
+      const listed = await creators.listCreators({ status, directory: 'true', limit: '1' });
+      assert.equal(listed.total, status === 'all' ? 2 : 1);
+      if (status === 'all') {
+        const second = await creators.listCreators({ status, directory: 'true', limit: '1', page: '2' });
+        assert.deepEqual(new Set([listed.creators[0].id, second.creators[0].id]), new Set([mixed.id, archived.id]));
+      }
+      const instagram = await listInfluencers({ status, limit: 1 });
+      assert.equal(instagram.total, status === 'active' ? 0 : 1);
+    }
+    assert.equal((await creators.listCreators({ status: 'all', directory: 'true', q: 'gone_0' })).total, 0);
+    assert.equal((await creators.listCreators({ status: 'active', directory: 'true', platform: 'instagram' })).total, 0);
+    assert.equal((await creators.listAccounts(mixed.id, {})).accounts[0].id, keep.id);
+    assert.equal((await creators.getCreator(only.id)).accounts.length, 0);
+    assert.equal((await readAnalyticsDirectory({})).total, 1);
+    const overview = await readAnalyticsOverview({});
+    assert.equal(overview.overview.activeCreators, 1);
+    assert.equal((await readSynchronizationHistory({})).history.length, 0);
+
+    await creators.restoreAccount(admin._id, archived.id, restorable.id);
+    assert.equal((await creators.listCreators({ status: 'active', directory: 'true' })).total, 2);
+    assert.equal((await creators.listCreators({ status: 'archived', directory: 'true' })).total, 0);
+  });
+
   test('lists Instagram and YouTube accounts with server-side search, sync filters, pagination, and real counts', async () => {
     const ada = await makeCreator('Ada Lovelace', 'Analytical Engines');
     const grace = await makeCreator('Grace Hopper', 'Compiler Lab');
@@ -466,6 +507,9 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     });
     assert.equal(confirmed.status, 202);
     assert.equal((await UgcCreatorAccount.findById(target._id)).deletionStatus, 'requested');
+    const operational = await require('../services/ugc/creatorService').listAccounts(String(target.creatorId), {});
+    assert.ok(operational.accounts.every((row) => row.id !== String(target._id)));
+
     assert.equal((await UgcCreatorAccount.findById(unrelatedYoutube._id)).status, 'active');
 
     let deletion = confirmed.body.deletion;

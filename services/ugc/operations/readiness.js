@@ -75,7 +75,7 @@ function youtubeStatisticExpired(account, snapshot, now) {
 }
 
 async function loadRows(filters, now = new Date()) {
-  const query = {};
+  const query = { deletionStatus: null };
   if (filters.platform) query.platform = filters.platform;
   if (filters.creatorId) query.creatorId = filters.creatorId;
   if (filters.accountId) query._id = filters.accountId;
@@ -231,6 +231,11 @@ async function readSynchronizationHistory(query) {
     if (filters.from) historyQuery.createdAt.$gte = filters.from;
     if (filters.to) historyQuery.createdAt.$lte = filters.to;
   }
+  const accountScope = { deletionStatus: null };
+  if (filters.accountId) accountScope._id = filters.accountId;
+  if (filters.creatorId) accountScope.creatorId = filters.creatorId;
+  if (filters.platform) accountScope.platform = filters.platform;
+  historyQuery.accountId = { $in: await UgcCreatorAccount.distinct('_id', accountScope) };
   const rows = await UgcSynchronization.find(historyQuery).sort({ createdAt: -1 }).limit(50).select('accountId creatorId platform status scope intent createdAt completedAt error').lean();
   return {
     ok: true,

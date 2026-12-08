@@ -114,7 +114,7 @@ function historyFor(snapshots) {
 
 async function loadAccount(accountId) {
   if (!objectId(accountId)) return failure('invalid_query', 'An account id is required.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
   const creator = await UgcCreator.findById(account.creatorId).lean();
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
@@ -367,7 +367,7 @@ async function readContentPerformance(input = {}) {
       .select('accountId relationship')
       .lean();
   if (!association) return failure('content_unavailable', 'The content is not available.');
-  const account = await UgcCreatorAccount.findById(association.accountId).select('platform status').lean();
+  const account = await UgcCreatorAccount.findOne({ _id: association.accountId, deletionStatus: null }).select('platform status').lean();
   if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
   if (account.platform === 'youtube' || content.platform === 'youtube') {
     return {
@@ -432,7 +432,7 @@ async function readCreatorPerformance(input = {}) {
   if (!objectId(input.creatorId)) return failure('invalid_query', 'A creator id is required.');
   const creator = await UgcCreator.findById(input.creatorId).lean();
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
-  const accounts = await UgcCreatorAccount.find({ creatorId: creator._id, status: 'active' })
+  const accounts = await UgcCreatorAccount.find({ creatorId: creator._id, status: 'active', deletionStatus: null })
     .sort({ platform: 1 })
     .limit(20)
     .select('platform handle status creatorId')

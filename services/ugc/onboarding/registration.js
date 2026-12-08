@@ -363,7 +363,7 @@ async function listInfluencers(query = {}) {
   if (query.tag && text(query.tag, 24) == null) return failure('invalid_request', 'That tag filter is not supported.');
   if (query.q && text(query.q, 80) == null) return failure('invalid_request', 'Search is not valid.');
   const now = new Date();
-  const mongoFilter = { platform: 'instagram' };
+  const mongoFilter = { platform: 'instagram', deletionStatus: null };
   const andClauses = [];
   if (query.status === 'active' || query.status === 'archived') {
     mongoFilter.status = query.status;
@@ -485,7 +485,7 @@ async function readOnboardingStatus(accountId) {
   const blocked = refuseProtected(accountId);
   if (blocked) return blocked;
   if (!mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (account?.platform === 'youtube') return require('./youtubeVerification').readYouTubeOnboardingStatus(account);
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
   const [creator, policy, synchronization, snapshots, historicalJob, classificationSummary] = await Promise.all([

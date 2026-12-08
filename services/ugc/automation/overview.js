@@ -67,7 +67,7 @@ async function syncSection(now) {
 }
 
 async function accountsSection(policies) {
-  const accounts = await UgcCreatorAccount.find({ platform: 'instagram', status: 'active' })
+  const accounts = await UgcCreatorAccount.find({ platform: 'instagram', status: 'active', deletionStatus: null })
     .select('creatorId handle identityStatus platformAccountId')
     .sort({ createdAt: -1 })
     .limit(ACCOUNT_LIMIT)

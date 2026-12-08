@@ -179,7 +179,7 @@ function dedupe(items) {
 }
 
 async function activeAccounts(creatorId, platform) {
-  const filter = { creatorId, status: 'active' };
+  const filter = { creatorId, status: 'active', deletionStatus: null };
   if (platform) filter.platform = platform;
   const accounts = await UgcCreatorAccount.find(filter).sort({ platform: 1, _id: 1 }).limit(51).lean();
   return { accounts: accounts.slice(0, 50), truncated: accounts.length > 50 };
@@ -191,7 +191,7 @@ async function readCreatorGenrePortfolio(input) {
   if (!mongoose.Types.ObjectId.isValid(input.creatorId)) return failure('invalid_query', 'A creator id is required.');
   const creator = await UgcCreator.findById(input.creatorId).lean();
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
-  const filter = { creatorId: creator._id, status: 'active' };
+  const filter = { creatorId: creator._id, status: 'active', deletionStatus: null };
   const { query } = normalized;
   if (query.platform) filter.platform = query.platform;
   filter['verification.publicAccessibility'] = { $ne: 'restricted' };
@@ -203,7 +203,7 @@ async function readAccountAnalytics(input) {
   const normalized = normalizeQuery(input);
   if (!normalized.ok) return normalized;
   if (!input || !mongoose.Types.ObjectId.isValid(input.accountId)) return failure('invalid_query', 'An account id is required.');
-  const account = await UgcCreatorAccount.findById(input.accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: input.accountId, deletionStatus: null }).lean();
   if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
   const creator = await UgcCreator.findById(account.creatorId).lean();
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
@@ -336,7 +336,7 @@ async function readContentAnalytics(input) {
   }
   const associations = await UgcContentAssociation.find({ contentId: content._id }).limit(20).lean();
   const accounts = associations.length
-    ? await UgcCreatorAccount.find({ _id: { $in: associations.map((row) => row.accountId) }, status: 'active' }).lean()
+    ? await UgcCreatorAccount.find({ _id: { $in: associations.map((row) => row.accountId) }, status: 'active', deletionStatus: null }).lean()
     : [];
   const creators = accounts.length
     ? await UgcCreator.find({ _id: { $in: accounts.map((row) => row.creatorId) }, status: 'active' }).select('_id').lean()
@@ -523,7 +523,7 @@ async function readContentLibrary(input) {
   if (input && input.accountId) {
     const accountId = canonicalId(input.accountId);
     if (!accountId) return failure('invalid_query', 'An account id is required.');
-    const account = await UgcCreatorAccount.findById(accountId).lean();
+    const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
     if (!account || account.status !== 'active') return failure('account_unavailable', 'The tracked account is not active.');
     if (creator && String(account.creatorId) !== String(creator._id)) return failure('account_unavailable', 'The tracked account is not active.');
     if (query.platform && query.platform !== account.platform) return failure('platform_mismatch', 'The account is on a different platform.');
@@ -531,7 +531,7 @@ async function readContentLibrary(input) {
     if (!owner || owner.status !== 'active') return failure('creator_archived', 'The creator is not active.');
     creator = owner;
   }
-  const accountQuery = { status: 'active' };
+  const accountQuery = { status: 'active', deletionStatus: null };
   if (creator) accountQuery.creatorId = creator._id;
   if (input && input.accountId) accountQuery._id = input.accountId;
   if (query.platform) accountQuery.platform = query.platform;

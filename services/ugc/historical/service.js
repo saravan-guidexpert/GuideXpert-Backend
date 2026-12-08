@@ -101,7 +101,7 @@ async function readHistoricalCollection(accountId, options = {}) {
   const env = options.env || process.env;
   const activation = historicalActivation(env);
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (!account || account.platform !== 'instagram') return failure('not_found', 'The influencer was not found.');
   let job = await latestJob(account._id);
   if (job && ACTIVE_STATUSES.includes(job.status)) job = await refreshAwaiting(job, account);
@@ -120,7 +120,7 @@ async function readHistoricalCollection(accountId, options = {}) {
 async function setInitialCollectionMode(actorId, accountId, mode) {
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
   if (!MODES.includes(mode)) return failure('invalid_mode', 'Choose latest five posts, all historical posts, or register only.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (!account || account.platform !== 'instagram' || account.status !== 'active') return failure('account_unavailable', 'The influencer is not available.');
   const job = await activeJob(account._id);
   if (job && mode !== 'historical' && ['authorized', 'queued', 'collecting', 'ingesting'].includes(job.status)) {
@@ -141,7 +141,7 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
   const activation = historicalActivation(options.env || process.env);
   if (!activation.ok) return failure(activation.code, activation.message);
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (!account || account.platform !== 'instagram' || account.status !== 'active') return failure('account_unavailable', 'The influencer is not available.');
   const creator = await UgcCreator.findById(account.creatorId).select('status').lean();
   if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
@@ -236,7 +236,7 @@ async function approveHistoricalCollection(actorId, accountId, body = {}, option
     return failure('ignored_client_budget', 'Limits are assigned by the server, not the browser.');
   }
   if (!validId(accountId)) return failure('invalid_id', 'The influencer was not found.');
-  const account = await UgcCreatorAccount.findById(accountId).lean();
+  const account = await UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).lean();
   if (!account || account.platform !== 'instagram' || account.status !== 'active') return failure('account_unavailable', 'The influencer is not available.');
   if (account.verification?.publicAccessibility === 'restricted') {
     return failure('account_unavailable', 'A restricted profile cannot start historical collection.');
