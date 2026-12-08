@@ -91,7 +91,10 @@ function buildOnboardingRouter() {
       return send(res, { ok: false, code: 'ignored_client_budget', message: 'Verification limits are assigned by the server.' });
     }
     const { requestYouTubeVerification } = require('../services/ugc/onboarding/youtubeVerification');
-    const youtube = await requestYouTubeVerification(admin._id, req.params.accountId);
+    const youtube = await requestYouTubeVerification(admin._id, req.params.accountId, new Date(), {
+      createEngine: req.app.get('ugcYouTubeEngine')
+        || (() => require('../services/ugc/sync/scheduledHttp').createInteractiveYouTubeEngine()),
+    });
     send(res, youtube || await execution.approveVerification(admin._id, req.params.accountId, { engine: onboardingEngine(req) }));
   }));
 

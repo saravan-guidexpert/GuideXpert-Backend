@@ -91,6 +91,23 @@ function ugcIdentity(input = {}) {
   }
 }
 
+/**
+ * The engine for one administrator-requested YouTube verification. It passes the same production gates as the
+ * dispatcher. A null result leaves the request queued for the dispatcher.
+ */
+async function createInteractiveYouTubeEngine(input = {}) {
+  const env = input.env || process.env;
+  if (activationCode('dispatch', env)) return null;
+  const mode = decideScheduledMode(env, ugcIdentity(input));
+  if (!mode.ok || mode.mode !== 'production') return null;
+  if (!(await readAutomation(input, env)).sync.ok) return null;
+  try {
+    return createLiveExecutionEngine(env, { invocationBudgetMs: 10000, requestTimeoutMs: 8000 });
+  } catch {
+    return null;
+  }
+}
+
 async function handleScheduleRequest(input = {}) {
   const env = input.env || process.env;
   const inactive = activationCode('schedule', env);
@@ -203,7 +220,7 @@ async function runDispatchRequest(input = {}) {
     const { advanceYouTubeCollection } = require('../onboarding/youtubeWorkflow');
     try {
       const workerEngine = mode.mode === 'production' && !input.engine
-        ? createLiveExecutionEngine(env, { invocationBudgetMs: Math.min(8000, functionRemaining() - 4000), requestTimeoutMs: 6000 })
+        ? createLiveExecutionEngine(env, { invocationBudgetMs: Math.min(12000, functionRemaining() - 4000), requestTimeoutMs: 10000 })
         : engine;
       youtubeCollection = await advanceYouTubeCollection({ engine: workerEngine, now });
     } catch {
@@ -418,4 +435,5 @@ module.exports = {
   readProductionPreflight,
   handleScheduleRequest,
   handleDispatchRequest,
+  createInteractiveYouTubeEngine,
 };
