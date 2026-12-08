@@ -21,18 +21,22 @@ const UgcRetryAuthorization = require('../../models/UgcRetryAuthorization');
 const UgcSyncAuthorization = require('../../models/UgcSyncAuthorization');
 const UgcMediaHandoff = require('../../models/UgcMediaHandoff');
 const UgcMediaRecovery = require('../../models/UgcMediaRecovery');
+const UgcHistoricalUpgradeGrant = require('../../models/UgcHistoricalUpgradeGrant');
 const UgcClassificationSpendEntry = require('../../models/UgcClassificationSpendEntry');
 const UgcDataDeletionRequest = require('../../models/UgcDataDeletionRequest');
 const UgcAccountDeletionPreview = require('../../models/UgcAccountDeletionPreview');
 const UgcAccountDeletion = require('../../models/UgcAccountDeletion');
 const Admin = require('../../models/Admin');
 const { UgcError } = require('./errors');
+const { closeUnsubmittedReservation } = require('./execution/budget');
 
 const QUERY_MS = 10000;
 const PAGE_LIMIT = 100;
 const PREVIEW_LIFETIME_MS = 15 * 60 * 1000;
 const LEASE_MS = 45 * 1000;
-const BATCH_SIZE = 100;
+const DELETION_RETRY_BASE_MS = 5 * 60 * 1000;
+const DELETION_RETRY_MAX_MS = 60 * 60 * 1000;
+const BATCH_SIZE = 50;
 const ACTIVE_PROVIDER = ['queued', 'submitting', 'submitted', 'running', 'timed_out', 'ambiguous_submission'];
 const ACTIVE_SYNC = ['pending', 'processing', 'awaiting_provider', 'awaiting_ingestion'];
 const ACTIVE_HISTORICAL = ['requested', 'awaiting_verification', 'awaiting_cost_approval', 'authorized', 'queued', 'collecting', 'ingesting'];
@@ -71,7 +75,7 @@ async function dashboardCounts() {
       ? UgcCreatorAccount.countDocuments({ status: 'active', creatorId: { $in: activeCreators }, deletionStatus: null }).maxTimeMS(QUERY_MS)
       : 0,
     UgcCreatorAccount.countDocuments({
-      deletionStatus: { $ne: 'completed' },
+      deletionStatus: null,
       $or: [{ status: 'archived' }, { creatorId: { $in: archivedCreators } }],
     }).maxTimeMS(QUERY_MS),
     UgcAccountDeletion.countDocuments({ status: { $in: PENDING_DELETIONS } }).maxTimeMS(QUERY_MS),
@@ -203,6 +207,8 @@ async function listAccounts(query = {}) {
 async function contentImpact(accountId) {
   const rows = await UgcContentAssociation.aggregate([
     { $match: { accountId } },
+    { $project: { contentId: 1 } },
+    { $unionWith: { coll: 'ugc_content_metric_snapshots', pipeline: [{ $match: { accountId } }, { $project: { contentId: 1 } }] } },
     { $group: { _id: '$contentId' } },
     { $lookup: {
       from: 'ugc_content_associations',
@@ -411,6 +417,9 @@ function publicDeletion(job, requestedBy = null) {
     removedCounts: job.removedCounts || {},
     failureCode: job.failureCode || null,
     phase: job.phase || null,
+    nextAttemptAt: job.nextAttemptAt || null,
+    blockers: job.blockers || {},
+    manualReviewRequired: job.manualReviewRequired === true,
   };
 }
 
@@ -421,99 +430,81 @@ async function confirmDeletion(input = {}) {
     fail('invalid_confirmation', 'The deletion confirmation is invalid.');
   }
   const confirmationDigest = crypto.createHash('sha256').update(input.confirmationKey).digest('hex');
-  const existing = await UgcAccountDeletion.findOne({ confirmationDigest }).lean();
-  if (existing) {
-    if (String(existing.accountId) !== String(accountId)) fail('invalid_confirmation', 'This confirmation belongs to a different account.', 409);
-    return { deletion: publicDeletion(existing), idempotent: true };
+  const replay = (job) => {
+    if (String(job.accountId) !== String(accountId) || String(job.requestedBy) !== String(input.actorId)) {
+      fail('invalid_confirmation', 'This confirmation belongs to a different account or administrator.', 409);
+    }
+    return { deletion: publicDeletion(job), idempotent: true };
+  };
+  const protectedAccount = require('./onboarding/protection').refuseProtected(accountId);
+  if (protectedAccount) fail(protectedAccount.code, protectedAccount.message, 409);
+  const previous = await UgcAccountDeletion.findOne({ confirmationDigest }).lean();
+  if (previous) return replay(previous);
+  const preview = await UgcAccountDeletionPreview.findOne({
+    tokenDigest: confirmationDigest, accountId, previewedBy: input.actorId,
+  }).lean();
+  if (!preview || preview.expiresAt <= new Date()) fail('stale_confirmation', 'This deletion preview expired or belongs to another administrator. Review the impact again.', 409);
+  let impact;
+  try {
+    impact = await deletionImpact(accountId);
+  } catch (error) {
+    const concurrent = await UgcAccountDeletion.findOne({ confirmationDigest }).lean();
+    if (concurrent) return replay(concurrent);
+    throw error;
   }
-  const preview = await UgcAccountDeletionPreview.findOne({ tokenDigest: confirmationDigest, accountId }).lean();
-  if (!preview || new Date(preview.expiresAt).getTime() <= Date.now()) fail('stale_confirmation', 'This deletion preview expired. Review the impact again.', 409);
-  const impact = await deletionImpact(accountId);
   if (String(impact.creator._id) !== String(preview.creatorId)
-    || impact.account.platform !== preview.platform
-    || impact.previewHash !== preview.previewHash) {
+    || impact.account.platform !== preview.platform || impact.previewHash !== preview.previewHash) {
     fail('stale_confirmation', 'The account or its data changed after this preview. Review the impact again.', 409);
   }
-  let job;
-  try {
-    job = await UgcAccountDeletion.findOneAndUpdate(
-      { previewId: preview._id },
-      { $setOnInsert: {
-        previewId: preview._id,
-        confirmationDigest,
-        accountId,
-        creatorId: impact.creator._id,
-        platform: impact.account.platform,
-        scope: 'account',
-        status: 'requested',
-        requestedBy: input.actorId,
-        requestedAt: new Date(),
-        counts: impact.counts,
-        removedCounts: {},
-        phase: 'prepare',
-      } },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
-    ).lean();
-  } catch (err) {
-    if (err && err.code === 11000) job = await UgcAccountDeletion.findOne({ confirmationDigest }).lean();
-    else throw err;
-  }
-  if (!job) fail('deletion_unavailable', 'The deletion request could not be created.', 500);
-  const now = new Date();
-  const locked = await UgcCreatorAccount.findOneAndUpdate(
-    { _id: accountId, deletionStatus: null },
-    {
-      $set: {
-        status: 'archived',
-        archivedAt: impact.account.archivedAt || now,
-        archivedBy: impact.account.archivedBy || input.actorId,
-        onboardingStage: 'archived',
-        deletionStatus: 'requested',
-        deletionRef: job._id,
-        'autoOnboarding.enabled': false,
-        updatedBy: input.actorId,
+  return inTransaction(Date.now() + 5000, async (session) => {
+    const existing = await UgcAccountDeletion.findOne({ confirmationDigest }).session(session).lean();
+    if (existing) return replay(existing);
+    const now = new Date();
+    const consumed = await UgcAccountDeletionPreview.deleteOne({
+      _id: preview._id, previewedBy: input.actorId, expiresAt: { $gt: now },
+    }, { session });
+    if (!consumed.deletedCount) fail('stale_confirmation', 'This deletion preview expired. Review the impact again.', 409);
+    const jobId = new mongoose.Types.ObjectId();
+    const locked = await UgcCreatorAccount.updateOne(
+      { _id: accountId, deletionStatus: null, updatedAt: impact.account.updatedAt || null },
+      {
+        $set: {
+          status: 'archived',
+          archivedAt: impact.account.archivedAt || now,
+          archivedBy: impact.account.archivedBy || input.actorId,
+          onboardingStage: 'archived',
+          deletionStatus: 'requested',
+          deletionRef: jobId,
+          'autoOnboarding.enabled': false,
+          updatedBy: input.actorId,
+        },
       },
-      $push: { audit: { $each: [{ action: 'account_deletion_requested', actorId: input.actorId, at: now, note: 'Internal GuideXpert account deletion requested.' }], $slice: -50 } },
-    },
-    { new: true },
-  ).lean();
-  const currentAccount = locked || await UgcCreatorAccount.findById(accountId).lean();
-  if (!currentAccount || String(currentAccount.deletionRef || '') !== String(job._id)) {
-    await UgcAccountDeletion.updateOne({ _id: job._id, status: 'requested' }, { $set: { status: 'failed', failureCode: 'account_lock_failed' } });
-    fail('account_changed', 'This account changed before deletion could be queued. Review the account again.', 409);
-  }
-  await UgcAccountDeletionPreview.deleteOne({ _id: preview._id });
-  job = await UgcAccountDeletion.findById(job._id).lean();
-  return { deletion: publicDeletion(job), idempotent: !locked };
+      { session },
+    );
+    if (!locked.matchedCount) fail('stale_confirmation', 'The account changed before deletion could be queued. Review the impact again.', 409);
+    const [job] = await UgcAccountDeletion.create([{
+      _id: jobId,
+      previewId: preview._id,
+      confirmationDigest,
+      accountId,
+      creatorId: impact.creator._id,
+      platform: impact.account.platform,
+      scope: 'account',
+      status: 'requested',
+      requestedBy: input.actorId,
+      requestedAt: now,
+      counts: impact.counts,
+      phase: 'prepare',
+    }], { session });
+    return { deletion: publicDeletion(job), idempotent: false };
+  });
 }
 
-async function accountSpecificCollectionBatch(Model, accountId, job, field) {
-  const session = await mongoose.startSession();
-  let removed = 0;
-  try {
-    await session.withTransaction(async () => {
-      const rows = await Model.find({ accountId }).select('_id').sort({ _id: 1 }).limit(BATCH_SIZE).session(session).lean();
-      if (!rows.length) return;
-      const result = await Model.deleteMany({ _id: { $in: rows.map((row) => row._id) }, accountId }, { session });
-      removed = Number(result.deletedCount) || 0;
-      if (removed) {
-        const updated = await UgcAccountDeletion.updateOne(
-          { _id: job._id, leaseToken: job.leaseToken },
-          { $inc: { [`removedCounts.${field}`]: removed } },
-          { session },
-        );
-        if (updated.matchedCount !== 1) throw Object.assign(new Error('The deletion worker lease changed.'), { code: 'deletion_lease_lost' });
-      }
-    });
-    return removed;
-  } finally {
-    await session.endSession();
-  }
-}
-
-async function orphanWorkCounts(accountId) {
+async function orphanWorkCounts(accountId, deadline) {
   const rows = await UgcContentAssociation.aggregate([
     { $match: { accountId } },
+    { $project: { contentId: 1 } },
+    { $unionWith: { coll: 'ugc_content_metric_snapshots', pipeline: [{ $match: { accountId } }, { $project: { contentId: 1 } }] } },
     { $group: { _id: '$contentId' } },
     { $lookup: {
       from: 'ugc_content_associations',
@@ -531,13 +522,19 @@ async function orphanWorkCounts(accountId) {
     { $lookup: {
       from: 'ugc_classification_attempts',
       let: { content: '$_id' },
-      pipeline: [{ $match: { $expr: { $eq: ['$contentId', '$$content'] }, status: { $in: ['processing', 'submission_unknown'] } } }, { $count: 'count' }],
+      pipeline: [{ $match: {
+        $expr: { $eq: ['$contentId', '$$content'] },
+        $or: [
+          { status: 'submission_unknown' },
+          { status: 'processing', $or: [{ submissionStarted: true }, { ambiguous: true }, { leaseExpiresAt: null }, { leaseExpiresAt: { $gt: new Date() } }] },
+        ],
+      } }, { $group: { _id: null, count: { $sum: 1 }, ambiguous: { $sum: { $cond: [{ $eq: ['$status', 'submission_unknown'] }, 1, 0] } } } }],
       as: 'activeAttempts',
     } },
     { $lookup: {
       from: 'ugc_media_recoveries',
       let: { content: '$_id' },
-      pipeline: [{ $match: { $expr: { $eq: ['$contentId', '$$content'] }, state: 'run_submitted' } }, { $count: 'count' }],
+      pipeline: [{ $match: { $expr: { $eq: ['$contentId', '$$content'] }, state: 'run_submitted' } }, { $group: { _id: null, count: { $sum: 1 }, ambiguous: { $sum: { $cond: [{ $and: [{ $eq: [{ $ifNull: ['$runId', null] }, null] }, { $lte: ['$lastAt', new Date(Date.now() - 15 * 60 * 1000)] }] }, 1, 0] } } } }],
       as: 'activeRecoveries',
     } },
     { $lookup: {
@@ -550,187 +547,295 @@ async function orphanWorkCounts(accountId) {
       _id: null,
       orphanCount: { $sum: 1 },
       activeAttempts: { $sum: { $ifNull: [{ $arrayElemAt: ['$activeAttempts.count', 0] }, 0] } },
+      ambiguousClassifications: { $sum: { $ifNull: [{ $arrayElemAt: ['$activeAttempts.ambiguous', 0] }, 0] } },
+      ambiguousMediaRecoveries: { $sum: { $ifNull: [{ $arrayElemAt: ['$activeRecoveries.ambiguous', 0] }, 0] } },
       activeRecoveries: { $sum: { $ifNull: [{ $arrayElemAt: ['$activeRecoveries.count', 0] }, 0] } },
       activeHandoffs: { $sum: { $ifNull: [{ $arrayElemAt: ['$activeHandoffs.count', 0] }, 0] } },
     } },
-  ]).option({ maxTimeMS: QUERY_MS });
-  return rows[0] || { orphanCount: 0, activeAttempts: 0, activeRecoveries: 0, activeHandoffs: 0 };
+  ]).option({ timeoutMS: transactionTimeout(deadline) });
+  return rows[0] || { orphanCount: 0, activeAttempts: 0, activeRecoveries: 0, activeHandoffs: 0, ambiguousClassifications: 0, ambiguousMediaRecoveries: 0 };
 }
 
-async function ensureTransactionCollections() {
-  const models = [
-    UgcContent,
-    UgcContentAssociation,
-    UgcContentMetricSnapshot,
-    UgcContentClassification,
-    UgcClassificationAttempt,
-    UgcMediaHandoff,
-    UgcAccountDeletion,
-  ];
-  await Promise.all(models.map((Model) => Model.createCollection().catch((err) => {
-    if (err && (err.code === 48 || err.codeName === 'NamespaceExists')) return;
-    throw err;
-  })));
+function transactionTimeout(deadline) {
+  const timeoutMS = Math.floor(deadline - Date.now());
+  if (timeoutMS < 40) throw Object.assign(new Error('Deletion invocation budget exhausted.'), { code: 'deletion_deadline' });
+  return timeoutMS;
 }
 
-async function setJobStatus(job, status, failureCode = null) {
-  await Promise.all([
-    UgcAccountDeletion.updateOne({ _id: job._id, leaseToken: job.leaseToken }, {
-      $set: { status, failureCode, leaseToken: null, leaseExpiresAt: null },
-    }),
-    UgcCreatorAccount.updateOne({ _id: job.accountId, deletionRef: job._id }, { $set: { deletionStatus: status } }),
-  ]);
-}
-
-async function advanceDeletion(idText, actorId) {
-  const id = parseId(idText, 'Deletion reference');
-  const now = new Date();
-  const leaseToken = crypto.randomUUID();
-  let job = await UgcAccountDeletion.findOneAndUpdate({
-    _id: id,
-    status: { $in: ['requested', 'preparing', 'processing', 'blocked', 'failed'] },
-    $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
-  }, {
-    $set: { status: 'processing', leaseToken, leaseExpiresAt: new Date(now.getTime() + LEASE_MS), failureCode: null },
-  }, { new: true }).lean();
-  if (!job) {
-    const current = await UgcAccountDeletion.findById(id).lean();
-    if (!current) fail('not_found', 'Deletion request not found.', 404);
-    return publicDeletion(current);
-  }
+async function inTransaction(deadline, work) {
+  const session = await UgcAccountDeletion.db.startSession();
   try {
-    const account = await UgcCreatorAccount.findById(job.accountId).lean();
-    if (!account) return await finalize(job);
-    if (account.deletionStatus !== 'completed' && String(account.deletionRef || '') !== String(job._id)) {
-      const locked = await UgcCreatorAccount.findOneAndUpdate(
-        { _id: job.accountId, deletionStatus: null },
-        { $set: { status: 'archived', archivedAt: now, archivedBy: actorId || job.requestedBy, onboardingStage: 'archived', deletionStatus: 'processing', deletionRef: job._id, updatedBy: actorId || job.requestedBy } },
-        { new: true },
-      ).lean();
-      if (!locked) return await block(job, 'account_lock_conflict');
-    }
+    return await session.withTransaction(() => work(session), {
+      timeoutMS: transactionTimeout(deadline),
+      readPreference: 'primary',
+      writeConcern: { w: 'majority' },
+    });
+  } finally {
+    await session.endSession();
+  }
+}
 
-    if (job.phase === 'prepare' || job.phase === 'cancel_work') {
-      await UgcSyncPolicy.updateOne({ accountId: job.accountId }, { $set: { enabled: false, paused: true, nextEligibleAt: null } });
-      const { cancelHistoricalCollection } = require('./historical/service');
-      await cancelHistoricalCollection(actorId || job.requestedBy, job.accountId);
-      await UgcProviderExecution.updateMany(
-        { accountId: job.accountId, status: 'queued', providerRunId: null },
-        { $set: { status: 'cancelled', completedAt: now, updatedBy: actorId || job.requestedBy, 'error.code': 'account_deletion_requested', 'error.message': 'The account deletion workflow stopped this unsubmitted operation.' } },
+const ACCOUNT_RECORDS = [
+  ['accountMetricSnapshots', UgcAccountMetricSnapshot],
+  ['historicalCollections', UgcHistoricalCollection],
+  ['ingestions', UgcIngestion],
+  ['synchronizations', UgcSynchronization],
+  ['operationRequests', UgcOperationRequest],
+  ['syncPolicies', UgcSyncPolicy],
+  ['operationalAuthorizations', UgcOperationalAuthorization],
+  ['retryAuthorizations', UgcRetryAuthorization],
+  ['syncAuthorizations', UgcSyncAuthorization],
+  ['previews', UgcAccountDeletionPreview],
+];
+
+const PERMANENT_FAILURES = new Set([
+  'transactions_required',
+  'integrity_check_failed',
+  'tombstone_integrity_failed',
+  'account_tombstone_missing',
+  'account_lock_conflict',
+  'invalid_deletion_phase',
+]);
+
+function eligibleJob(now) {
+  return {
+    scope: 'account',
+    confirmationDigest: /^[a-f0-9]{64}$/,
+    previewId: { $type: 'objectId' },
+    requestedBy: { $type: 'objectId' },
+    status: { $in: PENDING_DELETIONS },
+    $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: new Date() } }],
+    manualReviewRequired: { $ne: true },
+    $and: [{ $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }] }],
+  };
+}
+
+async function checkpoint(job, changes, session) {
+  const { increment, ...fields } = changes;
+  const result = await UgcAccountDeletion.updateOne(
+    { _id: job._id, leaseToken: job.leaseToken, leaseExpiresAt: { $gt: new Date() } },
+    { $set: fields, ...(increment ? { $inc: increment } : {}) },
+    { session, timeoutMS: session ? undefined : 300 },
+  );
+  if (!result.matchedCount) throw Object.assign(new Error('Deletion lease lost.'), { code: 'deletion_lease_lost' });
+  Object.assign(job, fields);
+}
+
+async function block(job, code, now, blockers = null) {
+  const failure = PERMANENT_FAILURES.has(code);
+  const needsReview = code === 'provider_reconciliation_required' || code === 'classification_reconciliation_required' || code === 'media_reconciliation_required';
+  const retryCount = Math.max(0, job.retryCount || 0);
+  const delay = Math.min(DELETION_RETRY_BASE_MS * (2 ** Math.min(retryCount, 4)), DELETION_RETRY_MAX_MS);
+  await checkpoint(job, {
+    status: failure ? 'failed' : 'blocked',
+    failureCode: code,
+    blockers,
+    manualReviewRequired: needsReview,
+    nextAttemptAt: failure || needsReview ? null : new Date(now.getTime() + delay),
+    ...(failure || needsReview ? {} : { increment: { retryCount: 1 } }),
+  });
+}
+
+async function cancelAndMeasureWork(job, now, deadline) {
+  const filter = { accountId: job.accountId };
+  const expiredClaim = { $or: [{ claimExpiresAt: null }, { claimExpiresAt: { $lte: now } }] };
+  const expiredLease = { $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }] };
+  const query = () => ({ timeoutMS: transactionTimeout(deadline) });
+  const stop = { completedAt: now, 'error.code': 'account_deletion_requested' };
+  const queued = {
+    ...filter, ...expiredLease, status: 'queued', providerRunId: null, submittedAt: null,
+    ambiguousAt: null, startedAt: null, attemptCount: 0, settlementPending: { $ne: true },
+  };
+  // Submission claims compare against queued state, so this update and the intent transition cannot both win.
+  await inTransaction(deadline, async (session) => {
+    const executions = await UgcProviderExecution.find(queued).limit(10).session(session).lean();
+    for (const execution of executions) {
+      const changed = await UgcProviderExecution.updateOne(
+        { ...queued, _id: execution._id },
+        { $set: { ...stop, status: 'cancelled', actualUsd: 0, chargeState: 'known', budgetStatus: 'settled' } },
+        { session },
       );
-      const [providers, collections, ingestions, syncs] = await Promise.all([
-        UgcProviderExecution.countDocuments({ accountId: job.accountId, status: { $in: ACTIVE_PROVIDER } }),
-        UgcHistoricalCollection.countDocuments({ accountId: job.accountId, status: { $in: ACTIVE_HISTORICAL } }),
-        UgcIngestion.countDocuments({ accountId: job.accountId, status: { $in: ['pending', 'processing'] } }),
-        UgcSynchronization.countDocuments({ accountId: job.accountId, status: { $in: ACTIVE_SYNC } }),
-      ]);
-      const orphanWork = await orphanWorkCounts(job.accountId);
-      if (providers + collections + ingestions + syncs + orphanWork.activeAttempts + orphanWork.activeRecoveries + orphanWork.activeHandoffs > 0) {
-        return await block(job, 'work_in_flight', { pending: { providers, collections, ingestions, synchronizations: syncs, classifications: orphanWork.activeAttempts, mediaRecovery: orphanWork.activeRecoveries, mediaHandoffs: orphanWork.activeHandoffs } });
-      }
-      await UgcSynchronization.updateMany({ accountId: job.accountId, status: 'pending' }, { $set: { status: 'cancelled', completedAt: now, 'error.code': 'account_deletion_requested' } });
-      await UgcHistoricalCollection.updateMany({ accountId: job.accountId, status: { $in: ACTIVE_HISTORICAL }, currentChunk: null }, { $set: { status: 'cancelled', completedAt: now, stopReason: 'account_deletion_requested' } });
-      await UgcAccountDeletion.updateOne({ _id: job._id, leaseToken }, { $set: { status: 'processing', phase: 'account_records' } });
-      job.phase = 'account_records';
+      if (changed.matchedCount) await closeUnsubmittedReservation(execution, session);
     }
+    if (executions.length) await checkpoint(job, { phase: job.phase }, session);
+  });
+  await UgcSynchronization.updateMany(
+    { ...filter, ...expiredClaim, status: 'pending', executionIds: { $size: 0 } },
+    { $set: { ...stop, status: 'cancelled', claimToken: null } }, query(),
+  );
+  await UgcHistoricalCollection.updateMany(
+    { ...filter, ...expiredLease, status: { $in: ACTIVE_HISTORICAL }, currentChunk: null },
+    { $set: { status: 'cancelled', completedAt: now, stopReason: 'account_deletion_requested', nextRunAt: null, leaseToken: null } },
+    query(),
+  );
+  await UgcHistoricalCollection.updateMany(
+    { ...filter, status: { $in: ACTIVE_HISTORICAL }, currentChunk: { $ne: null }, cancelRequestedAt: null },
+    { $set: { cancelRequestedAt: now, cancelRequestedBy: job.requestedBy } }, query(),
+  );
+  await UgcIngestion.updateMany(
+    { ...filter, ...expiredClaim, status: { $in: ['pending', 'processing'] } },
+    { $set: { ...stop, status: 'skipped', claimToken: null } }, query(),
+  );
+  const providers = await UgcProviderExecution.countDocuments({
+    ...filter,
+    $or: [{ status: { $in: ACTIVE_PROVIDER } }, { settlementPending: true }],
+  }, query());
+  if (!providers) {
+    // The provider ledger is independent of synchronization and ingestion status. Once all provider
+    // operations have settled, do not wait for an abandoned local claim to fetch data that will be removed.
+    await UgcSynchronization.updateMany(
+      { ...filter, ...expiredClaim, status: { $in: ACTIVE_SYNC } },
+      { $set: { ...stop, status: 'failed', claimToken: null } }, query(),
+    );
+    await UgcHistoricalCollection.updateMany(
+      { ...filter, ...expiredLease, status: { $in: ACTIVE_HISTORICAL } },
+      { $set: { status: 'cancelled', completedAt: now, stopReason: 'account_deletion_requested', nextRunAt: null, leaseToken: null } },
+      query(),
+    );
+  }
+  const [collections, ingestions, synchronizations, orphanWork, providerReconciliation] = await Promise.all([
+    UgcHistoricalCollection.countDocuments({ ...filter, status: { $in: ACTIVE_HISTORICAL } }, query()),
+    UgcIngestion.countDocuments({ ...filter, status: { $in: ['pending', 'processing'] } }, query()),
+    UgcSynchronization.countDocuments({ ...filter, status: { $in: ACTIVE_SYNC } }, query()),
+    orphanWorkCounts(job.accountId, deadline),
+    UgcProviderExecution.countDocuments({ ...filter, status: { $in: ['ambiguous_submission', 'timed_out'] }, settlementPending: { $ne: true } }, query()),
+  ]);
+  return {
+    providers: providers - providerReconciliation, providerReconciliation, collections, ingestions, synchronizations,
+    classifications: orphanWork.activeAttempts - orphanWork.ambiguousClassifications,
+    classificationReconciliation: orphanWork.ambiguousClassifications,
+    mediaRecovery: orphanWork.activeRecoveries - orphanWork.ambiguousMediaRecoveries,
+    mediaReconciliation: orphanWork.ambiguousMediaRecoveries,
+    mediaHandoffs: orphanWork.activeHandoffs,
+  };
+}
 
-    if (job.phase === 'account_records') {
-      const accountCollections = [
-        ['contentMetricSnapshots', UgcContentMetricSnapshot],
-        ['accountMetricSnapshots', UgcAccountMetricSnapshot],
-        ['historicalCollections', UgcHistoricalCollection],
-        ['providerExecutions', UgcProviderExecution],
-        ['ingestions', UgcIngestion],
-        ['synchronizations', UgcSynchronization],
-        ['operationRequests', UgcOperationRequest],
-        ['syncPolicies', UgcSyncPolicy],
-        ['operationalAuthorizations', UgcOperationalAuthorization],
-        ['retryAuthorizations', UgcRetryAuthorization],
-        ['syncAuthorizations', UgcSyncAuthorization],
-      ];
-      let removed = 0;
-      for (const [field, Model] of accountCollections) {
-        const count = await accountSpecificCollectionBatch(Model, job.accountId, job, field);
-        removed += count;
-      }
-      if (removed) return await refreshJob(job._id);
-      await UgcAccountDeletion.updateOne({ _id: job._id, leaseToken }, { $set: { phase: 'content_associations' } });
-      job.phase = 'content_associations';
+async function removeProviderRecords(job, session) {
+  const filter = { accountId: job.accountId, deletionFinancialRef: null };
+  const rows = await UgcProviderExecution.find(filter).sort({ _id: 1 }).limit(BATCH_SIZE).session(session).lean();
+  const increment = {};
+  for (const execution of rows) {
+    const unsettled = execution.budgetStatus === 'unsettled' || execution.budgetStatus === 'reserved';
+    if (unsettled) {
+      const changed = await UgcProviderExecution.updateOne(
+        { _id: execution._id, ...filter },
+        {
+          $set: { deletionFinancialRef: job._id, idempotencyKey: `deleted:${execution._id}` },
+          $unset: { request: 1, result: 1, error: 1 },
+        },
+        { session },
+      );
+      increment['removedCounts.providerExecutionPayloads'] = (increment['removedCounts.providerExecutionPayloads'] || 0) + changed.modifiedCount;
+    } else {
+      const removed = await UgcProviderExecution.deleteOne({ _id: execution._id, ...filter }, { session });
+      increment['removedCounts.providerExecutions'] = (increment['removedCounts.providerExecutions'] || 0) + removed.deletedCount;
     }
+  }
+  return { count: rows.length, increment };
+}
 
-    if (job.phase === 'content_associations') {
-      await ensureTransactionCollections();
-      const associations = await UgcContentAssociation.find({ accountId: job.accountId }).sort({ _id: 1 }).limit(25).select('_id contentId').lean();
-      if (associations.length) {
-        for (const association of associations) {
-          const session = await mongoose.startSession();
-          try {
-            await session.withTransaction(async () => {
-              const contentBeforeLock = await UgcContent.findById(association.contentId).select('_id deletionLockRef').session(session).lean();
-              if (contentBeforeLock?.deletionLockRef && String(contentBeforeLock.deletionLockRef) !== String(job._id)) {
-                throw Object.assign(new Error('Another deletion currently holds the content lock.'), { code: 'content_deletion_lock_busy' });
-              }
-              const lock = await UgcContent.findOneAndUpdate({
-                _id: association.contentId,
-                $or: [{ deletionLockRef: null }, { deletionLockRef: job._id }],
-              }, { $set: { deletionLockRef: job._id }, $inc: { associationRevision: 1 } }, { new: true, session }).lean();
-              await UgcContentAssociation.deleteOne({ _id: association._id, accountId: job.accountId }, { session });
-              const remainingAssociations = await UgcContentAssociation.countDocuments({ contentId: association.contentId }).session(session);
-              const remainingSnapshots = await UgcContentMetricSnapshot.countDocuments({ contentId: association.contentId, accountId: { $ne: job.accountId } }).session(session);
-              const result = { associations: 1, orphanContent: 0, orphanClassifications: 0, orphanClassificationAttempts: 0, contentMetricSnapshots: 0, mediaHandoffs: 0 };
-              if (remainingAssociations > 0 || remainingSnapshots > 0) {
-                if (lock) await UgcContent.updateOne({ _id: lock._id, deletionLockRef: job._id }, { $unset: { deletionLockRef: 1 } }, { session });
-              } else {
-                result.orphanClassifications = (await UgcContentClassification.countDocuments({ contentId: association.contentId }).session(session));
-                result.orphanClassificationAttempts = (await UgcClassificationAttempt.countDocuments({ contentId: association.contentId }).session(session));
-                result.contentMetricSnapshots = (await UgcContentMetricSnapshot.countDocuments({ contentId: association.contentId }).session(session));
-                result.mediaHandoffs = (await UgcMediaHandoff.countDocuments({ contentId: association.contentId }).session(session));
-                await UgcContentClassification.deleteMany({ contentId: association.contentId }, { session });
-                await UgcClassificationAttempt.deleteMany({ contentId: association.contentId }, { session });
-                await UgcContentMetricSnapshot.deleteMany({ contentId: association.contentId }, { session });
-                await UgcMediaHandoff.deleteMany({ contentId: association.contentId }, { session });
-                if (lock) await UgcContent.deleteOne({ _id: association.contentId, deletionLockRef: job._id }, { session });
-                result.orphanContent = 1;
-              }
-              const increment = { 'removedCounts.contentAssociations': result.associations };
-              for (const [key, value] of Object.entries(result)) {
-                if (key !== 'associations' && value) increment[`removedCounts.${key}`] = value;
-              }
-              const updated = await UgcAccountDeletion.updateOne(
-                { _id: job._id, leaseToken },
-                { $inc: increment },
-                { session },
-              );
-              if (updated.matchedCount !== 1) throw Object.assign(new Error('The deletion worker lease changed.'), { code: 'deletion_lease_lost' });
-            });
-          } finally {
-            await session.endSession();
-          }
+async function removeAccountRecords(job, deadline) {
+  return inTransaction(deadline, async (session) => {
+    const { count, increment } = await removeProviderRecords(job, session);
+    for (const [field, Model] of count ? [] : ACCOUNT_RECORDS) {
+      transactionTimeout(deadline);
+      const filter = { accountId: job.accountId };
+      const rows = await Model.find(filter).sort({ _id: 1 }).select('_id').limit(BATCH_SIZE).session(session).lean();
+      if (!rows.length) continue;
+      const result = await Model.deleteMany({ ...filter, _id: { $in: rows.map((row) => row._id) } }, { session });
+      if (result.deletedCount) increment[`removedCounts.${field}`] = result.deletedCount;
+      if (rows.length === BATCH_SIZE) break;
+    }
+    await checkpoint(job, Object.keys(increment).length ? { increment } : { phase: 'content_associations' }, session);
+  });
+}
+
+function contentRemovalError(code) {
+  return Object.assign(new Error('Content deletion is waiting for safe removal.'), { code });
+}
+
+async function removeContent(job, contentId, deadline, now) {
+  return inTransaction(deadline, async (session) => {
+    const item = await UgcContent.findOneAndUpdate(
+      { _id: contentId, $or: [{ deletionLockRef: null }, { deletionLockRef: job._id }] },
+      { $set: { deletionLockRef: job._id }, $inc: { associationRevision: 1 } },
+      { session, new: true },
+    ).select('_id platform platformContentId').lean();
+    if (!item && await UgcContent.exists({ _id: contentId }).session(session)) throw contentRemovalError('content_deletion_lock_busy');
+    const other = { contentId, accountId: { $ne: job.accountId } };
+    const shared = await UgcContentAssociation.exists(other).session(session)
+      || await UgcContentMetricSnapshot.exists(other).session(session);
+    const scoped = { contentId, accountId: job.accountId };
+    const metricRows = await UgcContentMetricSnapshot.find(scoped).limit(BATCH_SIZE).select('_id').session(session).lean();
+    const metrics = await UgcContentMetricSnapshot.deleteMany({ ...scoped, _id: { $in: metricRows.map((row) => row._id) } }, { session });
+    const increment = { 'removedCounts.contentMetricSnapshots': metrics.deletedCount };
+    const moreMetrics = metricRows.length === BATCH_SIZE;
+    if (!moreMetrics) {
+      const associations = await UgcContentAssociation.deleteMany(scoped, { session });
+      increment['removedCounts.contentAssociations'] = associations.deletedCount;
+      if (!shared) {
+        const activeAttempt = await UgcClassificationAttempt.exists({
+          contentId, $or: [
+            { status: 'submission_unknown' },
+            { status: 'processing', $or: [{ submissionStarted: true }, { ambiguous: true }, { leaseExpiresAt: null }, { leaseExpiresAt: { $gt: now } }] },
+          ],
+        }).session(session);
+        const activeRecovery = await UgcMediaRecovery.exists({ contentId, state: 'run_submitted' }).session(session);
+        const mediaFilter = item ? { $or: [{ contentId }, {
+          contentId: null, platform: item.platform, platformContentId: item.platformContentId,
+        }] } : { contentId };
+        const activeHandoff = await UgcMediaHandoff.exists({ ...mediaFilter, status: 'claimed', claimExpiresAt: { $gt: now } }).session(session);
+        const activeUpgrade = await UgcHistoricalUpgradeGrant.exists({
+          contentId, status: 'running', claimExpiresAt: { $gt: now },
+        }).session(session);
+        if (activeAttempt || activeRecovery || activeHandoff || activeUpgrade) {
+          throw Object.assign(contentRemovalError('work_in_flight'), { blockers: {
+            classifications: Number(Boolean(activeAttempt)), mediaRecovery: Number(Boolean(activeRecovery)),
+            mediaHandoffs: Number(Boolean(activeHandoff)), multimediaUpgrades: Number(Boolean(activeUpgrade)),
+          } });
         }
-        return await refreshJob(job._id);
+        for (const [field, Model] of [
+          ['orphanClassifications', UgcContentClassification],
+          ['orphanClassificationAttempts', UgcClassificationAttempt],
+          ['mediaHandoffs', UgcMediaHandoff],
+          ['historicalUpgradeGrants', UgcHistoricalUpgradeGrant],
+        ]) {
+          const removed = await Model.deleteMany(Model === UgcMediaHandoff ? mediaFilter : { contentId }, { session });
+          increment[`removedCounts.${field}`] = removed.deletedCount;
+        }
+        const redactedPostId = `deleted:${contentId}`;
+        await UgcMediaRecovery.updateOne(
+          { contentId }, { $set: { platformContentId: redactedPostId }, $unset: { datasetId: 1, urlsExpireAt: 1 } },
+          { session },
+        );
+        await UgcClassificationSpendEntry.updateMany(
+          { contentId }, { $set: { platformContentId: redactedPostId } }, { session },
+        );
+        if (item) {
+          const removed = await UgcContent.deleteOne({ _id: contentId, deletionLockRef: job._id }, { session });
+          increment['removedCounts.orphanContent'] = removed.deletedCount;
+        }
       }
-      await UgcAccountDeletion.updateOne({ _id: job._id, leaseToken }, { $set: { phase: 'final_checks' } });
-      job.phase = 'final_checks';
     }
+    if (item && (shared || moreMetrics)) {
+      await UgcContent.updateOne({ _id: contentId, deletionLockRef: job._id }, { $unset: { deletionLockRef: 1 } }, { session });
+    }
+    await checkpoint(job, { increment }, session);
+  });
+}
 
-    if (job.phase === 'final_checks') {
-      const remaining = await Promise.all([
-        UgcContentAssociation.countDocuments({ accountId: job.accountId }),
-        UgcContentMetricSnapshot.countDocuments({ accountId: job.accountId }),
-        UgcAccountMetricSnapshot.countDocuments({ accountId: job.accountId }),
-        UgcProviderExecution.countDocuments({ accountId: job.accountId }),
-        UgcIngestion.countDocuments({ accountId: job.accountId }),
-        UgcHistoricalCollection.countDocuments({ accountId: job.accountId }),
-        UgcSynchronization.countDocuments({ accountId: job.accountId }),
-        UgcOperationRequest.countDocuments({ accountId: job.accountId }),
-        UgcSyncPolicy.countDocuments({ accountId: job.accountId }),
-        UgcOperationalAuthorization.countDocuments({ accountId: job.accountId }),
-        UgcRetryAuthorization.countDocuments({ accountId: job.accountId }),
-        UgcSyncAuthorization.countDocuments({ accountId: job.accountId }),
-      ]);
-      if (remaining.some((count) => count > 0)) return await block(job, 'integrity_check_failed');
-      const tombstoneKey = `deleted:${String(job.accountId)}`;
-      const result = await UgcCreatorAccount.updateOne({ _id: job.accountId, deletionRef: job._id }, {
+async function finishDeletion(job, now, deadline) {
+  return inTransaction(deadline, async (session) => {
+    for (const Model of [UgcContentAssociation, UgcContentMetricSnapshot, ...ACCOUNT_RECORDS.map(([, model]) => model)]) {
+      if (await Model.exists({ accountId: job.accountId }).session(session)) throw contentRemovalError('integrity_check_failed');
+    }
+    const tombstoneKey = `deleted:${job.accountId}`;
+    if (await UgcProviderExecution.exists({ accountId: job.accountId, deletionFinancialRef: null }).session(session)) {
+      throw contentRemovalError('integrity_check_failed');
+    }
+    const result = await UgcCreatorAccount.updateOne(
+      { _id: job.accountId, deletionRef: job._id, creatorId: job.creatorId, platform: job.platform },
+      {
         $set: {
           status: 'archived',
           deletionStatus: 'completed',
@@ -739,45 +844,189 @@ async function advanceDeletion(idText, actorId) {
           platformAccountId: null,
           handle: null,
           normalizedAccountKey: tombstoneKey,
-          canonicalProfileUrl: `https://deleted.invalid/${String(job.accountId)}`,
-          verification: { displayName: '', biography: '', profileImageRef: '', reportedUsername: '', followerCount: null, followingCount: null, mediaCount: null, publicAccessibility: 'unknown' },
-          managementNotes: '',
-          tags: [],
-          audit: [{ action: 'account_deletion_completed', actorId: actorId || job.requestedBy, at: now, note: 'GuideXpert account data removed.' }],
-          updatedBy: actorId || job.requestedBy,
+          canonicalProfileUrl: `https://deleted.invalid/${job.accountId}`,
+          identityStatus: 'pending_verification',
+          syncStatus: 'never_synced',
         },
-        $unset: { archiveLifecycle: 1, autoOnboarding: 1 },
-      });
-      if (!result.matchedCount) return await block(job, 'tombstone_integrity_failed');
-      const completed = await UgcAccountDeletion.findOneAndUpdate({ _id: job._id, leaseToken }, {
-        $set: { status: 'completed', completedAt: now, phase: 'completed', failureCode: null, leaseToken: null, leaseExpiresAt: null },
-      }, { new: true }).lean();
-      return publicDeletion(completed || await UgcAccountDeletion.findById(job._id).lean());
-    }
-    return await refreshJob(job._id);
-  } catch (err) {
-    const code = err && (err.codeName === 'IllegalOperation' || err.code === 20 || /transaction numbers are only allowed/i.test(err.message || ''))
-      ? 'transactions_required'
-      : 'processing_failed';
-    return await block(job, code);
-  }
+        $unset: {
+          archiveLifecycle: 1, autoOnboarding: 1, verification: 1, managementNotes: 1,
+          tags: 1, lastSyncedAt: 1, initialCollectionMode: 1, priority: 1, audit: 1, workRevision: 1,
+        },
+      },
+      { session },
+    );
+    if (!result.matchedCount) throw contentRemovalError('tombstone_integrity_failed');
+    await checkpoint(job, { status: 'completed', completedAt: now, phase: 'completed', blockers: null }, session);
+  });
 }
 
-async function block(job, code, progress = null) {
-  await setJobStatus(job, 'blocked', code);
-  const current = await UgcAccountDeletion.findById(job._id).lean();
-  return { ...publicDeletion(current), ...(progress ? { progress } : {}) };
+async function advanceDeletion(idText, options = {}) {
+  const id = parseId(idText, 'Deletion reference');
+  const now = options.now ? new Date(options.now) : new Date();
+  const deadline = options.deadline ?? Date.now() + 3000;
+  const leaseToken = crypto.randomUUID();
+  const job = await UgcAccountDeletion.findOneAndUpdate(
+    { _id: id, ...eligibleJob(now) },
+    {
+      $set: {
+        status: 'processing', leaseToken, lastDispatchedAt: now,
+        leaseExpiresAt: new Date(Date.now() + LEASE_MS), failureCode: null, nextAttemptAt: null, manualReviewRequired: false,
+      },
+    },
+    { new: true, timeoutMS: transactionTimeout(deadline) },
+  ).lean();
+  if (!job) return refreshJob(id);
+
+  try {
+    const account = await UgcCreatorAccount.findById(job.accountId)
+      .select('deletionRef deletionStatus creatorId platform')
+      .setOptions({ timeoutMS: transactionTimeout(deadline) }).lean();
+    if (!account) throw contentRemovalError('account_tombstone_missing');
+    if (String(account.deletionRef) !== String(job._id) || String(account.creatorId) !== String(job.creatorId)
+      || account.platform !== job.platform || !account.deletionStatus) {
+      throw contentRemovalError('account_lock_conflict');
+    }
+
+    if (['prepare', 'cancel_work', 'settle_work'].includes(job.phase)) {
+      await UgcSyncPolicy.updateOne(
+        { accountId: job.accountId }, { $set: { enabled: false, paused: true, nextEligibleAt: null } },
+        { timeoutMS: transactionTimeout(deadline) },
+      );
+      const blockers = await cancelAndMeasureWork(job, now, deadline);
+      if (Object.values(blockers).some(Boolean)) {
+        await checkpoint(job, { phase: 'settle_work' });
+        // Local envelopes depend on the provider operation. An ambiguous provider outcome should
+        // request reconciliation rather than retrying those envelopes indefinitely.
+        const reconciling = blockers.providers || blockers.classifications || blockers.mediaRecovery || blockers.mediaHandoffs;
+        let reason = 'work_in_flight';
+        if (!reconciling) {
+          if (blockers.providerReconciliation) reason = 'provider_reconciliation_required';
+          else if (blockers.classificationReconciliation) reason = 'classification_reconciliation_required';
+          else if (blockers.mediaReconciliation) reason = 'media_reconciliation_required';
+        }
+        await block(job, reason, now, blockers);
+      } else {
+        await checkpoint(job, { phase: 'account_records', blockers: null, retryCount: 0 });
+      }
+    } else if (job.phase === 'account_records') {
+      await removeAccountRecords(job, deadline);
+    } else if (job.phase === 'content_associations') {
+      const filter = { accountId: job.accountId };
+      const query = () => ({ timeoutMS: transactionTimeout(deadline) });
+      const [associations, observations] = await Promise.all([
+        UgcContentAssociation.find(filter, 'contentId', query()).limit(10).lean(),
+        UgcContentMetricSnapshot.find(filter, 'contentId', query()).limit(10).lean(),
+      ]);
+      const candidates = new Map([...associations, ...observations].map(({ contentId }) => [String(contentId), contentId]));
+      if (!candidates.size) await checkpoint(job, { phase: 'final_checks' });
+      for (const contentId of candidates.values()) {
+        if (deadline - Date.now() < 150) break;
+        await removeContent(job, contentId, deadline, now);
+      }
+    } else if (job.phase === 'final_checks') {
+      await finishDeletion(job, now, deadline);
+    } else {
+      throw contentRemovalError('invalid_deletion_phase');
+    }
+  } catch (err) {
+    const timedOut = err.code === 'deletion_deadline' || err.code === 50 || err.name === 'MongoOperationTimeoutError';
+    if (!timedOut && err.code !== 'deletion_lease_lost') {
+      const transactionsRequired = err.codeName === 'IllegalOperation' || err.code === 20 || /transaction numbers are only allowed/i.test(err.message || '');
+      const code = transactionsRequired ? 'transactions_required'
+        : (PERMANENT_FAILURES.has(err.code) || ['content_deletion_lock_busy', 'work_in_flight'].includes(err.code) ? err.code : 'processing_failed');
+      await block(job, code, now, err.blockers);
+    }
+  } finally {
+    await UgcAccountDeletion.updateOne(
+      { _id: job._id, leaseToken },
+      { $set: { leaseToken: null, leaseExpiresAt: null } },
+      { timeoutMS: 300 },
+    );
+  }
+  return refreshJob(id);
+}
+
+async function resumeDeletion(idText) {
+  const id = parseId(idText, 'Deletion reference');
+  const scheduled = await UgcAccountDeletion.findOneAndUpdate(
+    {
+      _id: id,
+      scope: 'account',
+      status: { $in: ['blocked', 'failed'] },
+      confirmationDigest: /^[a-f0-9]{64}$/,
+      previewId: { $type: 'objectId' },
+      requestedBy: { $type: 'objectId' },
+      $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: new Date() } }],
+    },
+    { $set: {
+      status: 'processing', failureCode: null, blockers: null, manualReviewRequired: false,
+      nextAttemptAt: null, leaseToken: null, leaseExpiresAt: null, retryCount: 0,
+    } },
+    { new: true, timeoutMS: 1000 },
+  ).lean();
+  if (scheduled) return publicDeletion(scheduled);
+  const current = await refreshJob(id);
+  if (['requested', 'processing', 'preparing', 'completed'].includes(current.status)) return current;
+  fail('resume_unavailable', 'This job cannot be resumed while it is being evaluated.', 409);
 }
 
 async function refreshJob(id) {
-  const current = await UgcAccountDeletion.findById(id).lean();
+  const current = await UgcAccountDeletion.findById(id).setOptions({ timeoutMS: 300 }).lean();
+  if (!current) fail('not_found', 'Deletion request not found.', 404);
   return publicDeletion(current);
 }
 
-async function finalize(job) {
-  const current = await UgcAccountDeletion.findById(job._id).lean();
-  if (current && current.status === 'completed') return publicDeletion(current);
-  return block(job, 'account_tombstone_missing');
+async function dispatchPendingDeletions(input = {}) {
+  const now = input.now ? new Date(input.now) : new Date();
+  const deadline = input.deadline ?? Date.now() + 3000;
+  const results = [];
+  if (deadline - Date.now() < 100) return { ok: true, processed: 0, code: 'invocation_budget', results };
+  const limit = Math.max(1, Math.min(Number.isInteger(input.limit) ? input.limit : 1, 3));
+  const eligible = await UgcAccountDeletion.find(eligibleJob(now))
+    .sort({ lastDispatchedAt: 1, requestedAt: 1, _id: 1 })
+    .limit(limit).select('_id').setOptions({ timeoutMS: transactionTimeout(deadline) }).lean();
+  for (const row of eligible) {
+    if (deadline - Date.now() < 100) break;
+    try {
+      const deletion = await advanceDeletion(String(row._id), { now, deadline });
+      results.push({ id: deletion.id, status: deletion.status, phase: deletion.phase, failureCode: deletion.failureCode });
+    } catch (error) {
+      results.push({ id: String(row._id), status: 'error', code: typeof error.code === 'string' ? error.code : 'deletion_dispatch_failed' });
+    }
+  }
+  return { ok: results.every((result) => result.status !== 'error'), processed: results.length, results };
+}
+
+// Existing provider runs can outlive a synchronization or verification row. Poll only work belonging
+// to an authorized deletion that was just examined, without starting new runs or fetching a dataset.
+async function reconcileDeletionProviders(id, engine, options = {}) {
+  const job = await UgcAccountDeletion.findOne({ _id: id, scope: 'account', status: 'blocked' })
+    .select('accountId blockers').setOptions({ timeoutMS: 250 }).lean();
+  if (!job) return;
+  if (job.blockers?.providers > 0 && typeof engine?.pollDue === 'function' && typeof engine?.recoverInterrupted === 'function') {
+    await engine.recoverInterrupted({ accountId: job.accountId, limit: 1 });
+    await engine.pollDue({ accountId: job.accountId, limit: 1, workerId: 'ugc-deletion-reconcile' });
+    return;
+  }
+  if (!job.blockers?.mediaRecovery || (!options.allowLiveProvider && !options.adapter)) return;
+  const candidates = await UgcContentAssociation.aggregate([
+    { $match: { accountId: job.accountId } },
+    { $project: { contentId: 1 } },
+    { $unionWith: { coll: 'ugc_content_metric_snapshots', pipeline: [
+      { $match: { accountId: job.accountId } }, { $project: { contentId: 1 } },
+    ] } },
+    { $lookup: { from: 'ugc_media_recoveries', localField: 'contentId', foreignField: 'contentId', as: 'recovery' } },
+    { $unwind: '$recovery' },
+    { $match: { 'recovery.state': 'run_submitted', 'recovery.runId': { $type: 'string' } } },
+    { $limit: 4 },
+  ]).option({ timeoutMS: 250 });
+  for (const row of candidates) {
+    const { contentHasEligibleAccount } = require('./contentWorkGate');
+    if (await contentHasEligibleAccount(row.contentId)) continue;
+    const { reconcileDeletedContentRecovery } = require('./media/recovery');
+    await reconcileDeletedContentRecovery(row.recovery, options);
+    break;
+  }
 }
 
 async function listDeletionHistory({ page = '1', limit = '20' } = {}) {
@@ -809,7 +1058,9 @@ module.exports = {
   listAccounts,
   createDeletionPreview,
   confirmDeletion,
-  advanceDeletion,
+  resumeDeletion,
+  dispatchPendingDeletions,
+  reconcileDeletionProviders,
   listDeletionHistory,
   listPendingDeletions,
   deletionImpact,

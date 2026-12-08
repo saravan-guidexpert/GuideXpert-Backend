@@ -333,7 +333,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
   };
 }
 
-function createLiveInstagramAdapter(env = process.env) {
+function createLiveInstagramAdapter(env = process.env, options = {}) {
   assertLiveProviderAllowed(env);
   if (!env.APIFY_API_TOKEN || !env.UGC_INSTAGRAM_PRIMARY_ACTOR) {
     throw providerError('invalid_configuration', 'Instagram provider configuration is incomplete.', { retryable: false });
@@ -345,7 +345,7 @@ function createLiveInstagramAdapter(env = process.env) {
     throw providerError('fallback_disabled', 'Provider fallback must stay disabled.', { retryable: false });
   }
   const { createProductionInstagramTransport } = require('./productionTransport');
-  const transport = createProductionInstagramTransport(env);
+  const transport = createProductionInstagramTransport(env, fetch, options.requestTimeoutMs);
   return createInstagramAdapter({
     request: transport.instagramRequest.bind(transport),
     actorId: env.UGC_INSTAGRAM_PRIMARY_ACTOR,

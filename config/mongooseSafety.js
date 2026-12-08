@@ -23,6 +23,7 @@
  * itself, so it cannot be bypassed by passing options.
  */
 
+const { assertDatabaseRuntime } = require('./deploymentRuntime');
 const mongoose = require('mongoose');
 
 const LOCAL_HOST_PATTERN = /(^|\/\/|@)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|\/|$)/i;
@@ -45,7 +46,8 @@ function describeUri(uri) {
 if (!mongoose.__guidexpertIndexSafetyInstalled) {
   const originalConnect = mongoose.connect.bind(mongoose);
 
-  mongoose.connect = function guardedConnect(uri, options = {}, ...rest) {
+  mongoose.connect = async function guardedConnect(uri, options = {}, ...rest) {
+    assertDatabaseRuntime();
     const local = isLocalUri(uri);
     const allowAutoIndex = local || overrideAllowed();
 

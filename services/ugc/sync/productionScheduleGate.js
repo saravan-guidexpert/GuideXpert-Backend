@@ -1,5 +1,7 @@
 'use strict';
 
+const { isProductionVercel, hostedSideEffectsBlocked } = require('../../../config/deploymentRuntime');
+
 const ATLAS_HOST = /mongodb\.net|mongodb-dev\.net|\.atlas/i;
 
 function connectionIdentity(connection) {
@@ -32,7 +34,7 @@ function evaluateScheduledProductionGate(env = {}, identity = {}) {
   if (!env || env.UGC_EMERGENCY_PAUSE === 'true') {
     return { ok: false, code: 'emergency_disabled' };
   }
-  if (env.VERCEL !== '1' && !env.VERCEL_ENV) return { ok: false, code: 'production_runtime_required' };
+  if (hostedSideEffectsBlocked(env) || !isProductionVercel(env)) return { ok: false, code: 'production_runtime_required' };
   if (env.UGC_ENABLED !== 'true') return { ok: false, code: 'ugc_disabled' };
   if (env.UGC_WATCHER_HANDOVER !== 'released') return { ok: false, code: 'local_watcher_handover_required' };
   if (env.UGC_SCOPED_VALIDATION_DB !== 'true') return { ok: false, code: 'ugc_database_mismatch' };
@@ -50,6 +52,7 @@ function evaluateScheduledProductionGate(env = {}, identity = {}) {
 
 function decideScheduledMode(env = {}, identity = {}) {
   if (env && env.UGC_EMERGENCY_PAUSE === 'true') return { ok: false, code: 'emergency_disabled' };
+  if (hostedSideEffectsBlocked(env)) return { ok: false, code: 'production_runtime_required' };
   const simulation = env && env.UGC_SCHEDULED_SIMULATION === 'fixture' && !env.VERCEL && !env.VERCEL_ENV;
   if (simulation) {
     if (!disposableDatabase(identity)) return { ok: false, code: 'provider_execution_disabled' };

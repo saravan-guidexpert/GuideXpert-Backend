@@ -33,6 +33,7 @@ function nullableRunId(value) {
 }
 
 const ugcProviderExecutionSchema = new mongoose.Schema({
+  deletionFinancialRef: { type: mongoose.Schema.Types.ObjectId, default: null },
   creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcCreator', required: true },
   accountId: { type: mongoose.Schema.Types.ObjectId, ref: 'UgcCreatorAccount', required: true },
   platform: { type: String, enum: ['instagram', 'youtube'], required: true },

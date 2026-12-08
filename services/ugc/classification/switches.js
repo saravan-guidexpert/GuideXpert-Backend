@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../config/deploymentRuntime');
+
 /**
  * Genre classification, video download and transcription are capabilities that are on in code. They are not
  * read from the environment, so a deployment cannot leave them off by omission.
@@ -13,15 +15,15 @@ const MEDIA_DOWNLOAD_ENABLED = true;
 const TRANSCRIPTION_ENABLED = true;
 
 function classificationEnabled() {
-  return CLASSIFICATION_ENABLED === true;
+  return !hostedSideEffectsBlocked() && CLASSIFICATION_ENABLED === true;
 }
 
 function mediaDownloadEnabled() {
-  return MEDIA_DOWNLOAD_ENABLED === true;
+  return !hostedSideEffectsBlocked() && MEDIA_DOWNLOAD_ENABLED === true;
 }
 
 function transcriptionEnabled() {
-  return TRANSCRIPTION_ENABLED === true;
+  return !hostedSideEffectsBlocked() && TRANSCRIPTION_ENABLED === true;
 }
 
 module.exports = {

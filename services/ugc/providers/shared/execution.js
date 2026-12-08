@@ -1,9 +1,11 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../../config/deploymentRuntime');
+
 const { providerError } = require('./errors');
 
 function assertLiveProviderAllowed(env = process.env) {
-  if (!env || env.UGC_ENABLED !== 'true' || env.UGC_PROVIDER_EXECUTION_ENABLED !== 'true') {
+  if (!env || hostedSideEffectsBlocked(env) || env.UGC_ENABLED !== 'true' || env.UGC_PROVIDER_EXECUTION_ENABLED !== 'true') {
     throw providerError('provider_execution_disabled', 'Provider execution is disabled.', { retryable: false });
   }
 }

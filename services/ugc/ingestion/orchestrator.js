@@ -1,12 +1,12 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const crypto = require('crypto');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const { recordAccountSyncOutcome } = require('./accountSyncStatus');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcIngestion = require('../../../models/UgcIngestion');
-const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const { sanitizeError } = require('../execution/sanitize');
 const { persistAccountMetrics, persistContentItem, persistNormalizedResult } = require('../persistence/ingest');
 const { fingerprintResult } = require('./fingerprint');
@@ -70,11 +70,11 @@ async function claimIngestion(execution, fingerprint, options) {
     resultFingerprint: fingerprint,
     progress: { total: options.total, completedKeys: [], failed: [] },
   };
-  try {
-    await UgcIngestion.create({ ...base, status: 'pending', attemptCount: 0 });
-  } catch (err) {
-    if (!isMongoDuplicateKeyError(err)) throw err;
-  }
+  await UgcIngestion.updateOne(
+    { executionId: execution._id },
+    { $setOnInsert: { ...base, status: 'pending', attemptCount: 0 } },
+    { upsert: true, session: options.session },
+  );
   const token = crypto.randomBytes(16).toString('hex');
   const claimed = await UgcIngestion.findOneAndUpdate(
     {
@@ -97,7 +97,7 @@ async function claimIngestion(execution, fingerprint, options) {
       },
       $inc: { attemptCount: 1 },
     },
-    { new: true }
+    { new: true, session: options.session }
   ).lean();
   if (!claimed) return failure('claim_rejected', 'Another ingestion worker holds this execution.');
   return { ok: true, ingestion: claimed, token };
@@ -130,7 +130,7 @@ async function ingestExecution(executionId, options = {}) {
   if (!execution) return failure('execution_not_found', 'The source execution does not exist.');
   if (REJECTED_EXECUTION.has(execution.status) || !SUPPORTED.has(execution.operation)) {
     const code = SUPPORTED.has(execution.operation) ? 'execution_not_succeeded' : 'operation_not_supported';
-    await UgcIngestion.updateOne(
+    await withAccountWrite(execution.accountId, (session) => UgcIngestion.updateOne(
       { executionId: execution._id, status: { $nin: ['completed', 'processing'] } },
       {
         $setOnInsert: {
@@ -147,8 +147,8 @@ async function ingestExecution(executionId, options = {}) {
           error: { code, message: 'This execution is not eligible for ingestion.' },
         },
       },
-      { upsert: true }
-    );
+      { upsert: true, session }
+    ), { allowArchived: true });
     return failure(code, 'This execution is not eligible for ingestion.');
   }
   const plan = planFor(execution);
@@ -167,7 +167,10 @@ async function ingestExecution(executionId, options = {}) {
     }
     return { ok: true, replayed: true, status: 'completed', ingestion: existing };
   }
-  const claim = await claimIngestion(execution, fingerprint, { ...options, total: (plan.profile ? 1 : 0) + plan.content.length });
+  const claim = await withAccountWrite(execution.accountId, (session) => claimIngestion(
+    execution, fingerprint, { ...options, session, total: (plan.profile ? 1 : 0) + plan.content.length },
+  ), { allowArchived: true });
+  if (!claim) return failure('account_deletion_in_progress', 'The account is no longer eligible for ingestion.');
   if (!claim.ok) return claim;
   try {
     return await runClaimed(claim.ingestion, claim.token, execution, plan, options);
@@ -191,7 +194,9 @@ async function ingestExecution(executionId, options = {}) {
 async function runClaimed(ingestion, token, execution, plan, options) {
   const account = await UgcCreatorAccount.findById(execution.accountId).lean();
   const creator = account ? await UgcCreator.findById(account.creatorId).lean() : null;
-  if (!account || account.status !== 'active') {
+  const submittedBeforeArchive = account?.status === 'archived' && account.archivedAt
+    && (execution.submittedAt || execution.createdAt) <= account.archivedAt;
+  if (!account || account.deletionStatus || (account.status !== 'active' && !submittedBeforeArchive)) {
     return finish(ingestion, token, 'failed', 'account_unavailable', 'The tracked account is not active.', options);
   }
   if (!creator || creator.status !== 'active') {

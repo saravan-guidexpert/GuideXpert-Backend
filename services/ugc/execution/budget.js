@@ -8,8 +8,8 @@ function dayKeyFrom(date) {
   return new Date(date).toISOString().slice(0, 10);
 }
 
-async function findExistingReservation(provider, executionId) {
-  return UgcBudgetDay.findOne({ provider, executionIds: executionId }).sort({ dayKey: 1 }).lean();
+async function findExistingReservation(provider, executionId, session = null) {
+  return UgcBudgetDay.findOne({ provider, executionIds: executionId }).sort({ dayKey: 1 }).session(session).lean();
 }
 
 /**
@@ -18,26 +18,30 @@ async function findExistingReservation(provider, executionId) {
  * Existing day rows may still carry old limit fields. They are ignored and left as history.
  * The signature keeps the old policy argument so callers do not change; its limits are not read.
  */
-async function reserveExecution({ dayKey, provider, executionId, usd, quota }) {
+async function reserveExecution({ dayKey, provider, executionId, usd, quota, session = null }) {
   const amount = Number.isFinite(usd) && usd > 0 ? usd : 0;
   const units = Number.isFinite(quota) && quota > 0 ? quota : 0;
-  const existing = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
+  const existing = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).session(session).lean();
   if (existing) return { ok: true, already: true, day: existing };
   const filter = { dayKey, provider, executionIds: { $ne: executionId } };
   const update = {
     $inc: { reservedUsd: amount, reservedQuota: units },
     $addToSet: { executionIds: executionId },
   };
+  if (session) {
+    const day = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true, session });
+    if (day) return { ok: true, day };
+  }
   try {
-    const day = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true, upsert: true, setDefaultsOnInsert: true });
+    const day = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true, upsert: true, setDefaultsOnInsert: true, session });
     return { ok: true, day };
   } catch (err) {
-    if (!isMongoDuplicateKeyError(err)) throw err;
+    if (session || !isMongoDuplicateKeyError(err)) throw err;
   }
   // The day row exists (a concurrent reservation created it, or this execution is already on it).
   const raced = await UgcBudgetDay.findOneAndUpdate(filter, update, { new: true });
   if (raced) return { ok: true, day: raced };
-  const afterRace = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).lean();
+  const afterRace = await UgcBudgetDay.findOne({ dayKey, provider, executionIds: executionId }).session(session).lean();
   if (afterRace) return { ok: true, already: true, day: afterRace };
   return { ok: false, code: 'budget_ledger_unavailable' };
 }
@@ -66,6 +70,23 @@ async function accountQuota(input, attempt = 0) {
   if (updated) return { ok: true, day: updated, delta };
   if (attempt >= 2) return { ok: false, code: 'quota_conflict' };
   return accountQuota(input, attempt + 1);
+}
+
+async function closeUnsubmittedReservation(execution, session) {
+  const provider = execution.ledgerProvider || execution.provider;
+  const day = await findExistingReservation(provider, execution._id, session);
+  if (!day) return;
+  await UgcBudgetDay.updateOne(
+    { _id: day._id, settledExecutionIds: { $ne: execution._id } },
+    {
+      $inc: {
+        reservedUsd: -(execution.reservedUsd || execution.maxApprovedUsd || 0),
+        reservedQuota: -(execution.reservedQuotaUnits || execution.estimatedQuotaUnits || 0),
+      },
+      $addToSet: { settledExecutionIds: execution._id },
+    },
+    { session },
+  );
 }
 
 async function settleKnownCharge({ dayKey, provider, executionId, reservedUsd, actualUsd }) {
@@ -211,6 +232,7 @@ module.exports = {
   reserveExecution,
   accountQuota,
   settleKnownCharge,
+  closeUnsubmittedReservation,
   restrictForOverCap,
   markChargeUnsettled,
   readDay,

@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const crypto = require('crypto');
 const UgcOperationRequest = require('../../../models/UgcOperationRequest');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
@@ -143,28 +144,32 @@ async function reserveOne(policy, input, now) {
 
   let synchronization = null;
   try {
-    synchronization = await UgcSynchronization.create({
-      accountId: eligible.account._id,
-      creatorId: eligible.account.creatorId,
-      platform: 'instagram',
-      intent: 'scheduled',
-      scope: 'full',
-      status: 'pending',
-      startedAt: now,
-      claimExpiresAt: new Date(0),
-      notBefore: decision.notBefore,
-      occurrenceWindow: decision.window.name,
-      occurrenceIstDate: decision.window.istDate,
-      occurrenceClosesAt: decision.window.close,
+    const reserved = await withAccountWrite(policy.accountId, async (session) => {
+      [synchronization] = await UgcSynchronization.create([{
+        accountId: eligible.account._id,
+        creatorId: eligible.account.creatorId,
+        platform: 'instagram',
+        intent: 'scheduled',
+        scope: 'full',
+        status: 'pending',
+        startedAt: now,
+        claimExpiresAt: new Date(0),
+        notBefore: decision.notBefore,
+        occurrenceWindow: decision.window.name,
+        occurrenceIstDate: decision.window.istDate,
+        occurrenceClosesAt: decision.window.close,
+      }], { session });
+      await UgcOperationRequest.create([{
+        requestKey: occurrence,
+        accountId: eligible.account._id,
+        operation: 'synchronize',
+        actorId: systemActorObjectId(),
+        synchronizationId: synchronization._id,
+        status: 'accepted',
+      }], { session });
+      return synchronization;
     });
-    await UgcOperationRequest.create({
-      requestKey: occurrence,
-      accountId: eligible.account._id,
-      operation: 'synchronize',
-      actorId: systemActorObjectId(),
-      synchronizationId: synchronization._id,
-      status: 'accepted',
-    });
+    if (!reserved) return failure('account_unavailable', 'The account no longer accepts scheduled work.');
     return {
       ok: true,
       created: true,

@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const { isMongoDuplicateKeyError } = require('../../../utils/mongoDuplicateKey');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcOperationRequest = require('../../../models/UgcOperationRequest');
@@ -23,7 +24,11 @@ function blocked(code, message) {
 
 async function claimRequest(requestKey, accountId, operation) {
   try {
-    const created = await UgcOperationRequest.create({ requestKey, accountId, operation, status: 'accepted' });
+    const created = await withAccountWrite(accountId, async (session) => {
+      const [row] = await UgcOperationRequest.create([{ requestKey, accountId, operation, status: 'accepted' }], { session });
+      return row;
+    });
+    if (!created) return { owner: false, unavailable: true };
     return { owner: true, request: created.toObject() };
   } catch (err) {
     if (!isMongoDuplicateKeyError(err)) throw err;
@@ -47,6 +52,7 @@ async function requestOperationalSynchronization(input = {}) {
   const financial = evaluateFinancialReadiness(input.financial || {});
   if (!financial.ok) return financial;
   const claim = await claimRequest(input.requestKey, account._id, input.operation);
+  if (claim.unavailable) return blocked('account_unavailable', 'The account is no longer eligible.');
   if (!claim.owner) {
     const existing = claim.request && claim.request.synchronizationId
       ? await UgcSynchronization.findById(claim.request.synchronizationId).lean()

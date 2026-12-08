@@ -1,5 +1,7 @@
 'use strict';
 
+const { isProductionVercel, hostedSideEffectsBlocked } = require('../../../config/deploymentRuntime');
+
 /**
  * Production (Vercel) provider activation.
  * Distinct from localExecutionActivation — local and production are mutually exclusive.
@@ -8,7 +10,7 @@ function productionExecutionActivation(env = process.env) {
   if (!env) {
     return { ok: false, code: 'live_execution_disabled', message: 'Production provider execution remains disabled.' };
   }
-  if (!(env.VERCEL || env.VERCEL_ENV)) {
+  if (hostedSideEffectsBlocked(env) || !isProductionVercel(env)) {
     return { ok: false, code: 'production_runtime_required', message: 'Production execution requires the Vercel runtime.' };
   }
   if (env.UGC_ENABLED !== 'true') {
@@ -42,6 +44,7 @@ function productionExecutionActivation(env = process.env) {
 }
 
 function executionActivation(env = process.env) {
+  if (hostedSideEffectsBlocked(env)) return productionExecutionActivation(env);
   const { localExecutionActivation } = require('./localActivation');
   const local = localExecutionActivation(env);
   if (local.ok) return local;

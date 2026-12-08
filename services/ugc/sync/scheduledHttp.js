@@ -133,26 +133,64 @@ async function runDispatchRequest(input = {}) {
   const mode = decideScheduledMode(env, identity);
   if (!mode.ok) return disabled(mode.code);
   const started = Date.now();
-  await migrateOnce(mode, input, env, input.now || new Date());
+  const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
+  const now = input.now || (fixture && fixture.now ? fixture.now() : new Date());
+  await migrateOnce(mode, input, env, now);
   const automation = await readAutomation(input, env);
   // Emergency stop ends everything. A pause stops new work but lets running provider operations finish.
   if (automation.settings.emergencyStop.active) return skipped('emergency_stop');
-  const fixture = mode.mode === 'simulation' ? readScheduledSimulation() : null;
+  // Confirmed deletion jobs are independent of browser sessions and provider credentials. Advance at most one
+  // durable job step per existing dispatcher invocation, using the lifecycle service's lease and checkpoints.
+  const budgetMs = Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : 20000;
+  const functionBudgetMs = Number.isFinite(input.functionBudgetMs)
+    ? input.functionBudgetMs
+    : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
+  const functionRemaining = () => functionBudgetMs - (Date.now() - started);
+  let accountDeletions;
+  try {
+    const lifecycle = require('../accountLifecycle');
+    accountDeletions = await lifecycle.dispatchPendingDeletions({ now, limit: 1, deadline: Date.now() + Math.min(1500, functionRemaining() - 350) });
+  } catch (err) {
+    accountDeletions = {
+      ok: false,
+      processed: 0,
+      code: (err && err.code) || 'deletion_dispatch_failed',
+      results: [],
+    };
+  }
   let engine = input.engine || (fixture && fixture.engine) || null;
   if (!engine && mode.mode === 'production') {
     try {
       engine = createLiveExecutionEngine(env);
     } catch (err) {
-      return disabled((err && err.code) || 'provider_execution_disabled');
+      const result = disabled((err && err.code) || 'provider_execution_disabled');
+      return { ...result, body: { ...result.body, accountDeletions } };
     }
   }
-  if (!engine || engine.live === true) return disabled('provider_execution_disabled');
-  const now = input.now || (fixture && fixture.now ? fixture.now() : new Date());
-  const budgetMs = Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : 20000;
-  const advanced = await dispatchDurableOperations({
+  if (!engine || engine.live === true) {
+    const result = disabled('provider_execution_disabled');
+    return { ...result, body: { ...result.body, accountDeletions } };
+  }
+  const blockedDeletion = accountDeletions.results.find((row) => row.status === 'blocked');
+  const settlementBudget = Math.min(1200, functionRemaining() - 15000);
+  if (blockedDeletion && settlementBudget >= 200) {
+    try {
+      const { reconcileDeletionProviders } = require('../accountLifecycle');
+      const settlementEngine = mode.mode === 'production' && !input.engine
+        ? createLiveExecutionEngine(env, { invocationBudgetMs: settlementBudget, requestTimeoutMs: settlementBudget })
+        : engine;
+      await reconcileDeletionProviders(blockedDeletion.id, settlementEngine, {
+        env, requestTimeoutMs: Math.min(600, settlementBudget), allowLiveProvider: mode.mode === 'production',
+      });
+    } catch {
+      // The durable execution and deletion checkpoints retain the unresolved work for the next pass.
+    }
+  }
+  const providerBudget = Math.min(budgetMs, Number.isFinite(input.functionBudgetMs) ? functionRemaining() : budgetMs);
+  const advanced = providerBudget <= 0 ? { ok: true, executed: false, results: [] } : await dispatchDurableOperations({
     engine,
     now: () => now,
-    invocationBudgetMs: budgetMs,
+    invocationBudgetMs: providerBudget,
     batchSize: 5,
     concurrency: 3,
     workerId: 'ugc-dispatch',
@@ -165,10 +203,6 @@ async function runDispatchRequest(input = {}) {
   }
   // Multimedia needs the real function budget, not the short provider-polling budget. The polling budget
   // (default 20 s) is below the same-invocation floor, so using it left every deferred handoff unprocessed.
-  const functionBudgetMs = Number.isFinite(input.functionBudgetMs)
-    ? input.functionBudgetMs
-    : (Number.isFinite(input.invocationBudgetMs) ? input.invocationBudgetMs : VERCEL_FUNCTION_MAX_MS - SAFETY_MARGIN_MS);
-  const functionRemaining = () => functionBudgetMs - (Date.now() - started);
   // A confirmed historical collection advances in bounded batches after scheduled synchronization and never
   // changes what that synchronization does. First reconcile any verified auto-onboarding accounts whose
   // historical finalization was interrupted.
@@ -279,6 +313,7 @@ async function runDispatchRequest(input = {}) {
       code: advancedCode || (recoveredCreated ? 'scheduled' : 'no_work'),
       executed: advanced.executed === true,
       providerRequests: 0,
+      accountDeletions,
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,

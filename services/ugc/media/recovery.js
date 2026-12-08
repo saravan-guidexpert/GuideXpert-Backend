@@ -2,6 +2,7 @@
 
 const UgcMediaRecovery = require('../../../models/UgcMediaRecovery');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
+const { withContentWrite } = require('../contentWorkGate');
 const UgcBudgetDay = require('../../../models/UgcBudgetDay');
 const { peekMediaHandoff, captureMediaHandoffFromRaw, extractRawActorMedia } = require('./handoff');
 
@@ -45,7 +46,7 @@ function liveAdapter(options) {
   if (options.allowLiveProvider !== true) return null;
   try {
     const { createLiveInstagramAdapter } = require('../providers/instagram/adapter');
-    return createLiveInstagramAdapter(options.env || process.env);
+    return createLiveInstagramAdapter(options.env || process.env, { requestTimeoutMs: options.requestTimeoutMs });
   } catch {
     return null;
   }
@@ -71,7 +72,9 @@ async function capture(item, content, options) {
   if (!hasReference) return { ok: false, code: 'historical_video_url_missing' };
   const allExpired = [extracted.video, extracted.thumbnail, ...(extracted.carousel || [])].filter((row) => row && row.ok).every((row) => row.expired === true);
   if (allExpired) return { ok: false, code: 'media_expired', expired: true };
-  const captured = await captureMediaHandoffFromRaw(item, identity, options);
+  const { contentHasEligibleAccount } = require('../contentWorkGate');
+  if (!(await contentHasEligibleAccount(content._id))) return { ok: false, code: 'account_unavailable' };
+  const captured = await captureMediaHandoffFromRaw(item, identity, { ...options, guardContent: true });
   const ready = captured && captured.receipt && captured.receipt.readyCount > 0;
   if (!ready) return { ok: false, code: (captured && captured.code) || 'media_handoff_capture_failed' };
   return { ok: true };
@@ -148,11 +151,12 @@ async function recoverMedia(content, attempt, options = {}) {
   if (handoff && handoff.readyCount > 0) return { ok: true, tier: 'handoff' };
 
   const permalink = content.permalink && content.permalink.availability === 'present' ? content.permalink.value : null;
-  let recovery = await UgcMediaRecovery.findOneAndUpdate(
+  let recovery = await withContentWrite(content._id, (session) => UgcMediaRecovery.findOneAndUpdate(
     { contentId: content._id },
     { $setOnInsert: { contentId: content._id, platformContentId: String(content.platformContentId), state: 'none' } },
-    { upsert: true, new: true }
-  ).lean();
+    { upsert: true, new: true, session }
+  ).lean());
+  if (!recovery) return { ok: false, code: 'account_unavailable' };
   if (recovery.state === 'expired') return { ok: false, code: 'media_expired', terminal: true };
 
   const adapter = liveAdapter(options);
@@ -183,11 +187,11 @@ async function recoverMedia(content, attempt, options = {}) {
 
   // Tier 3: at most one new run for this post.
   if (!permalink) return { ok: false, code: 'permalink_missing' };
-  const claimed = await UgcMediaRecovery.findOneAndUpdate(
+  const claimed = await withContentWrite(content._id, (session) => UgcMediaRecovery.findOneAndUpdate(
     { contentId: content._id, attempts: 0, runId: null },
     { $set: { state: 'run_submitted', tier: 'apify_run', lastCode: 'run_claimed', lastAt: now }, $inc: { attempts: 1 } },
-    { new: true }
-  ).lean();
+    { new: true, session }
+  ).lean());
   if (!claimed) return { ok: false, code: 'media_run_pending', deferred: true };
   let submitted;
   try {
@@ -234,4 +238,37 @@ async function markMediaExpired(contentId, code, now = new Date()) {
   return { expired: false };
 }
 
-module.exports = { RECOVERY_LEDGER, recoverMedia, markMediaExpired };
+async function reconcileDeletedContentRecovery(recovery, options) {
+  if (!recovery?.runId) return;
+  const adapter = liveAdapter(options);
+  if (!adapter) return;
+  const run = await adapter.getRun(recovery.runId);
+  if (!run || !['succeeded', 'failed', 'aborted', 'timed_out'].includes(run.outcome)) return;
+  const charged = typeof run.actualChargedUsd === 'number' ? run.actualChargedUsd : null;
+  const session = await UgcMediaRecovery.db.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const state = await UgcMediaRecovery.findOneAndUpdate(
+        { _id: recovery._id, state: 'run_submitted', runId: recovery.runId },
+        { $set: {
+          state: run.outcome === 'succeeded' ? 'recovered' : 'failed',
+          lastCode: 'account_deletion_settled',
+          lastAt: new Date(),
+          ...(charged == null ? {} : { chargeState: 'known', confirmedUsd: charged }),
+        } },
+        { new: false, session },
+      ).lean();
+      if (state && state.chargeState !== 'known' && charged != null) {
+        await UgcBudgetDay.updateOne(
+          { provider: RECOVERY_LEDGER, dayKey: dayKeyOf(state.lastAt || new Date()) },
+          { $inc: { settledUsd: charged - (state.estimatedUsd || 0) } },
+          { upsert: true, session },
+        );
+      }
+    }, { timeoutMS: 500 });
+  } finally {
+    await session.endSession();
+  }
+}
+
+module.exports = { reconcileDeletedContentRecovery, RECOVERY_LEDGER, recoverMedia, markMediaExpired };

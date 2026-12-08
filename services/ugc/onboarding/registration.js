@@ -231,7 +231,7 @@ async function updateInfluencer(actorId, accountId, input = {}) {
   if (tags !== undefined) set.tags = tags;
   if (input.priority) set.priority = input.priority;
   const account = await UgcCreatorAccount.findOneAndUpdate(
-    { _id: accountId, platform: 'instagram' },
+    { _id: accountId, platform: 'instagram', deletionStatus: null },
     { $set: set, $push: { audit: { action: 'metadata_updated', actorId, at: new Date(), note: 'Internal metadata only.' } } },
     { new: true }
   ).lean();
@@ -250,7 +250,7 @@ async function archiveInfluencer(actorId, accountId) {
   if (!actorId || !mongoose.Types.ObjectId.isValid(String(accountId))) return failure('invalid_id', 'The influencer was not found.');
   const now = new Date();
   const account = await UgcCreatorAccount.findOneAndUpdate(
-    { _id: accountId, platform: 'instagram' },
+    { _id: accountId, platform: 'instagram', deletionStatus: null },
     {
       $set: {
         status: 'archived',

@@ -1,3 +1,4 @@
+const { assertDatabaseRuntime } = require('./deploymentRuntime');
 const mongoose = require('mongoose');
 require('./mongooseSafety');
 const { createConnectionGate } = require('../utils/mongoConnectionGate');
@@ -169,6 +170,7 @@ const gate = createConnectionGate({
  * and openUri() does not wait when readyState is already "connecting".
  */
 async function connectDB() {
+  assertDatabaseRuntime();
   installConnectionListeners();
   if (mongoose.connection.readyState === 1) return mongoose.connection;
   await gate.ensure();

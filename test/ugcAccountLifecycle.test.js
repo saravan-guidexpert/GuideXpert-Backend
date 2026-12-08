@@ -37,6 +37,9 @@ const UgcDataDeletionRequest = require('../models/UgcDataDeletionRequest');
 const UgcAccountDeletionPreview = require('../models/UgcAccountDeletionPreview');
 const UgcAccountDeletion = require('../models/UgcAccountDeletion');
 const { contentHasEligibleAccount } = require('../services/ugc/contentWorkGate');
+const { dispatchPendingDeletions, reconcileDeletionProviders } = require('../services/ugc/accountLifecycle');
+const { withAccountWrite } = require('../services/ugc/accountWriteGate');
+const { handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
 const creatorService = require('../services/ugc/creatorService');
 const routes = require('../routes/ugcAdminRoutes');
 
@@ -61,6 +64,7 @@ function makeAdmin({ superAdmin = false, sections = [] } = {}) {
 const admin = makeAdmin({ sections: ['ugc'] });
 const superAdmin = makeAdmin({ superAdmin: true });
 const outsider = makeAdmin({ sections: ['leads'] });
+const secondSuperAdmin = makeAdmin({ superAdmin: true });
 const allModels = [
   UgcCreator, UgcCreatorAccount, UgcContent, UgcContentAssociation,
   UgcContentMetricSnapshot, UgcAccountMetricSnapshot, UgcContentClassification,
@@ -464,13 +468,15 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     assert.equal((await UgcCreatorAccount.findById(unrelatedYoutube._id)).status, 'active');
 
     let deletion = confirmed.body.deletion;
+    const deletionId = deletion.id;
+    const oldPoll = await request(`/api/admin/ugc/account-lifecycle/deletions/${deletion.id}/advance`, {
+      token: tokenFor(superAdmin), method: 'POST', body: {},
+    });
+    assert.equal(oldPoll.status, 400);
+    assert.equal((await UgcAccountDeletion.findById(deletion.id)).status, 'requested');
     for (let attemptIndex = 0; deletion.status !== 'completed' && attemptIndex < 12; attemptIndex += 1) {
-      await UgcAccountDeletion.updateOne({ _id: deletion.id }, { $set: { leaseExpiresAt: new Date(0) } });
-      const response = await request(`/api/admin/ugc/account-lifecycle/deletions/${deletion.id}/advance`, {
-        token: tokenFor(superAdmin), method: 'POST', body: {},
-      });
-      assert.equal(response.status, 200);
-      deletion = response.body.deletion;
+      await dispatchPendingDeletions();
+      deletion = await UgcAccountDeletion.findById(deletionId).lean();
       assert.notEqual(deletion.status, 'blocked', JSON.stringify({ code: deletion.failureCode, phase: deletion.phase, removedCounts: deletion.removedCounts }));
     }
     assert.equal(deletion.status, 'completed');
@@ -485,7 +491,7 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     assert.equal(tombstone.deletionStatus, 'completed');
     assert.equal(tombstone.platformAccountId, null);
     assert.equal(tombstone.handle, null);
-    assert.equal(tombstone.verification.reportedUsername, '');
+    assert.equal(tombstone.verification, undefined);
     assert.equal(await UgcContent.countDocuments({ _id: shared._id }), 1);
     assert.equal(await UgcContentAssociation.countDocuments({ contentId: shared._id }), 1);
     assert.equal(await UgcContentClassification.countDocuments({ _id: sharedClassification._id }), 1);
@@ -532,25 +538,230 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     });
     assert.equal(confirmed.status, 202);
     const deletionId = confirmed.body.deletion.id;
-    const blocked = await request(`/api/admin/ugc/account-lifecycle/deletions/${deletionId}/advance`, {
-      token: tokenFor(superAdmin), method: 'POST', body: {},
-    });
-    assert.equal(blocked.body.deletion.status, 'blocked');
-    assert.equal(blocked.body.deletion.failureCode, 'work_in_flight');
+    await dispatchPendingDeletions();
+    const blocked = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.failureCode, 'work_in_flight');
     assert.equal(await UgcContent.countDocuments({ _id: item._id }), 1);
 
     await UgcClassificationAttempt.updateOne({ _id: runningAttempt._id }, { $set: { status: 'failed', submissionStarted: false } });
-    let current = blocked.body.deletion;
+    const resume = await request(`/api/admin/ugc/account-lifecycle/deletions/${deletionId}/advance`, {
+      token: tokenFor(superAdmin), method: 'POST', body: { resume: true },
+    });
+    assert.equal(resume.status, 200);
+    assert.equal(resume.body.deletion.status, 'processing');
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 1);
+    let current = resume.body.deletion;
     for (let attemptIndex = 0; current.status !== 'completed' && attemptIndex < 10; attemptIndex += 1) {
-      await UgcAccountDeletion.updateOne({ _id: deletionId }, { $set: { leaseExpiresAt: new Date(0) } });
-      const response = await request(`/api/admin/ugc/account-lifecycle/deletions/${deletionId}/advance`, {
-        token: tokenFor(superAdmin), method: 'POST', body: {},
-      });
-      current = response.body.deletion;
+      await dispatchPendingDeletions();
+      current = await UgcAccountDeletion.findById(deletionId).lean();
       assert.notEqual(current.status, 'blocked', JSON.stringify({ code: current.failureCode, phase: current.phase, removedCounts: current.removedCounts }));
     }
     assert.equal(current.status, 'completed');
     assert.equal(await UgcContent.countDocuments({ _id: item._id }), 0);
+  });
+
+  test('the scheduled dispatcher advances confirmed jobs, ignores unapproved rows, and backs off blocked jobs', async () => {
+    const owner = await makeCreator('Scheduled deletion creator');
+    const account = await makeAccount(owner, 'instagram', 'scheduled_delete');
+    const item = await makeContent('instagram', 'scheduled-delete-post');
+    await link(account, item);
+    await contentMetric(account, item);
+    await accountMetric(account);
+    const runningAttempt = await attempt(item, 'processing');
+    const previewResponse = await request('/api/admin/ugc/account-lifecycle/preview', {
+      token: tokenFor(superAdmin), method: 'POST', body: { accountId: String(account._id) },
+    });
+    const preview = previewResponse.body.preview;
+    const confirmed = await request('/api/admin/ugc/account-lifecycle/confirm', {
+      token: tokenFor(superAdmin), method: 'POST', body: {
+        accountId: preview.accountId,
+        confirmationKey: preview.confirmationKey,
+        typeToConfirm: 'DELETE',
+        password: 'test-password',
+      },
+    });
+    assert.equal(confirmed.status, 202);
+    const deletionId = confirmed.body.deletion.id;
+
+    const unapprovedId = new mongoose.Types.ObjectId();
+    await UgcAccountDeletion.collection.insertOne({
+      _id: unapprovedId,
+      previewId: new mongoose.Types.ObjectId(),
+      accountId: new mongoose.Types.ObjectId(),
+      creatorId: new mongoose.Types.ObjectId(),
+      platform: 'instagram',
+      scope: 'account',
+      status: 'requested',
+      requestedAt: new Date(),
+      counts: {},
+    });
+
+    const dispatch = (now) => handleDispatchRequest({
+      env: { UGC_ENABLED: 'true', UGC_DISPATCHER_ENABLED: 'true', UGC_SCHEDULED_SIMULATION: 'fixture' },
+      now,
+      invocationBudgetMs: 1000,
+      functionBudgetMs: 1000,
+      automationSettings: {
+        automaticSyncEnabled: false,
+        automaticClassificationEnabled: false,
+        paused: { active: true },
+        emergencyStop: { active: false },
+      },
+    });
+
+    const now = new Date();
+    const first = await dispatch(now);
+    assert.equal(first.body.code, 'provider_execution_disabled');
+    assert.equal(first.body.providerRequests, 0);
+    assert.equal(first.body.accountDeletions.processed, 1);
+    assert.equal(first.body.accountDeletions.results[0].id, deletionId);
+    let deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.status, 'blocked');
+    assert.equal(deletion.failureCode, 'work_in_flight');
+    assert.ok(deletion.nextAttemptAt.getTime() >= now.getTime() + (5 * 60 * 1000));
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 1);
+    assert.equal((await UgcAccountDeletion.findById(unapprovedId).lean()).status, 'requested');
+
+    const repeated = await dispatch(new Date(now.getTime() + 60_000));
+    assert.equal(repeated.body.accountDeletions.processed, 0);
+    deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.retryCount, 1);
+
+    await UgcClassificationAttempt.updateOne({ _id: runningAttempt._id }, { $set: { status: 'failed', submissionStarted: false } });
+    const dueAt = new Date(deletion.nextAttemptAt.getTime() + 1000);
+    await Promise.all([
+      dispatchPendingDeletions({ now: dueAt, limit: 1 }),
+      dispatchPendingDeletions({ now: dueAt, limit: 1 }),
+    ]);
+    deletion = await UgcAccountDeletion.findById(deletionId).lean();
+    assert.equal(deletion.status, 'processing');
+    assert.equal(deletion.leaseExpiresAt, null);
+
+    let scheduledAt = new Date(dueAt.getTime() + 1000);
+    for (let attemptIndex = 0; deletion.status !== 'completed' && attemptIndex < 10; attemptIndex += 1) {
+      const resumed = await dispatch(scheduledAt);
+      assert.equal(resumed.body.accountDeletions.processed, 1);
+      deletion = await UgcAccountDeletion.findById(deletionId).lean();
+      if (deletion.status === 'completed') break;
+      if (deletion.status === 'blocked') scheduledAt = new Date(deletion.nextAttemptAt.getTime() + 1000);
+      else scheduledAt = new Date(scheduledAt.getTime() + 1000);
+    }
+    assert.equal(deletion.status, 'completed');
+    assert.equal(deletion.removedCounts.contentMetricSnapshots, 1);
+    assert.equal(deletion.removedCounts.accountMetricSnapshots, 1);
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 0);
+  });
+
+  async function previewFor(account) {
+    const response = await request('/api/admin/ugc/account-lifecycle/preview', {
+      token: tokenFor(superAdmin), method: 'POST', body: { accountId: String(account._id) },
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body.preview;
+  }
+
+  function confirm(preview, adminUser = superAdmin, accountId = preview.accountId) {
+    return request('/api/admin/ugc/account-lifecycle/confirm', {
+      token: tokenFor(adminUser), method: 'POST', body: {
+        accountId, confirmationKey: preview.confirmationKey, typeToConfirm: 'DELETE', password: 'test-password',
+      },
+    });
+  }
+
+  test('binds preview and replay to the authorizing administrator, account, and expiry', async () => {
+    const owner = await makeCreator('Preview ownership');
+    const account = await makeAccount(owner, 'instagram', 'owner_bound');
+    const other = await makeAccount(owner, 'instagram', 'account_bound');
+    const preview = await previewFor(account);
+    assert.equal((await confirm(preview, secondSuperAdmin)).status, 409);
+    assert.equal((await confirm(preview, superAdmin, String(other._id))).status, 409);
+    await UgcAccountDeletionPreview.updateOne({ accountId: account._id }, { $set: { expiresAt: new Date(0) } });
+    assert.equal((await confirm(preview)).status, 409);
+    assert.equal(await UgcAccountDeletion.countDocuments(), 0);
+    const fresh = await previewFor(account);
+    const results = await Promise.all([confirm(fresh), confirm(fresh)]);
+    assert.ok(results.every((response) => response.status === 202));
+    assert.equal(results[0].body.deletion.id, results[1].body.deletion.id);
+    assert.equal(await UgcAccountDeletion.countDocuments(), 1);
+    assert.equal((await confirm(fresh, secondSuperAdmin)).status, 409);
+  });
+
+  test('cancels abandoned pending work and polls a submitted run without starting a replacement', async () => {
+    const owner = await makeCreator('Outstanding work');
+    const account = await makeAccount(owner, 'instagram', 'outstanding');
+    const synchronization = await UgcSynchronization.create({
+      accountId: account._id, creatorId: owner._id, platform: 'instagram',
+      intent: 'scheduled', scope: 'full', status: 'pending',
+    });
+    const submitted = await UgcProviderExecution.create({
+      accountId: account._id, creatorId: owner._id, platform: 'instagram',
+      operation: 'instagram_profile', provider: 'fixture-actor', idempotencyKey: 'verified-provider-submission',
+      status: 'submitted', providerRunId: 'existing-run', submittedAt: new Date(),
+      estimatedUsd: 0, estimatedQuotaUnits: 0, maxApprovedUsd: 0,
+      request: { profileUrl: 'https://www.instagram.com/outstanding/' },
+      createdBy: superAdmin._id, updatedBy: superAdmin._id,
+    });
+    const preview = await previewFor(account);
+    const confirmed = await confirm(preview);
+    assert.equal(confirmed.status, 202);
+    const id = confirmed.body.deletion.id;
+    await dispatchPendingDeletions();
+    let job = await UgcAccountDeletion.findById(id).lean();
+    assert.equal(job.status, 'blocked');
+    assert.equal(job.blockers.providers, 1);
+    assert.equal((await UgcSynchronization.findById(synchronization._id)).status, 'cancelled');
+    assert.equal((await UgcProviderExecution.findById(submitted._id)).status, 'submitted');
+
+    const calls = [];
+    await reconcileDeletionProviders(id, {
+      async recoverInterrupted(scope) { calls.push(['recover', String(scope.accountId)]); },
+      async pollDue(scope) {
+        calls.push(['poll', String(scope.accountId)]);
+        await UgcProviderExecution.updateOne({ _id: submitted._id }, { $set: { status: 'succeeded', chargeState: 'known' } });
+      },
+    });
+    assert.deepEqual(calls, [['recover', String(account._id)], ['poll', String(account._id)]]);
+    await dispatchPendingDeletions({ now: job.nextAttemptAt });
+    job = await UgcAccountDeletion.findById(id).lean();
+    assert.equal(job.phase, 'account_records');
+    assert.equal(job.leaseToken, null);
+  });
+
+  test('defers exhausted invocation budgets, reclaims expired leases, and removes metric-only orphans', async () => {
+    const owner = await makeCreator('Metric-only deletion');
+    const account = await makeAccount(owner, 'instagram', 'metric_only');
+    const item = await makeContent('instagram', 'metric-only-orphan');
+    await contentMetric(account, item);
+    const confirmed = await confirm(await previewFor(account));
+    const id = confirmed.body.deletion.id;
+    const forbidden = await withAccountWrite(account._id, () => assert.fail('a stale writer reached persistence'));
+    assert.equal(forbidden, null);
+    const deferred = await dispatchPendingDeletions({ deadline: Date.now() - 1 });
+    assert.equal(deferred.processed, 0);
+    await UgcAccountDeletion.updateOne({ _id: id }, { $set: { leaseToken: 'abandoned', leaseExpiresAt: new Date(0) } });
+    for (let pass = 0; pass < 8; pass += 1) await dispatchPendingDeletions();
+    const job = await UgcAccountDeletion.findById(id).lean();
+    assert.equal(job.status, 'completed');
+    assert.equal(job.removedCounts.contentMetricSnapshots, 1);
+    assert.equal(job.removedCounts.orphanContent, 1);
+    assert.equal(await UgcContent.countDocuments({ _id: item._id }), 0);
+  });
+
+  test('fails final integrity verification when account data is still present', async () => {
+    const owner = await makeCreator('Integrity guard');
+    const account = await makeAccount(owner, 'instagram', 'integrity_guard');
+    const confirmed = await confirm(await previewFor(account));
+    const id = confirmed.body.deletion.id;
+    await UgcAccountDeletion.updateOne({ _id: id }, { $set: { phase: 'final_checks' } });
+    await accountMetric(account);
+    await dispatchPendingDeletions();
+    const job = await UgcAccountDeletion.findById(id).lean();
+    assert.equal(job.status, 'failed');
+    assert.equal(job.failureCode, 'integrity_check_failed');
+    assert.equal(job.nextAttemptAt, null);
+    assert.equal((await dispatchPendingDeletions()).processed, 0);
+    assert.equal((await UgcCreatorAccount.findById(account._id)).deletionStatus, 'requested');
   });
 
   test('does not grant UGC directory access to administrators without the section', async () => {

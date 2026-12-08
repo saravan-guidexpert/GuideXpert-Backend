@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcOperationRequest = require('../../../models/UgcOperationRequest');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
@@ -41,7 +42,7 @@ async function acceptLocalOperation(input = {}) {
   const requestKey = typeof body.requestKey === 'string' ? body.requestKey.trim() : '';
   if (requestKey.length < 8 || requestKey.length > 200) return blocked('invalid_request', 'A unique request identity is required.', 400);
   const account = await UgcCreatorAccount.findById(input.accountId).lean();
-  if (!account) return blocked('account_unavailable', 'The account does not exist.', 404);
+  if (!account || account.deletionStatus) return blocked('account_unavailable', 'The account does not exist.', 404);
   // A repeated request key replays the original answer. Without this, the second of two
   // concurrent clicks can see the first click's pending synchronization and be refused.
   const replayIfKnown = async () => {
@@ -89,13 +90,17 @@ async function acceptLocalOperation(input = {}) {
   }
   let operationRequest;
   try {
-    operationRequest = await UgcOperationRequest.create({
+    operationRequest = await withAccountWrite(account._id, async (session) => {
+      const [row] = await UgcOperationRequest.create([{
       requestKey,
       accountId: account._id,
       operation,
-      actorId: input.actorId,
-      status: 'accepted',
+        actorId: input.actorId,
+        status: 'accepted',
+      }], { session });
+      return row;
     });
+    if (!operationRequest) return blocked('account_unavailable', 'The account is no longer eligible.', 409);
   } catch (err) {
     if (!isMongoDuplicateKeyError(err)) throw err;
     const existing = await UgcOperationRequest.findOne({ requestKey }).lean();
@@ -113,14 +118,18 @@ async function acceptLocalOperation(input = {}) {
   }
   let synchronization;
   try {
-    synchronization = await UgcSynchronization.create({
+    synchronization = await withAccountWrite(account._id, async (session) => {
+      const [row] = await UgcSynchronization.create([{
       accountId: account._id,
       creatorId: account.creatorId,
       platform: account.platform,
       intent: 'manual',
-      scope: operation === 'verify' ? 'profile' : scope,
-      status: 'pending',
+        scope: operation === 'verify' ? 'profile' : scope,
+        status: 'pending',
+      }], { session });
+      return row;
     });
+    if (!synchronization) return blocked('account_unavailable', 'The account is no longer eligible.', 409);
   } catch (err) {
     await UgcOperationRequest.updateOne({ requestKey }, { $set: { status: 'failed' } });
     if (isMongoDuplicateKeyError(err)) return blocked('duplicate_synchronization', 'This account already has an active synchronization.', 409);

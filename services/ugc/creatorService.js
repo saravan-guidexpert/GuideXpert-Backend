@@ -479,7 +479,7 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
       onboardingStage: archiveLifecycle?.onboardingStage || (existing.identityStatus === 'verified' ? 'active' : 'pending_verification'),
     };
   const account = await UgcCreatorAccount.findOneAndUpdate(
-    { _id: accountObjectId, creatorId: creatorObjectId, status: existing.status },
+    { _id: accountObjectId, creatorId: creatorObjectId, status: existing.status, deletionStatus: null },
     {
       $set: update,
       ...(status === 'active' ? { $unset: { archiveLifecycle: 1 } } : {}),
@@ -497,7 +497,12 @@ async function setAccountStatus(adminId, creatorId, accountId, status) {
     },
     { new: true }
   ).maxTimeMS(QUERY_MS).lean();
-  const current = account || existing;
+  if (!account) {
+    const latest = await requireOwnedAccount(creatorObjectId, accountObjectId);
+    if (latest.deletionStatus) throw new UgcError('account_deletion_locked', 409, 'An account in deletion history cannot be changed or restored.');
+    return { account: presentAccount(latest, creator.status, await retrievalMap([latest])), unchanged: true };
+  }
+  const current = account;
   if (account && status === 'archived') {
     await UgcSyncPolicy.updateOne({ accountId: accountObjectId }, { $set: { paused: true, nextEligibleAt: null } });
     const { cancelHistoricalCollection } = require('./historical/service');

@@ -109,7 +109,7 @@ async function persistDurableHandoff(entry, options = {}) {
         platform: entry.platform || 'instagram',
         platformContentId: String(entry.platformContentId),
         contentType: entry.contentType || null,
-        contentId: entry.contentId || null,
+        ...(entry.contentId ? { contentId: entry.contentId } : {}),
         status: 'ready',
         claimToken: null,
         claimExpiresAt: null,
@@ -126,10 +126,10 @@ async function persistDurableHandoff(entry, options = {}) {
         keyVersion: encrypted.keyVersion,
       },
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: true, new: true, setDefaultsOnInsert: true, session: options.session }
     ).lean();
   } catch (error) {
-    if (error && error.code === 11000) {
+    if (error && error.code === 11000 && !options.session) {
       const state = await durableHandoffState(entry.platform, entry.platformContentId, { now: new Date(now) });
       if (state && state.status === 'claimed' && state.leaseLive) {
         return { ok: false, durable: false, code: 'handoff_claim_in_progress' };

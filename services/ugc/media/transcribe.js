@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../config/deploymentRuntime');
+
 const fs = require('fs');
 const { transcriptionEnabled } = require('../classification/switches');
 const path = require('path');
@@ -43,7 +45,7 @@ async function transcribeAudio(file, options = {}) {
   if (!file || !fs.existsSync(file)) return { ok: false, code: 'audio_missing', submitted: false };
   const size = fs.statSync(file).size;
   if (size > MAX_AUDIO_BYTES) return { ok: false, code: 'audio_too_large', submitted: false };
-  if (!transcriptionEnabled() || options.approvedTranscription !== true) {
+  if (hostedSideEffectsBlocked(env) || !transcriptionEnabled() || options.approvedTranscription !== true) {
     return {
       ok: false,
       code: 'transcription_disabled',

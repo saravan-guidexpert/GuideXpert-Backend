@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../../config/deploymentRuntime');
+
 const { providerError } = require('../shared/errors');
 const { PRIMARY_ACTOR, FALLBACK_ACTOR } = require('../../../../feasibility/instagram/normalize');
 
@@ -44,7 +46,10 @@ async function readResponse(response) {
  * Production Instagram Apify transport (path/query shape expected by createInstagramAdapter).
  * YouTube is intentionally not included — Gemini/YouTube live stay disabled for this deploy.
  */
-function createProductionInstagramTransport(env = process.env, fetchImpl = fetch) {
+function createProductionInstagramTransport(env = process.env, fetchImpl = fetch, requestTimeoutMs = 20000) {
+  if (hostedSideEffectsBlocked(env)) {
+    throw providerError('provider_execution_disabled', 'Provider execution is disabled in this deployment.', { retryable: false });
+  }
   const token = env && env.APIFY_API_TOKEN;
   const actorId = env && env.UGC_INSTAGRAM_PRIMARY_ACTOR;
   if (!token || !actorId) {
@@ -79,7 +84,7 @@ function createProductionInstagramTransport(env = process.env, fetchImpl = fetch
             ...(options.headers || {}),
           },
           body: options.body == null ? undefined : JSON.stringify(options.body),
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(requestTimeoutMs),
         });
       } catch (err) {
         const timedOut = err && (err.name === 'AbortError' || err.name === 'TimeoutError' || err.code === 'timeout');

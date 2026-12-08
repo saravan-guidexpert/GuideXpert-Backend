@@ -27,7 +27,7 @@ async function prepareVerification(actorId, accountId, options = {}) {
     return { ok: true, persisted: false, providerRequests: 0, authorization: { authorizationKey: key, status: 'not_required' } };
   }
   await UgcCreatorAccount.updateOne(
-    { _id: account._id },
+    { _id: account._id, status: 'active', deletionStatus: null },
     {
       $set: { onboardingStage: 'verification_authorized', updatedBy: actorId },
       $push: { audit: { action: 'verification_started', actorId, at: now, note: key } },
@@ -63,7 +63,7 @@ async function applyVerifiedIdentity(actorId, accountId, profile = {}) {
   }).lean();
   if (owner) {
     await UgcCreatorAccount.updateOne(
-      { _id: account._id },
+      { _id: account._id, status: 'active', deletionStatus: null },
       {
         $set: { onboardingStage: 'verification_failed', updatedBy: actorId },
         $push: { audit: { action: 'verification_conflict', actorId, at: new Date(), note: 'Platform id already belongs to another influencer.' } },
@@ -79,7 +79,7 @@ async function applyVerifiedIdentity(actorId, accountId, profile = {}) {
   const handle = keyTaken ? account.handle : parsed.identity.handle;
   const now = new Date();
   const saved = await UgcCreatorAccount.findOneAndUpdate(
-    { _id: account._id, status: 'active' },
+    { _id: account._id, status: 'active', deletionStatus: null },
     {
       $set: {
         platformAccountId,

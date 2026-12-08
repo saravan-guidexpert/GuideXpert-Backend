@@ -22,13 +22,13 @@ async function recordAccountSyncOutcome(accountId, ingestionStatus, at) {
   if (status === 'sync_failed') {
     // A failure is recorded only while it is newer than the last successful sync.
     const updated = await UgcCreatorAccount.updateOne(
-      { _id: accountId, $or: [{ lastSyncedAt: null }, { lastSyncedAt: { $lte: when } }] },
+      { _id: accountId, deletionStatus: null, $or: [{ lastSyncedAt: null }, { lastSyncedAt: { $lte: when } }] },
       { $set: { syncStatus: 'sync_failed' } }
     );
     return { ok: true, status, matched: updated.matchedCount > 0 };
   }
   const updated = await UgcCreatorAccount.updateOne(
-    { _id: accountId, $or: [{ lastSyncedAt: null }, { lastSyncedAt: { $lte: when } }] },
+    { _id: accountId, deletionStatus: null, $or: [{ lastSyncedAt: null }, { lastSyncedAt: { $lte: when } }] },
     { $set: { syncStatus: status, lastSyncedAt: when } }
   );
   return { ok: true, status, matched: updated.matchedCount > 0 };
