@@ -1,5 +1,11 @@
 const express = require('express');
 const router = express.Router();
+const { hostedSideEffectsBlocked } = require('../config/deploymentRuntime');
+
+router.use((req, res, next) => {
+  if (hostedSideEffectsBlocked()) return res.status(403).json({ success: false, code: 'preview_cron_disabled' });
+  return next();
+});
 const FormSubmission = require('../models/FormSubmission');
 const MessagingCronRun = require('../models/MessagingCronRun');
 const { CRON_JOB_KEYS } = MessagingCronRun;

@@ -2,7 +2,7 @@
   "version": 2,
   "builds": [
     {
-      "src": "server.js",
+      "src": "vercel-entry.js",
       "use": "@vercel/node",
       "config": {
         "includeFiles": "assets/**,data/rankPredictor/**,node_modules/ffmpeg-static/**,node_modules/ffprobe-static/**",
@@ -13,7 +13,7 @@
   "routes": [
     {
       "src": "/(.*)",
-      "dest": "server.js"
+      "dest": "vercel-entry.js"
     }
   ],
   "env": {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../../config/deploymentRuntime');
+
 const { providerError } = require('../shared/errors');
 const { PRIMARY_ACTOR, FALLBACK_ACTOR } = require('../../../../feasibility/instagram/normalize');
 
@@ -45,6 +47,9 @@ async function readResponse(response) {
  * YouTube is intentionally not included — Gemini/YouTube live stay disabled for this deploy.
  */
 function createProductionInstagramTransport(env = process.env, fetchImpl = fetch, requestTimeoutMs = 20000) {
+  if (hostedSideEffectsBlocked(env)) {
+    throw providerError('provider_execution_disabled', 'Provider execution is disabled in this deployment.', { retryable: false });
+  }
   const token = env && env.APIFY_API_TOKEN;
   const actorId = env && env.UGC_INSTAGRAM_PRIMARY_ACTOR;
   if (!token || !actorId) {

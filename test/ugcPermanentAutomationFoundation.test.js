@@ -56,7 +56,7 @@ describe('permanent unrestricted automation foundation', () => {
 
     test('the production schedule gate has no approval acknowledgements', () => {
       const env = {
-        VERCEL: '1',
+        VERCEL: '1', VERCEL_ENV: 'production',
         UGC_ENABLED: 'true',
         UGC_WATCHER_HANDOVER: 'released',
         UGC_SCOPED_VALIDATION_DB: 'true',

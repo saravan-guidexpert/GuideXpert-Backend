@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../../config/deploymentRuntime');
+
 const { SYSTEM_PROMPT, PROMPT_VERSION } = require('./prompt');
 const { responseSchema, SCHEMA_VERSION, MODEL_ID } = require('./schema');
 const {
@@ -194,7 +196,7 @@ async function compareWithOpenAI(evidencePackage, options = {}) {
     };
   }
 
-  if (!isComparisonEnabled(options.env || process.env)) throw liveDisabled();
+  if (hostedSideEffectsBlocked(options.env) || !isComparisonEnabled(options.env || process.env)) throw liveDisabled();
   if (!options.allowLive) throw liveDisabled();
   if (options.admission && options.admission.admitted !== true) throw liveDisabled('budget_blocked');
 

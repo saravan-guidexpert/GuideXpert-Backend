@@ -28,7 +28,7 @@ const spendLedger = require('../services/ugc/classification/spendLedger');
 const SECRET = 'automation-api-secret';
 const LIVE_ENV = {
   ADMIN_JWT_SECRET: SECRET,
-  VERCEL: '1',
+  VERCEL: '1', VERCEL_ENV: 'production',
   UGC_ENABLED: 'true',
   UGC_PROVIDER_EXECUTION_ENABLED: 'true',
   UGC_WATCHER_HANDOVER: 'released',

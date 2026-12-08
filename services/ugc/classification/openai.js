@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostedSideEffectsBlocked } = require('../../../config/deploymentRuntime');
+
 const fs = require('fs');
 const {
   CONTENT_FORMATS,
@@ -284,7 +286,7 @@ function writeRecord(recordPath, record) {
 }
 
 async function classifyWithOpenAI(evidence, options = {}) {
-  if (!options || options.singleUseApproval !== SINGLE_USE_APPROVAL) throw liveDisabled();
+  if (hostedSideEffectsBlocked() || !options || options.singleUseApproval !== SINGLE_USE_APPROVAL) throw liveDisabled();
   const record = readRecord(options.recordPath);
   if (!record || record.submissionStarted !== true || record.status !== 'submitting' || record.requestCount !== 1) {
     throw liveDisabled();
@@ -347,6 +349,7 @@ async function classifyWithOpenAI(evidence, options = {}) {
  */
 async function classifyLiveWithAdmission(evidence, options = {}) {
   const env = options.env || process.env;
+  if (hostedSideEffectsBlocked(env)) throw liveDisabled();
   if (options.classify) {
     const context = options.context || { submitted: false, markSubmitted() { this.submitted = true; } };
     context.markSubmitted();
@@ -597,7 +600,7 @@ function outputText(body) {
 }
 
 async function submitBoundedClassification(evidence, options = {}) {
-  if (!options || options.batchApproval !== BATCH_APPROVAL) throw liveDisabled();
+  if (hostedSideEffectsBlocked() || !options || options.batchApproval !== BATCH_APPROVAL) throw liveDisabled();
   const contentId = evidence && evidence.content && evidence.content.platformContentId;
   if (!contentId) throw liveDisabled();
   const prepared = options.request ? { request: options.request } : prepareBoundedRequest(evidence);

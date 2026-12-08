@@ -248,8 +248,9 @@ describe('UGC production safety', { concurrency: 1 }, () => {
     assert.deepEqual(providerCalls, []);
   });
 
-  test('the module flag alone still requires authentication and the ugc section on every route', async () => {
+  test('an enabled production module still requires authentication and the ugc section on every route', async () => {
     process.env.VERCEL = '1';
+    process.env.VERCEL_ENV = 'production';
     process.env.UGC_ENABLED = 'true';
     for (const [method, route] of ROUTES) {
       assert.equal((await call(method, route, null)).status, 401, `${method} ${route} anonymous`);
@@ -268,20 +269,23 @@ describe('UGC production safety', { concurrency: 1 }, () => {
     }
   });
 
-  test('execution routes refuse on Vercel even with every local flag set', async () => {
+  test('Vercel production refuses local execution and preview refuses the UGC routes', async () => {
     process.env.VERCEL = '1';
     process.env.UGC_ENABLED = 'true';
     process.env.UGC_LOCAL_EXECUTION = 'local';
+    process.env.VERCEL_ENV = 'production';
     for (const [method, route] of EXECUTION_ROUTES) {
       const response = await call(method, route, tokenFor(ugcAdmin));
       assert.equal(response.status, 403, route);
       assert.equal(response.body.code, 'live_execution_disabled', route);
     }
-    process.env.VERCEL_ENV = 'production';
-    delete process.env.VERCEL;
-    for (const [method, route] of EXECUTION_ROUTES) {
-      const response = await call(method, route, tokenFor(ugcAdmin));
-      assert.equal(response.body.code, 'live_execution_disabled', route);
+    for (const target of ['preview', '']) {
+      process.env.VERCEL_ENV = target;
+      for (const [method, route] of EXECUTION_ROUTES) {
+        const response = await call(method, route, tokenFor(ugcAdmin));
+        assert.equal(response.status, 403, route);
+        assert.equal(response.body.code, 'ugc_disabled', route);
+      }
     }
     assert.deepEqual(providerCalls, []);
   });

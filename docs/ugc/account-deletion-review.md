@@ -2,7 +2,7 @@
 
 ## Review scope
 
-The review started from backend main `d500805`, [backend PR #124](https://github.com/saravan-guidexpert/GuideXpert-Backend/pull/124) at `31ca11c`, frontend main `e6c1f91`, and [frontend PR #30](https://github.com/saravan-guidexpert/GuideXpert-Frontend/pull/30) at `9793aeb`. Backend PR #123 was already in main. The two review commits are in separate local worktrees. The original PR branches have Vercel preview deployment integrations. They were left at their original heads under the no-deployment instruction.
+The review started from backend main `d500805`, [backend PR #124](https://github.com/saravan-guidexpert/GuideXpert-Backend/pull/124) at `31ca11c`, frontend main `e6c1f91`, and [frontend PR #30](https://github.com/saravan-guidexpert/GuideXpert-Frontend/pull/30) at `9793aeb`. Backend PR #123 was already in main. The original review was prepared in separate local worktrees. The [preview isolation follow-up](preview-isolation.md) adds fail-closed deployment guards before publication.
 
 Archive and restore remain individual account actions. The workspace archive flow saves scheduling preferences, hides the account and pauses new work. Restoration uses the saved policy and existing collection data. Deletion requires a separate confirmed request and makes account restoration ineligible. These actions only apply to GuideXpert data.
 
@@ -50,7 +50,7 @@ Frontend unit tests passed 304 of 304. UI tests passed 198 of 198, up from 197. 
 
 ## Manual release and read-only verification
 
-1. Review both local commits, including the blocked-job policy and financial redactions. Vercel preview deployment must be explicitly allowed or disabled for the two PR branches before their heads are updated. Resolve the pre-existing backend Vercel status failures before relying on those checks as release evidence.
+1. Review both PRs, including the blocked-job policy, financial redactions and preview isolation follow-up. Resolve any remaining backend Vercel status failures before relying on those checks as release evidence.
 2. Deploy the backend first after review. Confirm that the production UGC database supports replica-set or sharded transactions and the existing dispatcher remains enabled. Inspect deployment and existing scheduled invocation logs for deletion handler errors, retry behavior, timeouts and signs that scheduled synchronizations or historical/classification work are delayed.
 3. Deploy the frontend after read-only backend status endpoints respond. View dashboards using the existing authenticated UI or GET requests to `/api/admin/ugc/account-lifecycle/dashboard`, `/pending`, `/deletions` and `/accounts?status=archived`. These paths are relative to the account-lifecycle base where abbreviated. Compare a previously authorized deletion's transition with its history and directory entry. The cron GET endpoint executes work and is outside this read-only check.
 4. In browser network tools, observe GET polling only. Compare archived and deleted counts and check that the privacy requests view retains its independent verification status. If there is no already-authorized deletion to observe, autonomous progress remains unverified in production.

@@ -14,18 +14,18 @@ const { describeBinaries } = require('../services/ugc/media/binaries');
 describe('UGC production integration gates', () => {
   test('production activation fails closed without handover and scoped db', () => {
     assert.equal(productionExecutionActivation({
-      VERCEL: '1',
+      VERCEL: '1', VERCEL_ENV: 'production',
       UGC_ENABLED: 'true',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
     }).code, 'local_watcher_handover_required');
     assert.equal(productionExecutionActivation({
-      VERCEL: '1',
+      VERCEL: '1', VERCEL_ENV: 'production',
       UGC_ENABLED: 'true',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released',
     }).code, 'ugc_database_mismatch');
     assert.equal(productionExecutionActivation({
-      VERCEL: '1',
+      VERCEL: '1', VERCEL_ENV: 'production',
       UGC_ENABLED: 'true',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released',
@@ -37,7 +37,7 @@ describe('UGC production integration gates', () => {
     assert.equal(localExecutionActivation({ UGC_LOCAL_EXECUTION: 'local' }).ok, true);
     assert.equal(executionActivation({ UGC_LOCAL_EXECUTION: 'local' }).ok, true);
     assert.equal(executionActivation({
-      VERCEL: '1',
+      VERCEL: '1', VERCEL_ENV: 'production',
       UGC_ENABLED: 'true',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released',
@@ -114,7 +114,7 @@ describe('UGC production integration gates', () => {
   test('onboarding engine factory opens under production activation', () => {
     const { createOnboardingEngine } = require('../services/ugc/onboarding/localEngine');
     const engine = createOnboardingEngine({
-      VERCEL: '1',
+      VERCEL: '1', VERCEL_ENV: 'production',
       UGC_ENABLED: 'true',
       UGC_PROVIDER_EXECUTION_ENABLED: 'true',
       UGC_WATCHER_HANDOVER: 'released',
