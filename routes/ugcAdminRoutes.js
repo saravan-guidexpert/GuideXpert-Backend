@@ -144,8 +144,10 @@ router.post('/account-lifecycle/confirm', superAdminGate, handle(async (req, res
 }));
 
 router.post('/account-lifecycle/deletions/:deletionId/advance', superAdminGate, handle(async (req, res) => {
-  rejectWritableBody(req.body);
-  const deletion = await lifecycle.advanceDeletion(req.params.deletionId, adminId(req));
+  if (Object.keys(req.body || {}).length !== 1 || req.body.resume !== true) {
+    throw new UgcError('explicit_resume_required', 400, 'Use the explicit Resume action to retry a deletion.');
+  }
+  const deletion = await lifecycle.resumeDeletion(req.params.deletionId);
   res.status(200).json({ success: true, deletion });
 }));
 

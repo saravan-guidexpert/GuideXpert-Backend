@@ -54,6 +54,7 @@ const ugcCreatorAccountSchema = new mongoose.Schema({
     enum: ['requested', 'preparing', 'processing', 'blocked', 'completed', 'failed', null],
     default: null,
   },
+  workRevision: { type: Number, default: 0 },
   deletionRef: { type: mongoose.Schema.Types.ObjectId, default: null },
   archiveLifecycle: {
     type: new mongoose.Schema({

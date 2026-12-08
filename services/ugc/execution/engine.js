@@ -13,6 +13,7 @@ const { sanitizeError } = require('./sanitize');
 const { pollingDelay } = require('./poller');
 const { createBudgetPolicy, assertBudgetPolicy, unrestrictedBudgetPolicy } = require('./policy');
 const budget = require('./budget');
+const { withAccountWrite } = require('../accountWriteGate');
 const { consumeRetryAuthorization, recordConsumedExecution, restoreRetryAuthorization } = require('./retryAuthorization');
 
 const YOUTUBE_PROVIDER = 'youtube-data-api-v3';
@@ -270,7 +271,15 @@ function createExecutionEngine(options = {}) {
       }
     }
     try {
-      const created = await UgcProviderExecution.create(payload);
+      const created = await withAccountWrite(account._id, async (session) => {
+        const [execution] = await UgcProviderExecution.create([payload], { session });
+        return execution;
+      });
+      if (!created) {
+        if (retryConsumed) await restoreRetryAuthorization(retryConsumed);
+        if (syncConsumed) await restoreSyncAuthorization(input.syncAuthorizationKey, syncConsumed);
+        return failure('account_deletion_in_progress', 'The account is no longer eligible for new provider work.');
+      }
       if (retryConsumed) await recordConsumedExecution(retryConsumed, created._id);
       if (operationPermit) {
         const { recordStageSubmission } = require('./operationBinding');
@@ -318,10 +327,10 @@ function createExecutionEngine(options = {}) {
     return execution.chargeState === 'known' ? 'settled' : 'unsettled';
   }
 
-  async function ensureReserved(execution) {
+  async function ensureReserved(execution, session = null) {
     if (execution.budgetStatus === 'reserved') return { ok: true, execution };
     if (execution.budgetStatus !== 'none') return failure('budget_restriction', 'This execution is not waiting for a budget reservation.');
-    const existingHold = await budget.findExistingReservation(ledgerProviderOf(execution), execution._id);
+    const existingHold = await budget.findExistingReservation(ledgerProviderOf(execution), execution._id, session);
     const dayKey = existingHold ? existingHold.dayKey : budget.dayKeyFrom(clock());
     const reserved = existingHold
       ? { ok: true, already: true, day: existingHold }
@@ -332,11 +341,13 @@ function createExecutionEngine(options = {}) {
         usd: execution.maxApprovedUsd,
         quota: execution.estimatedQuotaUnits,
         policy,
+        session,
       });
     if (!reserved.ok) {
       await UgcProviderExecution.updateOne(
         { _id: execution._id, status: 'queued', budgetStatus: 'none' },
-        { $set: { status: 'failed', budgetStatus: 'rejected', completedAt: clock(), error: { code: 'budget_restriction', message: 'The daily provider limit would be exceeded.' } } }
+        { $set: { status: 'failed', budgetStatus: 'rejected', completedAt: clock(), error: { code: 'budget_restriction', message: 'The daily provider limit would be exceeded.' } } },
+        { session }
       );
       return failure('budget_restriction', 'The daily provider limit would be exceeded.');
     }
@@ -351,12 +362,12 @@ function createExecutionEngine(options = {}) {
           reservedQuotaUnits: execution.estimatedQuotaUnits,
         },
       },
-      { new: true }
+      { new: true, session }
     ).lean();
-    return { ok: true, execution: updated || await UgcProviderExecution.findById(execution._id).lean() };
+    return { ok: true, execution: updated || await UgcProviderExecution.findById(execution._id).session(session).lean() };
   }
 
-  async function markSubmissionIntent(executionId, workerId) {
+  async function markSubmissionIntent(executionId, workerId, session) {
     const current = clock();
     return UgcProviderExecution.findOneAndUpdate(
       {
@@ -375,7 +386,7 @@ function createExecutionEngine(options = {}) {
           leaseExpiresAt: new Date(current.getTime() + leaseMs),
         },
       },
-      { new: true }
+      { new: true, session }
     ).lean();
   }
 
@@ -519,7 +530,7 @@ function createExecutionEngine(options = {}) {
     const content = [];
     // A historical batch never captures temporary media. Without a handoff there is nothing for the
     // multimedia classifier to pick up, so an import cannot start AI work.
-    const presentOptions = history ? { skipMediaHandoff: true } : {};
+    const presentOptions = history ? { skipMediaHandoff: true } : { sourceAccountId: execution.accountId };
     for (const item of items) {
       const presented = await presentInstagramItem(item, PRIMARY_ACTOR, retrievedAt, { runId: run.runId }, presentOptions);
       if (!presented.ok || !presented.content) continue;
@@ -569,6 +580,13 @@ function createExecutionEngine(options = {}) {
         actualUsd: null,
         chargeState: 'unknown',
         error: { code: 'invalid_provider_response', message: 'The provider run status could not be used.' },
+      });
+    }
+    const account = await UgcCreatorAccount.findById(current.accountId).select('deletionStatus').lean();
+    if (account?.deletionStatus) {
+      const actualUsd = typeof run.actualChargedUsd === 'number' ? run.actualChargedUsd : null;
+      return commitOutcome(current, {
+        nextStatus: 'succeeded', actualUsd, chargeState: actualUsd == null ? 'unknown' : 'known', result: null,
       });
     }
     const boundedRead = await runBounded(current, () => readInstagram(current, run), startedAt);
@@ -747,22 +765,27 @@ function createExecutionEngine(options = {}) {
     if (TERMINAL.has(existing.status) || existing.status === 'submitting' || existing.status === 'submitted' || existing.status === 'running') {
       return failure(TERMINAL.has(existing.status) ? 'terminal' : 'claim_rejected', 'This execution is not waiting to be submitted.');
     }
-    const reserved = await ensureReserved(existing);
+    const reserved = await withAccountWrite(existing.accountId, async (session) => {
+      const fresh = await UgcProviderExecution.findOne({ _id: existing._id, status: 'queued' }).session(session).lean();
+      return fresh ? ensureReserved(fresh, session) : failure('claim_rejected', 'Another worker already claimed this execution.');
+    });
+    if (!reserved) return failure('account_deletion_in_progress', 'The account is no longer eligible to submit provider work.');
     if (!reserved.ok) return reserved;
-    const intent = await markSubmissionIntent(existing._id, workerId);
+    const intent = await withAccountWrite(existing.accountId, (session) => markSubmissionIntent(existing._id, workerId, session));
     if (!intent) return failure('claim_rejected', 'Another worker already claimed this execution.');
     if (hooks.afterIntent) await hooks.afterIntent(intent);
     if (intent.platform === 'instagram') return continueInstagram(intent);
     return continueYouTube(intent);
   }
 
-  async function pollDue({ workerId, limit } = {}) {
+  async function pollDue({ workerId, limit, accountId } = {}) {
     const current = clock();
     const batch = Math.min(limit || pollBatchSize, pollBatchSize);
     const due = await UgcProviderExecution.find({
       platform: 'instagram',
       status: { $in: ['submitted', 'running'] },
       nextPollAt: { $lte: current },
+      ...(accountId ? { accountId } : {}),
       providerRunId: { $type: 'string' },
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: current } }],
     }).sort({ nextPollAt: 1 }).limit(batch).lean();
@@ -872,12 +895,14 @@ function createExecutionEngine(options = {}) {
     return finishInstagramRun(fresh, run, startedAt);
   }
 
-  async function recoverInterrupted() {
+  async function recoverInterrupted({ accountId, limit } = {}) {
     const current = clock();
+    const scope = accountId ? { accountId } : {};
     const stuck = await UgcProviderExecution.find({
+      ...scope,
       status: 'submitting',
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: current } }],
-    }).lean();
+    }).limit(limit || 0).lean();
     const results = [];
     for (const execution of stuck) {
       if (execution.providerRunId) {
@@ -912,10 +937,10 @@ function createExecutionEngine(options = {}) {
       results.push({ ok: Boolean(updated), status: 'ambiguous_submission' });
     }
     const pending = await UgcProviderExecution.find({
-      settlementPending: true,
+      ...scope,      settlementPending: true,
       status: { $nin: ['succeeded', 'failed', 'timed_out', 'cancelled'] },
       $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: current } }],
-    }).lean();
+    }).limit(limit || 0).lean();
     for (const execution of pending) {
       const claimed = await UgcProviderExecution.findOneAndUpdate(
         {
@@ -949,7 +974,7 @@ function createExecutionEngine(options = {}) {
       results.push({ ok: finished.ok, status: finished.ok ? claimed.pendingStatus : claimed.status });
     }
     await UgcProviderExecution.updateMany(
-      { status: { $in: ['submitted', 'running'] }, leaseExpiresAt: { $ne: null, $lte: current } },
+      { ...scope, status: { $in: ['submitted', 'running'] }, leaseExpiresAt: { $ne: null, $lte: current } },
       { $set: { leaseToken: null, leaseExpiresAt: null, leaseOwner: null } }
     );
     return results;
@@ -1015,7 +1040,8 @@ function createExecutionEngine(options = {}) {
     const existing = await UgcProviderExecution.findById(executionId).lean();
     if (!existing) return failure('not_found', 'Execution not found.');
     if (existing.status !== 'queued') return { ok: true, execution: existing };
-    return ensureReserved(existing);
+    return (await withAccountWrite(existing.accountId, (session) => ensureReserved(existing, session)))
+      || failure('account_deletion_in_progress', 'The account is no longer eligible to submit provider work.');
   }
 
   async function readExecution(executionId) {

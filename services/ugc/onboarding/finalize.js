@@ -52,7 +52,7 @@ async function persistFinalizationState(accountId, { status, code, message, hist
       },
     };
   }
-  await UgcCreatorAccount.updateOne({ _id: accountId }, update);
+  await UgcCreatorAccount.updateOne({ _id: accountId, status: 'active', deletionStatus: null }, update);
 }
 
 async function applyStoredSyncPreference(account, actorId) {

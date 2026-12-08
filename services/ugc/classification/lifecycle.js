@@ -1,5 +1,6 @@
 'use strict';
 
+const { withContentWrite } = require('../contentWorkGate');
 const { randomUUID } = require('crypto');
 const mongoose = require('mongoose');
 const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
@@ -207,55 +208,59 @@ async function storeClassification(attempt, evidence, output, now, options = {})
       return { locked: Boolean(active.locked), duplicate: true, code: 'upgrade_target_version_mismatch', classification: activeRow };
     }
   }
-  const created = await UgcContentClassification.create({
-    contentId: attempt.contentId,
-    platform: attempt.platform,
-    platformContentId: attempt.platformContentId,
-    version: active ? (Number(active.version) || 1) + 1 : 1,
-    active: false,
-    locked: false,
-    primaryGenre: output.primaryGenre,
-    secondaryGenres: output.secondaryGenres,
-    presentationStyle: output.presentationStyle,
-    promotionalIntent: output.promotionalIntent,
-    sponsorshipIndicators: output.sponsorshipIndicators,
-    evidenceMode: evidence.mode,
-    evidenceFingerprint: evidence.fingerprint,
-    modelId: output.modelId,
-    provider: options.attribution ? options.attribution.provider || null : null,
-    modelCalled: options.attribution && options.attribution.modelCalled != null ? options.attribution.modelCalled : null,
-    failureReason: options.attribution ? options.attribution.failureReason || null : null,
-    evidenceSupplied: summarizeSupplied(evidence),
-    taxonomyVersion: TAXONOMY_VERSION,
-    promptVersion: PROMPT_VERSION,
-    classifiedAt: now,
-    modelConfidence: Object.prototype.hasOwnProperty.call(output, 'modelConfidence') ? output.modelConfidence : null,
-    confidenceMeaning: 'model_reported_uncalibrated',
-    explanation: output.explanation,
-    ...storedFields(output, evidence),
-    status: storedStatus(output),
-    reviewStatus: 'unreviewed',
-    modelOutput: output,
-    corrections: options.multimediaUpgrade === true
-      ? [{
-        action: 'multimedia_upgrade',
-        reviewerId: 'system:historical-multimedia-upgrade',
-        at: now,
-        note: (options.upgradeReason || 'Owner-approved historical multimedia upgrade').slice(0, 300),
-      }]
-      : [],
-    provenance: supersedeGrant
-      ? [{
-        action: 'granted_historical_upgrade',
-        at: now,
-        actor: 'system:historical-multimedia-upgrade',
-        grantCode: supersedeGrant.code,
-        supersedes: { classificationId: String(active._id), version: Number(active.version) || 1 },
-        note: 'Promoted only after schema validation and persistence; the superseded version is preserved, not unlocked or deleted.',
-      }]
-      : [],
-    sourceAttemptId: attempt._id,
-  });
+  const created = await withContentWrite(attempt.contentId, async (session) => {
+    const [row] = await UgcContentClassification.create([{
+      contentId: attempt.contentId,
+      platform: attempt.platform,
+      platformContentId: attempt.platformContentId,
+      version: active ? (Number(active.version) || 1) + 1 : 1,
+      active: false,
+      locked: false,
+      primaryGenre: output.primaryGenre,
+      secondaryGenres: output.secondaryGenres,
+      presentationStyle: output.presentationStyle,
+      promotionalIntent: output.promotionalIntent,
+      sponsorshipIndicators: output.sponsorshipIndicators,
+      evidenceMode: evidence.mode,
+      evidenceFingerprint: evidence.fingerprint,
+      modelId: output.modelId,
+      provider: options.attribution ? options.attribution.provider || null : null,
+      modelCalled: options.attribution && options.attribution.modelCalled != null ? options.attribution.modelCalled : null,
+      failureReason: options.attribution ? options.attribution.failureReason || null : null,
+      evidenceSupplied: summarizeSupplied(evidence),
+      taxonomyVersion: TAXONOMY_VERSION,
+      promptVersion: PROMPT_VERSION,
+      classifiedAt: now,
+      modelConfidence: Object.prototype.hasOwnProperty.call(output, 'modelConfidence') ? output.modelConfidence : null,
+      confidenceMeaning: 'model_reported_uncalibrated',
+      explanation: output.explanation,
+      ...storedFields(output, evidence),
+      status: storedStatus(output),
+      reviewStatus: 'unreviewed',
+      modelOutput: output,
+      corrections: options.multimediaUpgrade === true
+        ? [{
+          action: 'multimedia_upgrade',
+          reviewerId: 'system:historical-multimedia-upgrade',
+          at: now,
+          note: (options.upgradeReason || 'Owner-approved historical multimedia upgrade').slice(0, 300),
+        }]
+        : [],
+      provenance: supersedeGrant
+        ? [{
+          action: 'granted_historical_upgrade',
+          at: now,
+          actor: 'system:historical-multimedia-upgrade',
+          grantCode: supersedeGrant.code,
+          supersedes: { classificationId: String(active._id), version: Number(active.version) || 1 },
+          note: 'Promoted only after schema validation and persistence; the superseded version is preserved, not unlocked or deleted.',
+        }]
+        : [],
+      sourceAttemptId: attempt._id,
+    }], { session });
+    return row;
+  }, { allowArchived: true });
+  if (!created) return { duplicate: true, code: 'account_unavailable', classification: null };
   // The candidate is persisted (inactive) before anything authoritative changes.
   const persisted = await UgcContentClassification.findById(created._id).select('_id active').lean();
   if (!persisted) throw Object.assign(new Error('Classification candidate was not persisted.'), { code: 'candidate_not_persisted' });
@@ -443,18 +448,22 @@ async function enqueueClassification(content, evidence, options = {}) {
   if (presentCount(evidence) === 0) status = options.waitForEvidence ? 'awaiting_evidence' : 'insufficient_evidence';
   let attempt;
   try {
-    attempt = await UgcClassificationAttempt.create({
-      idempotencyKey: key,
-      ...identity,
-      evidenceFingerprint: evidence.fingerprint,
-      taxonomyVersion: TAXONOMY_VERSION,
-      promptVersion: PROMPT_VERSION,
-      modelId: options.modelId || approvedModelId(),
-      status,
-      attemptCount: 0,
-      maxAttempts: MAX_ATTEMPTS,
-      ambiguous: false,
+    attempt = await withContentWrite(identity.contentId, async (session) => {
+      const [row] = await UgcClassificationAttempt.create([{
+        idempotencyKey: key,
+        ...identity,
+        evidenceFingerprint: evidence.fingerprint,
+        taxonomyVersion: TAXONOMY_VERSION,
+        promptVersion: PROMPT_VERSION,
+        modelId: options.modelId || approvedModelId(),
+        status,
+        attemptCount: 0,
+        maxAttempts: MAX_ATTEMPTS,
+        ambiguous: false,
+      }], { session });
+      return row;
     });
+    if (!attempt) return failure('account_unavailable', 'No active account remains associated with this content.');
   } catch (err) {
     if (err && err.code === 11000) {
       const raced = await UgcClassificationAttempt.findOne({ contentId: identity.contentId }).lean();
@@ -474,6 +483,7 @@ async function enqueueClassification(content, evidence, options = {}) {
       now,
       { ...options, attribution: { provider: 'none', modelCalled: false, failureReason: assessment.reason } }
     );
+    if (!storedRow.classification) return failure('account_unavailable', 'The post is no longer eligible.');
     await UgcClassificationAttempt.updateOne({ _id: attempt._id }, { $set: { classificationId: storedRow.classification._id } });
     attempt = await UgcClassificationAttempt.findById(attempt._id).lean();
     return { ok: true, attempt, classification: storedRow.classification };
@@ -664,10 +674,17 @@ async function processAttempt(attempt, evidence, options = {}) {
     // Refused before the attempt is marked as submitted: nothing was sent, so the attempt keeps its place in the queue.
     return failure('financial_authority_required', 'A reserved financial authority is required before any paid classification request.');
   }
-  const marked = await UgcClassificationAttempt.updateOne(
+  const marked = await withContentWrite(attempt.contentId, (session) => UgcClassificationAttempt.updateOne(
     { _id: attempt._id, leaseToken: attempt.leaseToken, status: 'processing', submissionStarted: { $ne: true } },
-    { $set: { submissionStarted: true }, $inc: { attemptCount: 1 } }
-  );
+    { $set: { submissionStarted: true }, $inc: { attemptCount: 1 } },
+    { session },
+  ));
+  if (!marked) {
+    return finishAttempt(attempt, attempt.leaseToken, {
+      status: 'skipped',
+      error: { code: 'account_unavailable', message: 'No active account remains associated with this content.', retryable: false, submission: null },
+    });
+  }
   if (marked.matchedCount !== 1) return failure('stale_worker', 'The classification lease is no longer current.');
   const context = { submitted: false, markSubmitted() { this.submitted = true; } };
   const provider = options.provider || 'mock';
@@ -810,11 +827,12 @@ async function processAttempt(attempt, evidence, options = {}) {
   if (!owned) return failure('stale_worker', 'The classification lease is no longer current.');
   const stored = await storeClassification(attempt, evidence, result.output, options.now || new Date(), { ...options, attribution });
   if (stored.duplicate === true) {
-    return finishAttempt(attempt, attempt.leaseToken, {
+    const finished = await finishAttempt(attempt, attempt.leaseToken, {
       status: 'skipped',
       error: { code: stored.code || (stored.locked ? 'human_locked' : 'duplicate_classification'), message: 'Classification could not be stored.', retryable: false, submission: null },
       ...accounting,
     });
+    return { ...finished, submitted, modelCalled: accounting.modelCalled, usage: result.usage || null, chargeState: charge.state };
   }
   const status = result.output.reviewRequired === true || result.output.status === 'insufficient_evidence' ? 'review_required' : 'classified';
   const finished = await finishAttempt(attempt, attempt.leaseToken, {

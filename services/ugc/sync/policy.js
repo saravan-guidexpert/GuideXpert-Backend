@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
@@ -26,16 +27,20 @@ function assertOffline(options) {
 
 async function ensureDisabledPolicy(accountId) {
   const account = await UgcCreatorAccount.findById(accountId).lean();
-  if (!account) return { ok: false, code: 'account_unavailable', message: 'The tracked account does not exist.' };
+  if (!account || account.deletionStatus) return { ok: false, code: 'account_unavailable', message: 'The tracked account does not exist.' };
   const existing = await UgcSyncPolicy.findOne({ accountId: account._id }).lean();
   if (existing) return { ok: true, created: false, policy: existing };
   try {
-    const policy = await UgcSyncPolicy.create({
-      accountId: account._id,
-      creatorId: account.creatorId,
-      platform: account.platform,
-      ...DEFAULTS,
-    });
+    const policy = await withAccountWrite(account._id, async (session) => {
+      const [created] = await UgcSyncPolicy.create([{
+        accountId: account._id,
+        creatorId: account.creatorId,
+        platform: account.platform,
+        ...DEFAULTS,
+      }], { session });
+      return created;
+    }, { allowArchived: true });
+    if (!policy) return { ok: false, code: 'account_unavailable', message: 'The tracked account is no longer eligible.' };
     return { ok: true, created: true, policy: policy.toObject() };
   } catch (err) {
     if (!isMongoDuplicateKeyError(err)) throw err;
@@ -61,11 +66,12 @@ async function authorizePolicy(accountId, patch = {}) {
   const playlist = uploadsPlaylistId(patch.uploadsPlaylistId);
   if (playlist) set.uploadsPlaylistId = playlist;
   if (patch.cadence !== undefined) set.cadence = patch.cadence;
-  const updated = await UgcSyncPolicy.findOneAndUpdate(
+  const updated = await withAccountWrite(accountId, (session) => UgcSyncPolicy.findOneAndUpdate(
     { accountId },
     { $set: set },
-    { new: true }
-  ).lean();
+    { new: true, session }
+  ).lean(), { allowArchived: true });
+  if (!updated) return { ok: false, code: 'account_unavailable', message: 'The tracked account is no longer eligible.' };
   return { ok: true, policy: updated };
 }
 

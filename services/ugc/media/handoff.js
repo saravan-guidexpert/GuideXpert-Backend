@@ -1,5 +1,7 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
+const { withContentWrite } = require('../contentWorkGate');
 const { createHash, randomUUID } = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -220,12 +222,14 @@ async function storeEphemeralItems(identity, items, options = {}) {
   if (!platformContentId) return { ok: false, code: 'content_identity_required', receipt: null };
   const ready = (items || []).filter((item) => item && item.ok && item.url && item.expired !== true);
   if (!ready.length) {
-    ephemeralStore.delete(handoffKey(platform, platformContentId));
-    deleteHandoffFile(platform, platformContentId);
-    try {
-      const { discardDurableHandoff } = require('./durableHandoff');
-      await discardDurableHandoff(platform, platformContentId);
-    } catch { /* ignore */ }
+    if (!options.sourceAccountId && !options.guardContent) {
+      ephemeralStore.delete(handoffKey(platform, platformContentId));
+      deleteHandoffFile(platform, platformContentId);
+      try {
+        const { discardDurableHandoff } = require('./durableHandoff');
+        await discardDurableHandoff(platform, platformContentId);
+      } catch { /* ignore */ }
+    }
     return {
       ok: false,
       code: 'media_reference_missing',
@@ -260,15 +264,22 @@ async function storeEphemeralItems(identity, items, options = {}) {
       expiry: item.expiry || null,
     })),
   };
-  ephemeralStore.set(handoffKey(platform, platformContentId), entry);
-  writeHandoffFile(entry);
-  let durable = { ok: false, durable: false };
+  let durable;
   try {
     const { persistDurableHandoff } = require('./durableHandoff');
-    durable = await persistDurableHandoff(entry, options);
+    const persist = (session) => persistDurableHandoff(entry, { ...options, session });
+    if (options.sourceAccountId) durable = await withAccountWrite(options.sourceAccountId, persist, { allowArchived: true });
+    else if (options.guardContent) durable = await withContentWrite(entry.contentId, persist);
+    else durable = await persist(null);
   } catch (error) {
+    if (options.sourceAccountId || options.guardContent) {
+      return { ok: false, code: error.code || 'durable_persist_failed', receipt: null };
+    }
     durable = { ok: false, durable: false, code: error.code || 'durable_persist_failed' };
   }
+  if (!durable) return { ok: false, code: 'account_unavailable', receipt: null };
+  ephemeralStore.set(handoffKey(platform, platformContentId), entry);
+  writeHandoffFile(entry);
   const receipt = receiptFromEntry(entry);
   receipt.durable = durable.ok === true;
   receipt.durableCode = durable.code || null;

@@ -20,6 +20,9 @@ const ugcAccountDeletionSchema = new mongoose.Schema({
   requestedAt: { type: Date, required: true, default: Date.now },
   completedAt: { type: Date, default: null },
   nextAttemptAt: { type: Date, default: null },
+  lastDispatchedAt: { type: Date, default: null },
+  manualReviewRequired: { type: Boolean, default: false },
+  blockers: { type: mongoose.Schema.Types.Mixed, default: null },
   retryCount: { type: Number, default: 0, min: 0 },
   counts: { type: mongoose.Schema.Types.Mixed, required: true },
   removedCounts: { type: mongoose.Schema.Types.Mixed, default: {} },
@@ -35,6 +38,7 @@ const ugcAccountDeletionSchema = new mongoose.Schema({
 ugcAccountDeletionSchema.index({ previewId: 1 }, { unique: true, name: 'ugc_account_deletions_preview' });
 ugcAccountDeletionSchema.index({ confirmationDigest: 1 }, { unique: true, name: 'ugc_account_deletions_confirmation' });
 ugcAccountDeletionSchema.index({ status: 1, requestedAt: -1 }, { name: 'ugc_account_deletions_history' });
+ugcAccountDeletionSchema.index({ status: 1, lastDispatchedAt: 1, requestedAt: 1 }, { name: 'ugc_account_deletions_dispatch' });
 ugcAccountDeletionSchema.index({ accountId: 1, status: 1 }, { name: 'ugc_account_deletions_account' });
 
 module.exports = bindUgcModel('UgcAccountDeletion', ugcAccountDeletionSchema);

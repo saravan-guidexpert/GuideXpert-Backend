@@ -6,6 +6,7 @@
  * source execution, so a later charge revision does not create another
  * observation and does not require the charge to be final.
  */
+const { withAccountWrite } = require('../accountWriteGate');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcContent = require('../../../models/UgcContent');
@@ -51,19 +52,15 @@ async function loadContext(input, expected) {
   return { ok: true, account, execution, observedAt };
 }
 
-async function existingSnapshot(model, filter) {
-  return model.findOne(filter).lean();
-}
-
-async function insertSnapshot(model, filter, doc) {
-  const existing = await existingSnapshot(model, filter);
+async function insertSnapshot(model, filter, doc, session) {
+  const existing = await model.findOne(filter).session(session).lean();
   if (existing) return { created: false, snapshot: existing };
   try {
-    const snapshot = await model.create(doc);
+    const [snapshot] = await model.create([doc], { session });
     return { created: true, snapshot: snapshot.toObject() };
   } catch (err) {
-    if (!isMongoDuplicateKeyError(err)) throw err;
-    return { created: false, snapshot: await existingSnapshot(model, filter) };
+    if (session || !isMongoDuplicateKeyError(err)) throw err;
+    return { created: false, snapshot: await model.findOne(filter).session(session).lean() };
   }
 }
 
@@ -92,15 +89,15 @@ function permalinkUpdate(existing, spec, newest) {
   return {};
 }
 
-async function saveContent(spec) {
+async function saveContent(spec, session) {
   const filter = { platform: spec.platform, platformContentId: spec.platformContentId };
-  const existing = await UgcContent.findOne(filter);
+  const existing = await UgcContent.findOne(filter).session(session);
   if (!existing) {
     try {
-      const created = await UgcContent.create(spec.insert);
+      const [created] = await UgcContent.create([spec.insert], { session });
       return { created: true, content: created.toObject() };
     } catch (err) {
-      if (!isMongoDuplicateKeyError(err)) throw err;
+      if (session || !isMongoDuplicateKeyError(err)) throw err;
       return saveContent(spec);
     }
   }
@@ -147,14 +144,20 @@ async function saveContent(spec) {
       contentType: { availability: set.contentTypeAvailability || existing.contentTypeAvailability },
       shortsClassification: existing.shortsClassification,
     });
-    await UgcContent.updateOne({ _id: existing._id }, { $set: set });
+    await UgcContent.updateOne({ _id: existing._id, deletionLockRef: null }, { $set: set, $inc: { associationRevision: 1 } }, { session });
   }
-  return { created: false, content: await UgcContent.findById(existing._id).lean() };
+  return { created: false, content: await UgcContent.findById(existing._id).session(session).lean() };
 }
 
-async function saveAssociation(spec) {
+async function saveAssociation(spec, session) {
   const filter = { accountId: spec.accountId, contentId: spec.contentId };
-  const existing = await UgcContentAssociation.findOne(filter).lean();
+  const linkPermit = await UgcContent.findOneAndUpdate(
+    { _id: spec.contentId, deletionLockRef: null },
+    { $inc: { associationRevision: 1 } },
+    { new: true, session },
+  ).select('_id').lean();
+  if (!linkPermit) return { conflict: true, contentDeleting: true };
+  const existing = await UgcContentAssociation.findOne(filter).session(session).lean();
   if (existing) {
     if (existing.relationship !== spec.relationship) return { conflict: true, association: existing };
     const set = {};
@@ -167,17 +170,11 @@ async function saveAssociation(spec) {
       set.lastSourceExecutionId = spec.sourceExecutionId;
       if (spec.publishedAt) set.publishedAt = spec.publishedAt;
     }
-    if (Object.keys(set).length > 0) await UgcContentAssociation.updateOne({ _id: existing._id }, { $set: set });
-    return { created: false, association: await UgcContentAssociation.findById(existing._id).lean() };
+    if (Object.keys(set).length > 0) await UgcContentAssociation.updateOne({ _id: existing._id }, { $set: set }, { session });
+    return { created: false, association: await UgcContentAssociation.findById(existing._id).session(session).lean() };
   }
-  const linkPermit = await UgcContent.findOneAndUpdate(
-    { _id: spec.contentId, deletionLockRef: null },
-    { $inc: { associationRevision: 1 } },
-    { new: true },
-  ).select('_id').lean();
-  if (!linkPermit) return { conflict: true, contentDeleting: true };
   try {
-    const created = await UgcContentAssociation.create({
+    const [created] = await UgcContentAssociation.create([{
       accountId: spec.accountId,
       creatorId: spec.creatorId,
       contentId: spec.contentId,
@@ -195,10 +192,10 @@ async function saveAssociation(spec) {
       lastObservedAt: spec.observedAt,
       firstSourceExecutionId: spec.sourceExecutionId,
       lastSourceExecutionId: spec.sourceExecutionId,
-    });
+    }], { session });
     return { created: true, association: created.toObject() };
   } catch (err) {
-    if (!isMongoDuplicateKeyError(err)) throw err;
+    if (session || !isMongoDuplicateKeyError(err)) throw err;
     return saveAssociation(spec);
   }
 }
@@ -208,7 +205,7 @@ async function persistAccountMetrics(input) {
   if (!context.ok) return context;
   const validated = validateProfile(input.profile, context.account);
   if (!validated.ok) return validated;
-  const saved = await insertSnapshot(
+  const saved = await withAccountWrite(context.account._id, (session) => insertSnapshot(
     UgcAccountMetricSnapshot,
     { sourceExecutionId: context.execution._id, accountId: context.account._id },
     {
@@ -221,8 +218,10 @@ async function persistAccountMetrics(input) {
       observedAt: context.observedAt,
       sourceExecutionId: context.execution._id,
       ...validated.metrics,
-    }
-  );
+    },
+    session,
+  ), { allowArchived: true });
+  if (!saved) return failure('account_deletion_in_progress', 'Data for this account is being removed.');
   return { ok: true, created: saved.created, replayed: !saved.created, snapshot: saved.snapshot };
 }
 
@@ -240,95 +239,109 @@ async function persistContentItem(input) {
     permalink: validated.permalink,
     durationSeconds: validated.duration,
   };
-  const saved = await saveContent({
-    platform: context.account.platform,
-    platformContentId: validated.platformContentId,
-    ownerPlatformAccountId: validated.ownerPlatformAccountId,
-    observedAt: context.observedAt,
-    sourceExecutionId: context.execution._id,
-    kind: validated.kind,
-    fields,
-    permalinkSource: validated.permalinkSource,
-    published: validated.published,
-    insert: {
-      schemaVersion: SCHEMA_VERSION,
+  const persist = () => withAccountWrite(context.account._id, async (session) => {
+    const saved = await saveContent({
       platform: context.account.platform,
       platformContentId: validated.platformContentId,
       ownerPlatformAccountId: validated.ownerPlatformAccountId,
-      contentType: validated.kind.contentType,
-      contentTypeAvailability: validated.kind.contentTypeAvailability,
-      shortsClassification: validated.kind.shortsClassification,
-      title: validated.title,
-      caption: validated.caption,
-      description: validated.description,
-      permalink: validated.permalink,
+      observedAt: context.observedAt,
+      sourceExecutionId: context.execution._id,
+      kind: validated.kind,
+      fields,
       permalinkSource: validated.permalinkSource,
-      publishedAt: validated.published.value,
-      publishedAtAvailability: validated.published.availability,
-      durationSeconds: validated.duration,
-      firstDiscoveredAt: context.observedAt,
-      lastObservedAt: context.observedAt,
-      provider: input.content.provider,
-      collectionSource: historical ? 'historical_backfill' : null,
-      firstSourceExecutionId: context.execution._id,
-      lastSourceExecutionId: context.execution._id,
-      fieldAvailability: availabilityMap({
+      published: validated.published,
+      insert: {
+        schemaVersion: SCHEMA_VERSION,
+        platform: context.account.platform,
+        platformContentId: validated.platformContentId,
+        ownerPlatformAccountId: validated.ownerPlatformAccountId,
+        contentType: validated.kind.contentType,
+        contentTypeAvailability: validated.kind.contentTypeAvailability,
+        shortsClassification: validated.kind.shortsClassification,
         title: validated.title,
         caption: validated.caption,
         description: validated.description,
         permalink: validated.permalink,
-        publishedAt: validated.published,
+        permalinkSource: validated.permalinkSource,
+        publishedAt: validated.published.value,
+        publishedAtAvailability: validated.published.availability,
         durationSeconds: validated.duration,
-        contentType: { availability: validated.kind.contentTypeAvailability },
-        shortsClassification: validated.kind.shortsClassification,
-      }),
-    },
-  });
-  if (saved.conflict) return failure(saved.contentDeleting ? 'content_deletion_in_progress' : 'identity_conflict', saved.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored content owner does not match this observation.');
-  if (input.interruptAfter === 'content') {
-    throw Object.assign(new Error('Persistence stopped after the content record.'), { code: 'interrupted' });
-  }
-  const associated = await saveAssociation({
-    accountId: context.account._id,
-    creatorId: context.account.creatorId,
-    contentId: saved.content._id,
-    platform: context.account.platform,
-    trackedPlatformAccountId: context.account.platformAccountId,
-    relationship: validated.relationship,
-    collaboratorOwned: validated.collaboratorOwned,
-    publishedAt: saved.content.publishedAt,
-    observedAt: context.observedAt,
-    sourceExecutionId: context.execution._id,
-  });
-  if (associated.conflict) return failure(associated.contentDeleting ? 'content_deletion_in_progress' : 'ownership_conflict', associated.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored account relationship does not match this observation.');
-  if (input.interruptAfter === 'association') {
-    throw Object.assign(new Error('Persistence stopped after the account association.'), { code: 'interrupted' });
-  }
-  const snapshot = await insertSnapshot(
-    UgcContentMetricSnapshot,
-    { sourceExecutionId: context.execution._id, contentId: saved.content._id },
-    {
-      schemaVersion: SCHEMA_VERSION,
-      contentId: saved.content._id,
+        firstDiscoveredAt: context.observedAt,
+        lastObservedAt: context.observedAt,
+        provider: input.content.provider,
+        collectionSource: historical ? 'historical_backfill' : null,
+        firstSourceExecutionId: context.execution._id,
+        lastSourceExecutionId: context.execution._id,
+        fieldAvailability: availabilityMap({
+          title: validated.title,
+          caption: validated.caption,
+          description: validated.description,
+          permalink: validated.permalink,
+          publishedAt: validated.published,
+          durationSeconds: validated.duration,
+          contentType: { availability: validated.kind.contentTypeAvailability },
+          shortsClassification: validated.kind.shortsClassification,
+        }),
+      },
+    }, session);
+    if (saved.conflict) return failure(saved.contentDeleting ? 'content_deletion_in_progress' : 'identity_conflict', saved.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored content owner does not match this observation.');
+    if (input.interruptAfter === 'content') {
+      throw Object.assign(new Error('Persistence stopped after the content record.'), { code: 'interrupted' });
+    }
+    const associated = await saveAssociation({
       accountId: context.account._id,
       creatorId: context.account.creatorId,
+      contentId: saved.content._id,
+      platform: context.account.platform,
+      trackedPlatformAccountId: context.account.platformAccountId,
+      relationship: validated.relationship,
+      collaboratorOwned: validated.collaboratorOwned,
+      publishedAt: saved.content.publishedAt,
       observedAt: context.observedAt,
       sourceExecutionId: context.execution._id,
-      ...validated.metrics,
+    }, session);
+    if (associated.conflict) return failure(associated.contentDeleting ? 'content_deletion_in_progress' : 'ownership_conflict', associated.contentDeleting ? 'The post is being removed and cannot be linked.' : 'The stored account relationship does not match this observation.');
+    if (input.interruptAfter === 'association') {
+      throw Object.assign(new Error('Persistence stopped after the account association.'), { code: 'interrupted' });
     }
-  );
-  if (input.interruptAfter === 'snapshot') {
-    throw Object.assign(new Error('Persistence stopped after the metric snapshot.'), { code: 'interrupted' });
+    const snapshot = await insertSnapshot(
+      UgcContentMetricSnapshot,
+      { sourceExecutionId: context.execution._id, contentId: saved.content._id },
+      {
+        schemaVersion: SCHEMA_VERSION,
+        contentId: saved.content._id,
+        accountId: context.account._id,
+        creatorId: context.account.creatorId,
+        observedAt: context.observedAt,
+        sourceExecutionId: context.execution._id,
+        ...validated.metrics,
+      },
+      session,
+    );
+    if (input.interruptAfter === 'snapshot') {
+      throw Object.assign(new Error('Persistence stopped after the metric snapshot.'), { code: 'interrupted' });
+    }
+    return {
+      ok: true,
+      created: snapshot.created,
+      replayed: !snapshot.created,
+      contentCreated: saved.created === true,
+      content: saved.content,
+      association: associated.association,
+      snapshot: snapshot.snapshot,
+    };
+  }, { allowArchived: true });
+  let result;
+  try {
+    result = await persist();
+  } catch (error) {
+    // Another account may have inserted the same shared post in a concurrent transaction.
+    if (!isMongoDuplicateKeyError(error)) throw error;
+    result = await persist();
   }
-  const result = {
-    ok: true,
-    created: snapshot.created,
-    replayed: !snapshot.created,
-    contentCreated: saved.created === true,
-    content: saved.content,
-    association: associated.association,
-    snapshot: snapshot.snapshot,
-  };
+  if (!result) return failure('account_deletion_in_progress', 'Data for this account is being removed.');
+  if (!result.ok) return result;
+  const saved = { created: result.contentCreated, content: result.content };
   if (historical || (saved.content && saved.content.collectionSource === 'historical_backfill')) {
     const { collectionAllowsQueue } = require('../classification/historicalQueue');
     if (historical && !(await collectionAllowsQueue(context.execution))) {

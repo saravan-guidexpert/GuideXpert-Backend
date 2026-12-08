@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
@@ -125,7 +126,7 @@ async function setInitialCollectionMode(actorId, accountId, mode) {
   if (job && mode !== 'historical' && ['authorized', 'queued', 'collecting', 'ingesting'].includes(job.status)) {
     return failure('historical_in_progress', 'A historical collection is running. Cancel it before choosing another option.');
   }
-  await UgcCreatorAccount.updateOne({ _id: account._id }, { $set: { initialCollectionMode: mode, updatedBy: actorId } });
+  await UgcCreatorAccount.updateOne({ _id: account._id, status: 'active', deletionStatus: null }, { $set: { initialCollectionMode: mode, updatedBy: actorId } });
   // Leaving the historical choice while nothing was authorized closes the unauthorized request. No provider call was made.
   if (job && mode !== 'historical' && ['requested', 'awaiting_verification', 'awaiting_cost_approval'].includes(job.status)) {
     await UgcHistoricalCollection.updateOne(
@@ -201,7 +202,11 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
   }
   let created;
   try {
-    created = await UgcHistoricalCollection.create(base);
+    created = await withAccountWrite(account._id, async (session) => {
+      const [job] = await UgcHistoricalCollection.create([base], { session });
+      return job;
+    });
+    if (!created) return failure('account_unavailable', 'The influencer is not available.');
   } catch (err) {
     if (err && err.code === 11000) {
       const raced = (onboardingJobId && await UgcHistoricalCollection.findById(onboardingJobId).lean())
@@ -216,7 +221,7 @@ async function prepareHistoricalCollection(actorId, accountId, options = {}) {
     await UgcHistoricalCollection.deleteOne({ _id: created._id });
     return { ok: true, providerRequests: 0, existing: true, collection: present(competing[0]) };
   }
-  await UgcCreatorAccount.updateOne({ _id: account._id }, { $set: { initialCollectionMode: 'historical', updatedBy: actorId } });
+  await UgcCreatorAccount.updateOne({ _id: account._id, status: 'active', deletionStatus: null }, { $set: { initialCollectionMode: 'historical', updatedBy: actorId } });
   return { ok: true, providerRequests: 0, existing: false, collection: present(created.toObject()) };
 }
 

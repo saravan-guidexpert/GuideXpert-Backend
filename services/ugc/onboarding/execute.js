@@ -95,11 +95,11 @@ async function approveVerification(actorId, accountId, options = {}) {
       message: 'Verification was accepted. Provider execution has not started.',
     };
   }
-  await UgcCreatorAccount.updateOne({ _id: accountId }, { $set: { onboardingStage: 'verifying', updatedBy: actorId } });
+  await UgcCreatorAccount.updateOne({ _id: accountId, status: 'active', deletionStatus: null }, { $set: { onboardingStage: 'verifying', updatedBy: actorId } });
   const ran = await runProfile(options.engine, account, actorId, `${authorization.authorizationKey}:profile`);
   if (!ran.ok) {
     if (ran.code !== 'verification_pending') {
-      await UgcCreatorAccount.updateOne({ _id: accountId }, { $set: { onboardingStage: 'verification_failed', updatedBy: actorId } });
+      await UgcCreatorAccount.updateOne({ _id: accountId, status: 'active', deletionStatus: null }, { $set: { onboardingStage: 'verification_failed', updatedBy: actorId } });
     }
     return { ...ran, persisted: true, authorization };
   }

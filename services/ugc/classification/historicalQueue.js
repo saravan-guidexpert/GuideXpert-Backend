@@ -14,7 +14,7 @@ const { PROMPT_VERSION } = require('./prompt');
 const { TAXONOMY_VERSION } = require('./taxonomy');
 const { approvedModelId } = require('./gemini');
 const { MAX_ATTEMPTS } = require('./lifecycle');
-const { contentHasEligibleAccount } = require('../contentWorkGate');
+const { contentHasEligibleAccount, withContentWrite } = require('../contentWorkGate');
 
 const QUEUE_MARKER = 'historical_video_queue';
 // budget_blocked is a legacy status from the former spend caps. Such rows are ordinary queued posts now.
@@ -98,23 +98,27 @@ async function enqueueHistoricalClassification(content, options = {}) {
     ? built.evidence.fingerprint
     : `queue:${String(content.platformContentId)}`.slice(0, 80);
   try {
-    const attempt = await UgcClassificationAttempt.create({
-      idempotencyKey: `content:${String(content._id)}`,
-      contentId: content._id,
-      platform: 'instagram',
-      platformContentId: String(content.platformContentId),
-      evidenceFingerprint: fingerprint,
-      taxonomyVersion: TAXONOMY_VERSION,
-      promptVersion: PROMPT_VERSION,
-      modelId: options.modelId || approvedModelId(),
-      status: 'awaiting_evidence',
-      attemptCount: 0,
-      maxAttempts: MAX_ATTEMPTS,
-      ambiguous: false,
-      submissionStarted: false,
-      failureReason: QUEUE_MARKER,
-      queueSource: options.queueSource || 'historical',
+    const attempt = await withContentWrite(content._id, async (session) => {
+      const [row] = await UgcClassificationAttempt.create([{
+        idempotencyKey: `content:${String(content._id)}`,
+        contentId: content._id,
+        platform: 'instagram',
+        platformContentId: String(content.platformContentId),
+        evidenceFingerprint: fingerprint,
+        taxonomyVersion: TAXONOMY_VERSION,
+        promptVersion: PROMPT_VERSION,
+        modelId: options.modelId || approvedModelId(),
+        status: 'awaiting_evidence',
+        attemptCount: 0,
+        maxAttempts: MAX_ATTEMPTS,
+        ambiguous: false,
+        submissionStarted: false,
+        failureReason: QUEUE_MARKER,
+        queueSource: options.queueSource || 'historical',
+      }], { session });
+      return row;
     });
+    if (!attempt) return queueResult({ reason: 'account_unavailable' });
     return queueResult({
       eligible: true,
       recorded: true,

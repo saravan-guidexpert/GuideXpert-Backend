@@ -1,5 +1,6 @@
 'use strict';
 
+const { withAccountWrite } = require('../accountWriteGate');
 const crypto = require('crypto');
 const UgcContent = require('../../../models/UgcContent');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
@@ -103,18 +104,22 @@ async function claimSync(input) {
     return { ok: true, synchronization: claimed, resumed: true };
   }
   try {
-    const created = await UgcSynchronization.create({
-      accountId: input.accountId,
-      creatorId: input.creatorId,
-      platform: input.platform,
-      intent: input.intent,
-      scope: input.scope,
-      status: 'processing',
-      claimToken: input.token,
-      claimOwner: input.workerId,
-      claimExpiresAt: new Date(input.now.getTime() + input.leaseMs),
-      startedAt: input.now,
+    const created = await withAccountWrite(input.accountId, async (session) => {
+      const [row] = await UgcSynchronization.create([{
+        accountId: input.accountId,
+        creatorId: input.creatorId,
+        platform: input.platform,
+        intent: input.intent,
+        scope: input.scope,
+        status: 'processing',
+        claimToken: input.token,
+        claimOwner: input.workerId,
+        claimExpiresAt: new Date(input.now.getTime() + input.leaseMs),
+        startedAt: input.now,
+      }], { session });
+      return row;
     });
+    if (!created) return failure('account_unavailable', 'The account is no longer available for synchronization.');
     return { ok: true, synchronization: created.toObject(), resumed: false };
   } catch (err) {
     if (!isMongoDuplicateKeyError(err)) throw err;
@@ -256,6 +261,7 @@ async function runSynchronization(input) {
     }
   }
   const account = eligible.ok ? eligible.account : await UgcCreatorAccount.findById(accountId).lean();
+  if (account?.deletionStatus) return failure('account_deletion_in_progress', 'The account is being removed.');
   if (!account || !policy) return failure('account_unavailable', 'The tracked account does not have a synchronization policy.');
   // Permanent automation: no authorization binding, no exposure allowance, no unknown-charge or spending block.
   // What still protects the provider is one active synchronization per account, one execution per operation, and
@@ -395,7 +401,7 @@ async function executeClaim(sync, input) {
       throw Object.assign(new Error('Synchronization stopped before provider submission.'), { code: 'interrupted', step: 'execution' });
     }
     if (!TERMINAL_EXECUTION.has(execution.status)) {
-      if (!input.allowSubmit) {
+      if (!input.allowSubmit && execution.status === 'queued') {
         outcomes.push({ operation, ok: false, code: 'submission_blocked' });
         break;
       }
