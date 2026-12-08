@@ -332,7 +332,7 @@ router.post('/genres/review', gate, handle(async (req, res) => {
 }));
 
 router.get('/genres', gate, handle(async (req, res) => {
-  const input = readQuery(req.query, ['creatorId', 'platform', 'genre', 'status', 'publishedFrom', 'publishedTo', 'evidenceLevel']);
+  const input = readQuery(req.query, ['creatorId', 'platform', 'genre', 'status', 'publishedFrom', 'publishedTo', 'evidenceLevel', 'officialCategory']);
   sendResult(res, await intelligence.readGenreWorkspace(input));
 }));
 
@@ -361,6 +361,7 @@ router.get('/discovery', gate, handle(async (req, res) => {
     'language',
     'contentIntent',
     'platform',
+    'officialCategory',
   ]);
   sendResult(res, await intelligence.discoverInfluencers(input));
 }));

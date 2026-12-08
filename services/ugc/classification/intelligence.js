@@ -19,6 +19,7 @@ const { loadLinkSummaries } = require('../permalink/lookup');
 const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { addCalendarDays, STANDARD_RETENTION_DAYS, isExpired } = require('../policy/retention');
 const { readPipelineStatus } = require('./pipelineStatus');
+const { readYouTubeDiscovery, readYouTubeCategories } = require('./youtubeDiscovery');
 
 function unavailable(reason) {
   return {
@@ -398,6 +399,8 @@ async function readGenreWorkspace(filters = {}) {
         },
         influencers: [],
         content: [],
+        youtubeContent: [],
+        youtubeCategories: await readYouTubeCategories(filters),
       };
     }
     contentQuery._id = { $in: creatorContentIds };
@@ -465,6 +468,7 @@ async function readGenreWorkspace(filters = {}) {
   const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
   const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
   const previewIds = ids.slice(0, 25);
+  const youtubeContent = (await readYouTubeDiscovery(filters, { limit: 25 })).items;
   const previewDocs = previewIds.length
     ? await UgcContent.find({ _id: { $in: previewIds } }).select('_id platform platformContentId contentType contentTypeAvailability title caption permalink').lean()
     : [];
@@ -484,7 +488,10 @@ async function readGenreWorkspace(filters = {}) {
       evidenceLevel: filters.evidenceLevel || null,
     },
     influencers: creatorIds.map((id) => ({ id, label: creatorName.get(id) || id })),
-    content: previewIds.map((id) => {
+    youtubeContent,
+    youtubeCategories: await readYouTubeCategories(filters),
+    // A YouTube category can only match YouTube videos, so no other card is in view.
+    content: (filters.officialCategory ? [] : previewIds).map((id) => {
       const row = contentById.get(String(id));
       const classification = byContent.get(String(id));
       const title = row && row.title && row.title.availability === 'present' ? row.title.value : null;
@@ -739,8 +746,24 @@ async function discoverInfluencers(filters = {}) {
   const results = [];
   for (const account of accounts) {
     if (!activeCreators.has(String(account.creatorId))) continue;
-    // Discovery compares creators and is outside the genre portfolio approval.
-    if (account.platform === 'youtube') continue;
+    // YouTube lists stored videos only. Creator fit and averages stay outside the portfolio approval.
+    if (account.platform === 'youtube') {
+      const videos = await readYouTubeDiscovery(filters, { accountId: account._id });
+      if (videos.total) {
+        results.push({
+          creatorId: String(account.creatorId),
+          accountId: String(account._id),
+          displayName: names.get(String(account.creatorId)) || null,
+          platform: 'youtube',
+          matchedPosts: videos.total,
+          matchedContent: videos.items,
+          matchReasons: videos.reasons,
+          liveInference: 'disabled',
+        });
+      }
+      continue;
+    }
+    if (filters.officialCategory) continue;
     const follower = await UgcAccountMetricSnapshot.findOne({ accountId: account._id }).sort({ observedAt: -1 }).select('observedAt followerCount subscriberCount').lean();
     const audience = account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
     const associations = await UgcContentAssociation.find({ accountId: account._id }).select('contentId publishedAt').lean();
