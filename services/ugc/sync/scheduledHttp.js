@@ -158,6 +158,16 @@ async function runDispatchRequest(input = {}) {
       results: [],
     };
   }
+  let retention = null;
+  if (mode.mode === 'simulation' && env.UGC_RETENTION_CLEANUP_ENABLED === 'true' && functionRemaining() > 15000) {
+    try {
+      const { runRetentionSimulation } = require('../policy/retentionService');
+      const result = await runRetentionSimulation({ now, timeLimitMs: 2500 });
+      retention = { ok: result.ok, executed: result.executed, code: result.code || null };
+    } catch {
+      retention = { ok: false, executed: false, code: 'cleanup_failed' };
+    }
+  }
   let engine = input.engine || (fixture && fixture.engine) || null;
   if (!engine && mode.mode === 'production') {
     try {
@@ -251,6 +261,20 @@ async function runDispatchRequest(input = {}) {
       historical = { ok: true, code: 'invocation_budget', processed: 0, results: [] };
     }
   }
+  let youtubeGenre = null;
+  // Alternate the existing classification slot with approved YouTube work. Instagram keeps its slot
+  // when YouTube has no due attempt, and the historical multimedia path remains independent.
+  if (automation.classification.ok && functionRemaining() > 12000
+    && Math.floor(now.getTime() / 300000) % 2 === 0
+    && env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true') {
+    try {
+      const { runYouTubeClassification } = require('../classification/youtubeQueue');
+      const result = await runYouTubeClassification({ env, now });
+      youtubeGenre = { queued: result.queued, processed: result.processed, code: result.code };
+    } catch {
+      youtubeGenre = { code: 'youtube_genre_failed' };
+    }
+  }
   let historicalUpgrade = null;
   const multimediaEnabled = classificationEnabled() && mediaDownloadEnabled() && automation.any.ok;
   if (functionRemaining() > 8000 && multimediaEnabled) {
@@ -271,7 +295,7 @@ async function runDispatchRequest(input = {}) {
   const spentOnUpgrade = Boolean(historicalUpgrade && Number(historicalUpgrade.processed) > 0);
   let classification = null;
   const classificationRemaining = functionRemaining();
-  if (classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
+  if (!youtubeGenre?.processed && classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
       classification = await runClassificationPass({
@@ -327,6 +351,8 @@ async function runDispatchRequest(input = {}) {
       providerRequests: 0,
       accountDeletions,
       youtubeCollection,
+      youtubeGenre,
+      retention,
       elapsedMs: Date.now() - started,
       results: advanced.results || [],
       recovered: recoveredCreated ? 1 : 0,

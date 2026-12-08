@@ -185,6 +185,7 @@ describe('YouTube policy compliance', { timeout: 180000, concurrency: 1 }, () =>
       normalizedAccountKey: 'youtube:id:expired:active',
       identityStatus: 'verified',
       status: 'active',
+      onboardingStage: 'paused',
       createdBy: adminId,
       updatedBy: adminId,
     });

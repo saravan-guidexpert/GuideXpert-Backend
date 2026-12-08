@@ -5,6 +5,7 @@ const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const { readGenreAnalytics } = require('../classification/analytics');
 const { genreById } = require('../classification/taxonomy');
+const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { summarize } = require('./metrics');
 const { associationFilter, inContentScope, latestSnapshots, outsideYouTubeRetention } = require('./load');
 
@@ -12,7 +13,8 @@ async function buildGenrePortfolio(accounts, query) {
   const items = [];
   const seen = new Set();
   const youtubeAccounts = new Set(accounts.filter((account) => account.platform === 'youtube').map((account) => String(account._id)));
-  const restricted = !query.capabilities.derivedAnalytics && youtubeAccounts.size > 0;
+  const capabilities = youtubeAccounts.size ? await readYouTubeGenreCapabilities() : {};
+  const restricted = !capabilities.performance && youtubeAccounts.size > 0;
   const associations = UgcContentAssociation.find(associationFilter(accounts, query))
     .select('accountId contentId publishedAt').lean().cursor();
 
@@ -41,7 +43,7 @@ async function buildGenrePortfolio(accounts, query) {
         contentId,
         publishedAt: association.publishedAt,
         snapshot: youtube && restricted ? null : snapshot,
-        classification: byContent.get(contentId),
+        classification: youtube && !capabilities.classification ? null : byContent.get(contentId),
       });
     }
   }, { batchSize: 250 });
@@ -53,6 +55,7 @@ async function buildGenrePortfolio(accounts, query) {
     minimumNicheSample: report.dominant.minimumSample,
     views: summarize(items.map(({ snapshot }) => snapshot?.viewCount)),
     youtubePerformanceRestricted: restricted,
+    youtubeCategorizationRestricted: youtubeAccounts.size > 0 && !capabilities.classification,
     distribution: report.primaryDistribution.map((row) => ({
       ...row,
       name: genreById(row.genre)?.name || row.genre,

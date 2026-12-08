@@ -64,6 +64,21 @@ function resolveCapabilities({ approval } = {}) {
   };
 }
 
+async function readYouTubeGenreCapabilities(env = process.env, now = new Date()) {
+  const disabled = { classification: false, performance: false };
+  if (env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED !== 'true'
+    || require('../../../config/deploymentRuntime').hostedSideEffectsBlocked(env)) return disabled;
+  const Settings = require('../../../models/UgcAutomationSettings');
+  const settings = await Settings.findOne({ key: 'global' }).select('+youtubeApproval').lean();
+  const approval = settings?.youtubeApproval;
+  if (approval?.source !== 'youtube_written_approval' || approval.revokedAt) return disabled;
+  const resolved = resolveCapabilities({ approval });
+  if (!resolved.derivedAnalytics || new Date(resolved.approvalDate) > now) return disabled;
+  if (approval.expiresAt && !(new Date(approval.expiresAt) > now)) return disabled;
+  const classification = resolved.approvedUseCases.includes('content_categorization');
+  return { classification, performance: classification && resolved.approvedUseCases.includes('custom_channel_scores_and_ratios') };
+}
+
 function rejectClientCapabilityChange() {
   return {
     ok: false,
@@ -111,4 +126,5 @@ module.exports = {
   readExecutionLock,
   rejectClientCapabilityChange,
   resolveCapabilities,
+  readYouTubeGenreCapabilities,
 };

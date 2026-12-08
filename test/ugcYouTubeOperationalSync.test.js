@@ -81,7 +81,7 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     if (mongo) await mongo.stop();
   });
 
-  test('background verification ingests multiple YouTube pages and persists official categories', async () => {
+  test('recovers Manu and separates approved durable AI genres from official categories', async (t) => {
     const { advanceYouTubeCollection } = require('../services/ugc/onboarding/youtubeWorkflow');
     const Account = require('../models/UgcCreatorAccount');
     const channel = 'UCbbbbbbbbbbbbbbbbbbbbbb';
@@ -89,6 +89,19 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     const { configureSchedule } = require('../services/ugc/onboarding/schedule');
     const creator = await creators.createCreator(adminId, { displayName: 'Manu' });
     const account = await creators.createAccount(adminId, creator.id, { profileUrl: 'https://www.youtube.com/@manu.crea8' });
+    const Settings = require('../models/UgcAutomationSettings');
+    const Attempt = require('../models/UgcClassificationAttempt');
+    const Classification = require('../models/UgcContentClassification');
+    const { runYouTubeClassification } = require('../services/ugc/classification/youtubeQueue');
+    const { DERIVED_POLICY_VERSION, PROJECT_ID, API_CLIENT } = require('../services/ugc/policy/capabilities');
+    const capability = { UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED: 'true' };
+    const { readCreatorGenrePortfolio } = require('../services/ugc/analytics');
+    const oldFlag = process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
+    t.after(async () => {
+      if (oldFlag === undefined) delete process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
+      else process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = oldFlag;
+      await Settings.deleteOne({ key: 'global' });
+    });
     const pages = [];
     let quotaExhausted = false;
     let scheduledRound = false;
@@ -122,7 +135,11 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
         if (path.endsWith('/videoCategories')) return reply([{ id: '27', snippet: { title: 'Education' } }]);
         return reply(query.id.split(',').filter((id) => !hideSecondVideo || id !== 'workflow-2').map((id) => ({
           id,
-          snippet: { title: 'Fixture', channelId: channel, categoryId: '27', publishedAt: now().toISOString() },
+          snippet: {
+            title: 'Learning mathematics through worked examples',
+            description: 'This education tutorial teaches students algebra with worked classroom examples. Practice solving linear equations step by step and check each answer.',
+            channelId: channel, categoryId: '27', publishedAt: now().toISOString(),
+          },
           contentDetails: { duration: 'PT37S' }, statistics: { viewCount: '5' },
           status: { privacyStatus: 'public', uploadStatus: 'processed' },
         })));
@@ -143,6 +160,74 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     const videos = await UgcContent.find({ ownerPlatformAccountId: channel }).lean();
     assert.equal(videos.length, 2);
     assert.ok(videos.every((video) => video.officialCategory?.label === 'Education'));
+    assert.equal((await runYouTubeClassification({ env: capability, now: now(), provider: 'mock' })).code, 'youtube_categorization_unavailable');
+    assert.equal(await Attempt.countDocuments({ platform: 'youtube' }), 0);
+    process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = 'true';
+    const approval = {
+      source: 'youtube_written_approval', evidenceRef: 'fixture-only', approvedOn: '2026-11-30T00:00:00.000Z',
+      policyVersion: DERIVED_POLICY_VERSION, projectId: PROJECT_ID, apiClient: API_CLIENT,
+      derivedAnalytics: true, useCases: ['content_categorization'],
+    };
+    await Settings.create({ key: 'global', youtubeApproval: approval });
+    const backfill = await runYouTubeClassification({ now: now(), provider: 'mock' });
+    assert.equal(backfill.queued, 2);
+    assert.equal(backfill.processed, 1);
+    const classified = await Classification.findOne({ platform: 'youtube', active: true }).lean();
+    assert.equal(classified.evidenceMode, 'metadata_only');
+    assert.equal(classified.provider, 'mock');
+    assert.equal(classified.modelCalled, false);
+    assert.notEqual(classified.primaryGenre, 'unclassified');
+    const portfolioInput = { creatorId: creator.id, now };
+    const distribution = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
+    assert.equal(distribution.classified, 1);
+    assert.equal(distribution.youtubePerformanceRestricted, true);
+    assert.equal(distribution.views.contributingCount, 0);
+    await Settings.updateOne({ key: 'global' }, { $addToSet: { 'youtubeApproval.useCases': 'custom_channel_scores_and_ratios' } });
+    const performance = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
+    assert.equal(performance.youtubePerformanceRestricted, false);
+    assert.ok(performance.performance.some((entry) => entry.views.contributingCount > 0));
+    const review = await require('../services/ugc/classification/review').reviewClassification({
+      classificationId: classified._id, reviewerId: String(adminId), action: 'approve', now: now(),
+    });
+    assert.equal(review.classification.reviewStatus, 'approved');
+    const { runClassificationPass } = require('../services/ugc/classification/lifecycle');
+    const { mockClassify } = require('../services/ugc/classification/gemini');
+    const { evidenceFromStoredContent } = require('../services/ugc/classification/evidence');
+    const pending = await Attempt.findOne({ platform: 'youtube', status: 'pending' }).lean();
+    const metadata = evidenceFromStoredContent(await UgcContent.findById(pending.contentId).lean()).evidence;
+    const output = mockClassify(metadata);
+    let sends = 0;
+    const runProvider = (at) => runClassificationPass({
+      env: { ...capability, UGC_OPENAI_API_KEY: 'sk-fixture-only' },
+      now: at, provider: 'openai', platform: 'youtube', limit: 1,
+      fetch: async (url, request) => {
+        sends += 1;
+        assert.equal(String(url), 'https://api.openai.com/v1/responses');
+        assert.equal(request.method, 'POST');
+        const body = JSON.parse(request.body);
+        assert.equal(body.store, false);
+        assert.doesNotMatch(JSON.stringify(body.input), /"type":"input_image"/);
+        if (sends === 1) return new Response(JSON.stringify({ error: { type: 'rate_limit_error' } }), {
+          status: 429, headers: { 'retry-after': '1' },
+        });
+        return new Response(JSON.stringify({
+          id: 'resp_youtube_fixture', status: 'completed',
+          output: [{ content: [{ type: 'output_text', text: JSON.stringify(output) }] }],
+          usage: { input_tokens: 50, output_tokens: 25 },
+        }));
+      },
+    });
+    assert.equal((await runProvider(now())).code, 'rate_limited');
+    assert.equal((await runProvider(now())).processed, 0);
+    assert.equal(sends, 1);
+    const deferredAttempt = await Attempt.findById(pending._id).lean();
+    assert.equal(deferredAttempt.submissionStarted, false);
+    assert.equal((await runProvider(deferredAttempt.queueNextAt)).providerCalls, 1);
+    assert.equal(sends, 2);
+    const paidFixture = await Classification.findOne({ contentId: pending.contentId, active: true }).lean();
+    assert.equal(paidFixture.provider, 'openai');
+    assert.equal(paidFixture.evidenceMode, 'metadata_only');
+
     const saved = await Account.findById(account.id).lean();
     assert.equal(saved.identityStatus, 'verified');
     assert.ok(saved.youtubeCollection.nextAt > now());
@@ -153,6 +238,11 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.equal((await advanceYouTubeCollection({ engine, now: due })).code, 'youtube_collection_completed');
     assert.deepEqual(pages.slice(-2), [null, 'overlap-page']);
     assert.equal(await UgcContent.countDocuments({ ownerPlatformAccountId: channel }), 9);
+    assert.equal(await Attempt.countDocuments({ platform: 'youtube', queueSource: 'new_post' }), 7);
+    await Settings.updateOne({ key: 'global' }, { $set: { 'youtubeApproval.revokedAt': due } });
+    assert.equal((await runYouTubeClassification({ now: due, provider: 'mock' })).processed, 0);
+    assert.equal(await Classification.countDocuments({ platform: 'youtube' }), 2);
+    assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.classified, 0);
     const afterSync = await Account.findById(account.id).lean();
     await Account.updateOne({ _id: account.id }, { $set: { 'youtubeCollection.autoSyncEnabled': false } });
     assert.equal((await advanceYouTubeCollection({ engine, now: afterSync.youtubeCollection.nextAt })).code, 'automatic_sync_disabled');
@@ -188,6 +278,18 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.equal(refreshed.youtubeCollection.unavailableVideos, 1);
     assert.deepEqual((await UgcContent.findById(older._id).lean()).lastObservedAt, older.lastObservedAt);
     assert.ok((await UgcContent.findOne({ ownerPlatformAccountId: channel, platformContentId: 'workflow-1' }).lean()).lastObservedAt > older.lastObservedAt);
+    assert.equal((await configure(true, true)).code, 'paused');
+    const { runRetentionSimulation } = require('../services/ugc/policy/retentionService');
+    const expiry = new Date(older.lastObservedAt.getTime() + 30 * 86400000 + 1);
+    const cleanup = await runRetentionSimulation({ now: expiry, timeLimitMs: 8000 });
+    assert.equal(cleanup.executed, true);
+    // The simulator processes bounded batches, and other older uploads may sort first.
+    for (let pass = 0; pass < 3 && await UgcContent.exists({ _id: older._id }); pass += 1) {
+      await runRetentionSimulation({ now: expiry, timeLimitMs: 8000 });
+    }
+    assert.equal(await UgcContent.exists({ _id: older._id }), null);
+    assert.ok(await UgcContent.exists({ ownerPlatformAccountId: channel, platformContentId: 'workflow-1' }));
+    assert.equal(await Attempt.countDocuments({ contentId: older._id }), 0);
     await Account.updateOne({ _id: account.id }, { $set: { status: 'archived', 'youtubeCollection.nextAt': now() } });
     assert.equal((await advanceYouTubeCollection({ engine, now: saved.youtubeCollection.nextAt })).code, 'no_youtube_work');
   });

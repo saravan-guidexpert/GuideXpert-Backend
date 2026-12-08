@@ -381,7 +381,7 @@ async function persistContentItem(input) {
         liveSubmission: 'disabled',
       };
     }
-  } else if (saved.content && saved.content.platform === 'instagram') {
+  } else if (saved.content && ['instagram', 'youtube'].includes(saved.content.platform)) {
     try {
       const { noteIngestedContent } = require('../classification/eligibility');
       result.classificationEligibility = await noteIngestedContent(saved.content);

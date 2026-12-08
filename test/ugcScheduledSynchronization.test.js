@@ -369,6 +369,16 @@ describe('scheduled Instagram synchronization', { timeout: 180000, concurrency: 
     assert.equal(idle.body.providerRequests, 0);
   });
 
+  test('runs bounded retention only with the disposable dispatcher simulation', async () => {
+    armSimulation();
+    const env = { ...process.env, UGC_RETENTION_CLEANUP_ENABLED: 'true' };
+    const result = await handleDispatchRequest({ env, invocationBudgetMs: 20000 });
+    assert.equal(result.body.retention.executed, true);
+    const preview = await handleDispatchRequest({ env: { ...env, VERCEL: '1', VERCEL_ENV: 'preview' } });
+    assert.equal(preview.status, 403);
+    assert.equal(preview.body.retention, undefined);
+  });
+
   test('gives YouTube a turn before heavy historical and multimedia work', async (t) => {
     armSimulation();
     const order = [];

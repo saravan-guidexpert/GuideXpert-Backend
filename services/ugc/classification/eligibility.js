@@ -27,18 +27,18 @@ async function noteIngestedContent(content, options = {}) {
       liveSubmission: 'disabled',
     };
   }
-  if (!content || content.platform !== 'instagram') {
+  if (!content || !['instagram', 'youtube'].includes(content.platform)) {
     return {
       ok: true,
       eligible: false,
       recorded: false,
-      reason: content && content.platform === 'youtube' ? 'youtube_not_submitted' : 'platform_not_enqueued',
+      reason: 'platform_not_enqueued',
       liveSubmission: 'disabled',
     };
   }
 
   // Reels, carousels, and images must not burn the permanent classification slot on caption-only evidence.
-  if (contentNeedsVisualEvidence(content)) {
+  if (content.platform === 'instagram' && contentNeedsVisualEvidence(content)) {
     // Existing classifications and attempts are permanently closed to automatic paid work. A re-synchronized
     // item (changed likes, comments, views or caption) is recognized here, before any handoff is read or any
     // reservation is taken.
@@ -93,6 +93,7 @@ async function noteIngestedContent(content, options = {}) {
     liveSubmission: 'disabled',
     state: result.attempt ? result.attempt.status : 'not_classified',
     code: result.code || null,
+    reason: result.code || null,
   };
 }
 
