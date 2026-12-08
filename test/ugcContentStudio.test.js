@@ -68,8 +68,8 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
   assert.deepEqual(retainedYouTube.studio.days, []);
   assert.deepEqual(retainedYouTube.content.items[0].observations, []);
   const pick = (officialCategory) => readContentStudio({ ...input, officialCategory });
-  assert.equal((await pick('Uncategorized')).content.total, 1);
-  assert.equal((await pick('Uncategorized')).content.items[0].platform, 'youtube');
+  assert.equal((await pick('Category unavailable')).content.total, 1);
+  assert.equal((await pick('Category unavailable')).content.items[0].platform, 'youtube');
   await db.collection('ugc_content').updateOne({ _id: youtube },
     { $set: { officialCategory: { id: '27', label: 'Education', source: 'youtube', status: 'available', retrievedAt: now } } });
   const education = await pick('Education');
@@ -91,7 +91,7 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
     assert.deepEqual((await readContentStudio({ ...input, ...scope })).studio.officialCategories, ['Education']);
   }
   assert.equal((await pick('Educ')).content.total, 0);
-  assert.equal((await pick('Uncategorized')).content.total, 0);
+  assert.equal((await pick('Category unavailable')).content.total, 0);
 
   const { buildGenrePortfolio } = require('../services/ugc/analytics/genrePortfolio');
   const portfolio = await buildGenrePortfolio(

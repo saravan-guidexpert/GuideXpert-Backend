@@ -48,6 +48,7 @@ test('scheduled YouTube retention is transactional, scoped, resumable and approv
   async function video(account, stamp = old) {
     return Content.create({
       platform: account.platform, platformContentId: `video-${++sequence}`, ownerPlatformAccountId: account.platformAccountId,
+      nativeMetadata: { tags: ['stored tag'], topics: ['Stored topic'], retrievedAt: stamp },
       title: present('Stored title'), description: present('Stored API description'), caption: missing, permalink: missing,
       contentType: 'video', contentTypeAvailability: 'present', shortsClassification: missing, durationSeconds: missing,
       publishedAtAvailability: 'missing', firstDiscoveredAt: stamp, lastObservedAt: stamp, provider: account.platform,
@@ -168,6 +169,7 @@ test('scheduled YouTube retention is transactional, scoped, resumable and approv
   assert.equal((await Content.findById(racing._id).lean()).title.value, 'Stored title');
   const retired = await Content.findById(expired._id).lean();
   assert.ok(retired.youtubeMetadataRedactedAt);
+  assert.equal(retired.nativeMetadata, undefined);
   assert.equal(retired.title.value, null);
   assert.equal(await Link.countDocuments({ contentId: expired._id }), 2);
   assert.equal((await Account.findById(paused._id).lean()).canonicalProfileUrl, paused.canonicalProfileUrl);

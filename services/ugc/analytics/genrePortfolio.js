@@ -10,7 +10,7 @@ const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { summarize } = require('./metrics');
 const { associationFilter, inContentScope, latestSnapshots, outsideYouTubeRetention } = require('./load');
 
-const UNCATEGORIZED = 'Uncategorized';
+const UNCATEGORIZED = 'Category unavailable';
 
 function officialLabel(category, now) {
   return category?.source === 'youtube' && category.label && !isExpired(category.retrievedAt, now, 'metadata')

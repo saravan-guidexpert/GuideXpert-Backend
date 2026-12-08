@@ -127,7 +127,7 @@ async function videoMetadata(id, { session, now }) {
       durationSeconds: missing, publishedAt: null, publishedAtAvailability: 'missing',
       contentType: null, contentTypeAvailability: 'missing', shortsClassification: { value: null, availability: 'unsupported' }, fieldAvailability: {},
     },
-    $unset: { officialCategory: 1 },
+    $unset: { officialCategory: 1, nativeMetadata: 1 },
   }, { session });
   return action('redacted');
 }
@@ -136,7 +136,7 @@ async function categoryMetadata(id, { session, now }) {
   const row = await lockVideo(id, session, now);
   if (!row) return action('protected');
   if (!row.officialCategory || !isExpired(row.officialCategory.retrievedAt, now, 'metadata')) return action('fresh');
-  await Content.updateOne({ _id: id, platform: 'youtube' }, { $unset: { officialCategory: 1 } }, { session });
+  await Content.updateOne({ _id: id, platform: 'youtube' }, { $unset: { officialCategory: 1, nativeMetadata: 1 } }, { session });
   return action('redacted');
 }
 

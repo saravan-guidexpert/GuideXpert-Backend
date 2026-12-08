@@ -441,7 +441,7 @@ describe('UGC influencer analytics', { timeout: 180000, concurrency: 1 }, () => 
     const report = await read();
     assert.equal(report.collected, 4);
     assert.equal(report.classified, 3);
-    assert.deepEqual(report.youtube, { source: 'youtube', collected: 1, categories: [{ label: 'Uncategorized', count: 1 }] });
+    assert.deepEqual(report.youtube, { source: 'youtube', collected: 1, categories: [{ label: 'Category unavailable', count: 1 }] });
     assert.equal(report.views.sum, 45);
     assert.equal(report.views.contributingCount, 3);
     assert.deepEqual(report.distribution.map(({ genre, count, percentage }) => [genre, count, percentage]), [

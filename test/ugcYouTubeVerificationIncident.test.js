@@ -48,7 +48,8 @@ describe('YouTube verification incident', { timeout: 180000, concurrency: 1 }, (
     if (path.endsWith('/playlistItems')) return { status: 200, body: { items: ['v1', 'v2'].map((v) => ({ contentDetails: { videoId: `${v}-${serial}` } })) } };
     if (path.endsWith('/videoCategories')) return { status: 200, body: { items: [{ id: '27', snippet: { title: 'Education' } }] } };
     return { status: 200, body: { items: query.id.split(',').map((videoId, index) => ({ id: videoId,
-      snippet: { title: 'Video', description: '', channelId: id, publishedAt: '2026-12-01T00:00:00Z', ...(index ? {} : { categoryId: '27' }) },
+      snippet: { title: 'Video', description: '', channelId: id, publishedAt: '2026-12-01T00:00:00Z', ...(index ? {} : { categoryId: '27', tags: ['algebra', ' algebra ', 'exam tips'] }) },
+      ...(index ? {} : { topicDetails: { topicCategories: ['https://en.wikipedia.org/wiki/Knowledge'] } }),
       contentDetails: { duration: 'PT10S' }, statistics: { viewCount: '7', likeCount: '0', commentCount: '2' },
       status: { privacyStatus: 'public', uploadStatus: 'processed' } })) } };
   }
@@ -132,6 +133,14 @@ describe('YouTube verification incident', { timeout: 180000, concurrency: 1 }, (
     const snapshot = await Snapshot.findOne({ contentId: videos[0]._id }).lean();
     assert.deepEqual([snapshot.viewCount.value, snapshot.likeCount.value, snapshot.commentCount.value], [7, 0, 2]);
     assert.ok((await Account.findById(id).lean()).youtubeCollection.nextAt > new Date());
+    const tagged = videos.find((v) => v.officialCategory.label === 'Education');
+    assert.deepEqual([tagged.nativeMetadata.tags, tagged.nativeMetadata.topics], [['algebra', 'exam tips'], ['Knowledge']]);
+    const { readContentStudio } = require('../services/ugc/analytics/contentStudio');
+    const library = await readContentStudio({ accountId: id, platform: 'youtube', officialCategory: 'Education' });
+    assert.deepEqual(library.content.items[0].nativeMetadata, { tags: ['algebra', 'exam tips'], topics: ['Knowledge'] });
+    assert.equal((await readContentStudio({ accountId: id, platform: 'youtube', officialCategory: 'Category unavailable' })).content.total, 1);
+    // Without recorded approval nothing is queued for AI.
+    assert.equal(await require('../models/UgcClassificationAttempt').countDocuments(), 0);
   });
 
   test('duplicate clicks send one provider request', async () => {

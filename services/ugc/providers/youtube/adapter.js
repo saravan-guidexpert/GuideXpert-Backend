@@ -44,6 +44,15 @@ function classifyYouTube(response) {
   });
 }
 
+// The uploader's tags and YouTube's own topic links, kept as supplementary metadata. Neither is a genre.
+function nativeMetadata(raw, retrievedAt) {
+  const clean = (values) => [...new Set((Array.isArray(values) ? values : [])
+    .filter((value) => typeof value === 'string').map((value) => value.trim().slice(0, 100)).filter(Boolean))].slice(0, 30);
+  // A topic arrives as an encyclopedia link; its last segment is the topic name.
+  const topics = (raw?.topicDetails?.topicCategories || []).map((link) => String(link).split('/').pop().replace(/_/g, ' '));
+  return { tags: clean(raw?.snippet?.tags), topics: clean(topics), retrievedAt };
+}
+
 function createYouTubeAdapter({ request, resolveCategories = false } = {}) {
   if (typeof request !== 'function') {
     throw providerError('invalid_configuration', 'A YouTube transport is required.', { retryable: false });
@@ -123,7 +132,7 @@ function createYouTubeAdapter({ request, resolveCategories = false } = {}) {
     for (let index = 0; index < ids.length; index += VIDEO_BATCH) {
       const batch = ids.slice(index, index + VIDEO_BATCH);
       const listed = await call('/youtube/v3/videos', {
-        part: 'snippet,contentDetails,statistics,status',
+        part: 'snippet,contentDetails,statistics,status,topicDetails',
         id: batch.join(','),
         maxResults: VIDEO_BATCH,
       }, signal);
@@ -148,7 +157,9 @@ function createYouTubeAdapter({ request, resolveCategories = false } = {}) {
     }
     if (resolveCategories) {
       const retrievedAt = new Date().toISOString();
+      const rawById = new Map(videos.map((item) => [item.id, item]));
       for (const video of presented.videos) {
+        video.nativeMetadata = nativeMetadata(rawById.get(video.platformContentId?.value), retrievedAt);
         const id = video.categoryId?.value || null;
         const title = labels.get(id);
         const label = typeof title === 'string' ? title.trim().slice(0, 120) || null : null;
