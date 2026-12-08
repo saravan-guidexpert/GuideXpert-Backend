@@ -77,6 +77,19 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
   assert.equal(education.content.items[0].officialCategory.label, 'Education');
   assert.equal(education.content.items[0].likes.value, 88);
   assert.deepEqual(education.studio.officialCategories, ['Education']);
+  // Another channel's category is listed globally, but not for the selected creator or account.
+  const own = await db.collection('ugc_content').findOne({ _id: youtube });
+  await db.collection('ugc_content').insertOne({ platform: 'youtube', platformContentId: 'other-channel-video',
+    ownerPlatformAccountId: 'UCsomeoneelse', lastObservedAt: now,
+    officialCategory: { id: '10', label: 'Music', source: 'youtube', status: 'available', retrievedAt: now } });
+  const link = await db.collection('ugc_content_associations').findOne({ contentId: youtube });
+  const owner = await db.collection('ugc_creator_accounts').findOne({ _id: link.accountId });
+  await db.collection('ugc_creator_accounts').updateOne({ _id: owner._id }, { $set: { platformAccountId: own.ownerPlatformAccountId || 'UCowner' } });
+  await db.collection('ugc_content').updateOne({ _id: youtube }, { $set: { ownerPlatformAccountId: own.ownerPlatformAccountId || 'UCowner' } });
+  assert.deepEqual((await pick('Education')).studio.officialCategories, ['Education', 'Music']);
+  for (const scope of [{ creatorId: String(owner.creatorId) }, { accountId: String(owner._id) }]) {
+    assert.deepEqual((await readContentStudio({ ...input, ...scope })).studio.officialCategories, ['Education']);
+  }
   assert.equal((await pick('Educ')).content.total, 0);
   assert.equal((await pick('Uncategorized')).content.total, 0);
 

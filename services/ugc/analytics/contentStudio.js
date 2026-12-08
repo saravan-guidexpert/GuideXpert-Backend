@@ -278,7 +278,13 @@ async function readContentStudio(input) {
   });
   const summary = result.summary[0] || {};
   const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
+  // The category dropdown offers only what the selected creator or account actually has.
+  const owners = input.creatorId || input.accountId ? await Account.distinct('platformAccountId', {
+    platform: 'youtube', status: 'active',
+    ...(input.accountId ? { _id: input.accountId } : {}), ...(input.creatorId ? { creatorId: input.creatorId } : {}),
+  }) : null;
   const officialCategories = (await Content.distinct('officialCategory.label', {
+    ...(owners ? { ownerPlatformAccountId: { $in: owners.filter(Boolean) } } : {}),
     platform: 'youtube', lastObservedAt: { $gt: retained },
     'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
   })).filter(Boolean).sort((left, right) => left.localeCompare(right));
