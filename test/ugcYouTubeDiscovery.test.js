@@ -18,11 +18,12 @@ test('discovery lists stored YouTube videos by official category without AI reco
   await db.collection('ugc_creators').insertOne({ _id: creator, displayName: 'Manu', status: 'active' });
   await db.collection('ugc_creator_accounts').insertMany([[instagram, 'instagram'], [youtube, 'youtube']].map(([_id, platform]) => ({
     _id, creatorId: creator, platform, status: 'active', normalizedAccountKey: String(_id),
+    ...(platform === 'youtube' ? { handle: 'manu.crea8', platformAccountId: 'UCmanu' } : {}),
   })));
   const content = (_id, platform, lastObservedAt, extra = {}) => ({
     _id, platform, lastObservedAt, publishedAt: lastObservedAt, createdAt: lastObservedAt, platformContentId: String(_id),
     contentType: platform === 'youtube' ? 'video' : 'reel', contentTypeAvailability: 'present',
-    title: { availability: 'present', value: `Title ${_id}` }, ...extra,
+    title: { availability: 'present', value: `Title ${_id}` }, ...(platform === 'youtube' ? { ownerPlatformAccountId: 'UCmanu' } : {}), ...extra,
   });
   const category = { id: '27', label: 'Education', source: 'youtube', status: 'available', retrievedAt: now };
   await db.collection('ugc_content').insertMany([
@@ -61,4 +62,17 @@ test('discovery lists stored YouTube videos by official category without AI reco
   assert.deepEqual(workspace.content.map((row) => row.platform), ['instagram']);
   assert.equal(workspace.youtubeContent.length, 2);
   assert.deepEqual((await readGenreWorkspace({ platform: 'instagram' })).youtubeContent, []);
+  assert.deepEqual(workspace.youtubeCategories, ['Education']);
+  assert.equal(channel.matchedContent[0].youtube.handle, 'manu.crea8');
+
+  // The category filter applies to creator matches and stored cards alike, on All platforms too.
+  for (const [officialCategory, contentId] of [['Education', tagged], ['Category unavailable', bare]]) {
+    const matches = await of({ officialCategory });
+    assert.deepEqual(platforms(matches), ['youtube']);
+    assert.deepEqual(matches[0].matchedContent.map((row) => row.contentId), [String(contentId)]);
+    const view = await readGenreWorkspace({ officialCategory });
+    assert.deepEqual(view.content, []);
+    assert.deepEqual(view.youtubeContent.map((row) => row.contentId), [String(contentId)]);
+  }
+  assert.deepEqual(await of({ platform: 'instagram', officialCategory: 'Education' }), []);
 });

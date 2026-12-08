@@ -19,7 +19,7 @@ const { loadLinkSummaries } = require('../permalink/lookup');
 const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { addCalendarDays, STANDARD_RETENTION_DAYS, isExpired } = require('../policy/retention');
 const { readPipelineStatus } = require('./pipelineStatus');
-const { readYouTubeDiscovery } = require('./youtubeDiscovery');
+const { readYouTubeDiscovery, readYouTubeCategories } = require('./youtubeDiscovery');
 
 function unavailable(reason) {
   return {
@@ -400,6 +400,7 @@ async function readGenreWorkspace(filters = {}) {
         influencers: [],
         content: [],
         youtubeContent: [],
+        youtubeCategories: await readYouTubeCategories(filters),
       };
     }
     contentQuery._id = { $in: creatorContentIds };
@@ -488,7 +489,9 @@ async function readGenreWorkspace(filters = {}) {
     },
     influencers: creatorIds.map((id) => ({ id, label: creatorName.get(id) || id })),
     youtubeContent,
-    content: previewIds.map((id) => {
+    youtubeCategories: await readYouTubeCategories(filters),
+    // A YouTube category can only match YouTube videos, so no other card is in view.
+    content: (filters.officialCategory ? [] : previewIds).map((id) => {
       const row = contentById.get(String(id));
       const classification = byContent.get(String(id));
       const title = row && row.title && row.title.availability === 'present' ? row.title.value : null;
@@ -760,6 +763,7 @@ async function discoverInfluencers(filters = {}) {
       }
       continue;
     }
+    if (filters.officialCategory) continue;
     const follower = await UgcAccountMetricSnapshot.findOne({ accountId: account._id }).sort({ observedAt: -1 }).select('observedAt followerCount subscriberCount').lean();
     const audience = account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
     const associations = await UgcContentAssociation.find({ accountId: account._id }).select('contentId publishedAt').lean();
