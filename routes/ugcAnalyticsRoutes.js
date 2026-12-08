@@ -210,6 +210,11 @@ router.get('/creators', gate, handle(async (req, res) => {
   sendResult(res, await directory.readAnalyticsDirectory({ ...input, operational: true }));
 }));
 
+router.get('/creators/:creatorId/genre-portfolio', gate, handle(async (req, res) => {
+  const input = readQuery(req.query);
+  sendResult(res, await analytics.readCreatorGenrePortfolio({ ...input, creatorId: req.params.creatorId }));
+}));
+
 router.get('/creators/:creatorId', gate, handle(async (req, res) => {
   const input = readQuery(req.query);
   sendResult(res, await analytics.readCreatorAnalytics({ ...input, creatorId: req.params.creatorId, operational: true }));

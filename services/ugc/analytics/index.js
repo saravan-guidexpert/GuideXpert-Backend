@@ -14,6 +14,7 @@ const { buildReport, contentCard, contentListing, engagementReport, publicLink }
 const { loadThumbnails } = require('../classification/reviewPreview');
 const { resolveCapabilities, publicPolicy } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
+const { buildGenrePortfolio } = require('./genrePortfolio');
 const { restrictLibraryItem, restrictYouTubeIdentity, restrictYouTubeReport } = require('../policy/enforce');
 
 function failure(code, message) {
@@ -171,6 +172,19 @@ async function activeAccounts(creatorId, platform) {
   if (platform) filter.platform = platform;
   const accounts = await UgcCreatorAccount.find(filter).sort({ platform: 1, _id: 1 }).limit(51).lean();
   return { accounts: accounts.slice(0, 50), truncated: accounts.length > 50 };
+}
+
+async function readCreatorGenrePortfolio(input) {
+  const normalized = normalizeQuery({ ...input, operational: true });
+  if (!normalized.ok) return normalized;
+  if (!mongoose.Types.ObjectId.isValid(input.creatorId)) return failure('invalid_query', 'A creator id is required.');
+  const creator = await UgcCreator.findById(input.creatorId).lean();
+  if (!creator || creator.status !== 'active') return failure('creator_archived', 'The creator is not active.');
+  const filter = { creatorId: creator._id, status: 'active' };
+  const { query } = normalized;
+  if (query.platform) filter.platform = query.platform;
+  const accounts = await UgcCreatorAccount.find(filter).select('_id platform').lean();
+  return { ok: true, genrePortfolio: await buildGenrePortfolio(accounts, query) };
 }
 
 async function readAccountAnalytics(input) {
@@ -630,6 +644,7 @@ module.exports = {
   readAccountAnalytics,
   readAccountContent,
   readCreatorAnalytics,
+  readCreatorGenrePortfolio,
   readContentAnalytics,
   readContentLibrary,
 };

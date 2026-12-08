@@ -209,6 +209,19 @@ describe('UGC analytics API', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(enabled.body.overview.audience.followersAndSubscribersCombined, false);
   });
 
+  test('requires UGC access for the read-only creator genre portfolio', async () => {
+    const creator = await UgcCreator.findOne({ displayName: 'Example Creator' }).lean();
+    const url = `/api/admin/ugc/analytics/creators/${creator._id}/genre-portfolio`;
+    assert.equal((await request(url)).status, 401);
+    assert.equal((await request(url, { token: tokenFor(outsider) })).status, 403);
+    assert.equal((await request(url, { token: tokenFor(granted), method: 'POST' })).status, 404);
+    const result = await request(url, { token: tokenFor(granted) });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.genrePortfolio.collected, 3);
+    assert.equal(result.body.genrePortfolio.classified, 0);
+    assert.equal(result.body.genrePortfolio.views.sum, null);
+  });
+
   test('returns account analytics and keeps sample totals stable across pages', async () => {
     const first = await request(`/api/admin/ugc/analytics/accounts/${accountId}?page=1&pageSize=2&sort=likes`, { token: tokenFor(granted) });
     const second = await request(`/api/admin/ugc/analytics/accounts/${accountId}/content?page=2&pageSize=2&sort=likes`, { token: tokenFor(granted) });
