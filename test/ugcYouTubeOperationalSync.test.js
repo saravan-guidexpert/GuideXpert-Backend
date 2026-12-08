@@ -205,18 +205,23 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.equal(classified.modelCalled, false);
     assert.notEqual(classified.primaryGenre, 'unclassified');
     const portfolioInput = { creatorId: creator.id, now };
-    // Stored AI rows never enter the portfolio: YouTube genres are the official categories.
+    // Approved AI genres appear beside the official categories, never inside the Instagram portfolio.
     const portfolio = (await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio;
     assert.equal(portfolio.aiScope, false);
     assert.equal(portfolio.classified, 0);
     assert.equal(portfolio.views.sum, null);
     assert.equal(portfolio.youtube.source, 'youtube');
     assert.deepEqual(portfolio.youtube.categories, [{ label: 'Education', count: 2 }]);
+    assert.equal(portfolio.youtube.ai.classified, 1);
+    assert.deepEqual(portfolio.youtube.ai.distribution.map((row) => [row.genre, row.count, 'percentage' in row]), [[classified.primaryGenre, 1, false]]);
+    await Classification.updateOne({ _id: classified._id }, { $set: { subgenre: 'Linear equations' } });
+    assert.deepEqual((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.youtube.ai.subgenres.map((row) => [row.subgenre, row.count]), [['Linear equations', 1]]);
     await Settings.updateOne({ key: 'global' }, { $addToSet: { 'youtubeApproval.useCases': 'custom_channel_scores_and_ratios' } });
     const review = await require('../services/ugc/classification/review').reviewClassification({
       classificationId: classified._id, reviewerId: String(adminId), action: 'approve', now: now(),
     });
     assert.equal(review.classification.reviewStatus, 'approved');
+    assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.youtube.ai.distribution[0].percentage, 100);
     const { runClassificationPass } = require('../services/ugc/classification/lifecycle');
     const { mockClassify } = require('../services/ugc/classification/gemini');
     const { evidenceFromStoredContent } = require('../services/ugc/classification/evidence');
@@ -270,6 +275,7 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.equal((await runYouTubeClassification({ now: due, provider: 'mock' })).processed, 0);
     assert.equal(await Classification.countDocuments({ platform: 'youtube' }), 2);
     assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.classified, 0);
+    assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.youtube.ai, undefined);
     const afterSync = await Account.findById(account.id).lean();
     await Account.updateOne({ _id: account.id }, { $set: { 'youtubeCollection.autoSyncEnabled': false } });
     assert.equal((await advanceYouTubeCollection({ engine, now: afterSync.youtubeCollection.nextAt })).code, 'automatic_sync_disabled');

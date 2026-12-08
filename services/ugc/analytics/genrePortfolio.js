@@ -6,6 +6,7 @@ const UgcContentClassification = require('../../../models/UgcContentClassificati
 const { readGenreAnalytics } = require('../classification/analytics');
 const { genreById } = require('../classification/taxonomy');
 const { isExpired } = require('../policy/retention');
+const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { summarize } = require('./metrics');
 const { associationFilter, inContentScope, latestSnapshots, outsideYouTubeRetention } = require('./load');
 
@@ -16,12 +17,37 @@ function officialLabel(category, now) {
     ? category.label : UNCATEGORIZED;
 }
 
+// GuideXpert AI genres for YouTube, kept apart from the official categories and from Instagram.
+// Shares are ratios, so they need the same recorded approval as other custom YouTube ratios.
+function youtubeAiGenres(items, query, shares) {
+  const report = readGenreAnalytics({ items, timeZone: query.timezone });
+  const subgenres = new Map();
+  for (const { classification } of items) {
+    if (!classification?.subgenre || classification.reviewStatus === 'rejected' || classification.primaryGenre === 'unclassified') continue;
+    const key = JSON.stringify([classification.primaryGenre, classification.subgenre]);
+    subgenres.set(key, (subgenres.get(key) || 0) + 1);
+  }
+  const name = (genre) => genreById(genre)?.name || genre;
+  return {
+    classified: report.coverage.classified,
+    distribution: report.primaryDistribution.map(({ genre, count, percentage }) => ({
+      genre, name: name(genre), count, ...(shares ? { percentage } : {}),
+    })),
+    subgenres: [...subgenres].map(([key, count]) => {
+      const [genre, subgenre] = JSON.parse(key);
+      return { genre, genreName: name(genre), subgenre, count };
+    }).sort((left, right) => right.count - left.count || left.subgenre.localeCompare(right.subgenre)),
+  };
+}
+
 async function buildGenrePortfolio(accounts, query) {
   const items = [];
   const seen = new Set();
   const youtubeAccounts = new Set(accounts.filter((account) => account.platform === 'youtube').map((account) => String(account._id)));
-  // YouTube genres are the official video categories. They are tallied apart from
-  // the AI portfolio and never combined with performance metrics.
+  // Official video categories and approved AI genres are tallied apart from the
+  // Instagram portfolio and never combined with performance metrics.
+  const capabilities = youtubeAccounts.size ? await readYouTubeGenreCapabilities() : {};
+  const youtubeItems = [];
   const categories = new Map();
   let youtubeCollected = 0;
   const associations = UgcContentAssociation.find(associationFilter(accounts, query))
@@ -37,7 +63,7 @@ async function buildGenrePortfolio(accounts, query) {
       UgcContent.find({ _id: { $in: ids } }).select('contentType contentTypeAvailability publishedAt lastObservedAt officialCategory').lean(),
       latestSnapshots(ids, query.observedAt),
       UgcContentClassification.find({ contentId: { $in: ids }, active: true })
-        .select('contentId active primaryGenre status reviewStatus').lean(),
+        .select('contentId active primaryGenre subgenre status reviewStatus').lean(),
     ]);
     const byContent = new Map(classifications.map((row) => [String(row.contentId), row]));
     for (const content of contents) {
@@ -54,6 +80,7 @@ async function buildGenrePortfolio(accounts, query) {
         const label = officialLabel(content.officialCategory, query.now);
         categories.set(label, (categories.get(label) || 0) + 1);
         youtubeCollected += 1;
+        youtubeItems.push({ contentId, publishedAt: association.publishedAt, classification: byContent.get(contentId) });
         continue;
       }
       items.push({ contentId, publishedAt: association.publishedAt, snapshot, classification: byContent.get(contentId) });
@@ -72,6 +99,7 @@ async function buildGenrePortfolio(accounts, query) {
       collected: youtubeCollected,
       categories: [...categories].map(([label, count]) => ({ label, count }))
         .sort((left, right) => (left.label === UNCATEGORIZED) - (right.label === UNCATEGORIZED) || left.label.localeCompare(right.label)),
+      ...(capabilities.classification ? { ai: youtubeAiGenres(youtubeItems, query, capabilities.performance) } : {}),
     } : null,
     distribution: report.primaryDistribution.map((row) => ({
       ...row,
