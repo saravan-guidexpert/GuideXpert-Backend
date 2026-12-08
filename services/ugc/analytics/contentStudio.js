@@ -15,6 +15,7 @@ const { addCalendarDays, STANDARD_RETENTION_DAYS } = require('../policy/retentio
 const { loadThumbnails } = require('../classification/reviewPreview');
 
 const CLASSIFIABLE_FORMATS = ['reel', 'video', 'carousel', 'image'];
+const UNCATEGORIZED = 'Uncategorized';
 const ACTIVITY = ['published', 'collected', 'updated', 'classified', 'awaiting'];
 const MODES = ACTIVITY.slice(0, 4);
 const FIELDS = { likes: 'likeCount', views: 'viewCount', comments: 'commentCount' };
@@ -92,9 +93,16 @@ function makePipeline(input, query) {
   }
   if (Object.keys(matches).length && !query.youtubeGenre) matches.platform = 'instagram';
   if (input.officialCategory) {
-    matches['content.officialCategory.label'] = regex(input.officialCategory);
-    matches['content.officialCategory.retrievedAt'] = { $gt: retention };
-    matches['content.officialCategory.source'] = 'youtube';
+    const current = {
+      'content.officialCategory.source': 'youtube',
+      'content.officialCategory.retrievedAt': { $gt: retention },
+    };
+    if (input.officialCategory === UNCATEGORIZED) {
+      matches.platform = 'youtube';
+      matches.$nor = [{ ...current, 'content.officialCategory.label': { $type: 'string', $ne: '' } }];
+    } else {
+      Object.assign(matches, current, { 'content.officialCategory.label': input.officialCategory });
+    }
   }
   if (query.format) matches.format = query.format;
   if (input.undated === 'true') matches['content.publishedAt'] = null;
@@ -269,12 +277,18 @@ async function readContentStudio(input) {
     };
   });
   const summary = result.summary[0] || {};
+  const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
+  const officialCategories = (await Content.distinct('officialCategory.label', {
+    platform: 'youtube', lastObservedAt: { $gt: retained },
+    'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
+  })).filter(Boolean).sort((left, right) => left.localeCompare(right));
   return {
     ok: true, contractVersion: 1, studio: {
       summary: { ...summary, publishingCreators: result.publishingCreators[0]?.total || 0 },
       activity: { ...Object.fromEntries(ACTIVITY.map((key) => [key, result[key][0]?.total || 0])), creators: result.newCreators[0]?.total || 0 },
       days: result.days.map(({ _id, ...row }) => ({ date: _id, ...row })), timezone: query.timezone,
       restrictions: { youtubeCalendar: 'withheld' },
+      officialCategories,
     },
     content: { page: query.page, pageSize: query.pageSize, sort, items, total: result.pageTotal[0]?.total || 0 },
     truncated: false,

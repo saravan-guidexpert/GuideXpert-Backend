@@ -67,6 +67,28 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
   assert.equal(retainedYouTube.studio.restrictions.youtubeCalendar, 'withheld');
   assert.deepEqual(retainedYouTube.studio.days, []);
   assert.deepEqual(retainedYouTube.content.items[0].observations, []);
+  const pick = (officialCategory) => readContentStudio({ ...input, officialCategory });
+  assert.equal((await pick('Uncategorized')).content.total, 1);
+  assert.equal((await pick('Uncategorized')).content.items[0].platform, 'youtube');
+  await db.collection('ugc_content').updateOne({ _id: youtube },
+    { $set: { officialCategory: { id: '27', label: 'Education', source: 'youtube', status: 'available', retrievedAt: now } } });
+  const education = await pick('Education');
+  assert.equal(education.content.total, 1);
+  assert.equal(education.content.items[0].officialCategory.label, 'Education');
+  assert.equal(education.content.items[0].likes.value, 88);
+  assert.deepEqual(education.studio.officialCategories, ['Education']);
+  assert.equal((await pick('Educ')).content.total, 0);
+  assert.equal((await pick('Uncategorized')).content.total, 0);
+
+  const { buildGenrePortfolio } = require('../services/ugc/analytics/genrePortfolio');
+  const portfolio = await buildGenrePortfolio(
+    [{ _id: a, platform: 'instagram' }, { _id: yt, platform: 'youtube' }],
+    { now, observedAt: now, timezone: 'Asia/Kolkata', ownership: 'associated' },
+  );
+  assert.deepEqual(portfolio.youtube, { source: 'youtube', collected: 1, categories: [{ label: 'Education', count: 1 }] });
+  assert.equal(portfolio.aiScope, true);
+  assert.equal(portfolio.collected, 3);
+  assert.equal(portfolio.classified, 1);
   const clients = mongoose.connection.getClient();
   let command;
   const capture = (event) => {
