@@ -174,7 +174,7 @@ function valid(input) {
     && ['minLikes', 'maxLikes', 'minViews', 'minComments'].every((key) => input[key] == null || /^\d+$/.test(input[key]) && Number.isSafeInteger(Number(input[key])));
 }
 
-async function readContentStudio(input) {
+async function readContentStudio(input, { terms = [] } = {}) {
   const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
   if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
   if (!normalized.ok) return normalized;
@@ -182,6 +182,17 @@ async function readContentStudio(input) {
   const { query } = normalized;
   if (!input.observedAt) query.observedAt = query.now;
   const { stages, activityRange } = makePipeline(input, query);
+  // Internal stored-field text matching for creator discovery. Expired metadata never matches.
+  const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
+  for (const term of terms) {
+    const needle = regex(term);
+    stages.push({ $match: { $or: [
+      { 'content.title.value': needle },
+      { 'content.officialCategory.label': needle, 'content.officialCategory.retrievedAt': { $gt: retained } },
+      { 'content.nativeMetadata.tags': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
+      { 'content.nativeMetadata.topics': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
+    ] } });
+  }
   const activityMatches = {
     published: timestampMatch('content.publishedAt', activityRange),
     collected: timestampMatch('firstCollected', activityRange),
@@ -277,7 +288,6 @@ async function readContentStudio(input) {
     };
   });
   const summary = result.summary[0] || {};
-  const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
   // The category dropdown offers only what the selected creator or account actually has.
   const owners = input.creatorId || input.accountId ? await Account.distinct('platformAccountId', {
     platform: 'youtube', status: 'active',
