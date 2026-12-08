@@ -8,8 +8,8 @@ const { createExecutionEngine } = require('./engine');
 
 function createLiveExecutionEngine(env = process.env, options = {}) {
   assertLiveProviderAllowed(env);
-  if (env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true' || env.UGC_GEMINI_BATCH_ENABLED === 'true') {
-    throw providerError('provider_execution_disabled', 'YouTube derived analytics and Gemini stay disabled for this deploy.', {
+  if (env.UGC_GEMINI_BATCH_ENABLED === 'true') {
+    throw providerError('provider_execution_disabled', 'Gemini batch execution is unavailable on this deploy.', {
       retryable: false,
     });
   }
