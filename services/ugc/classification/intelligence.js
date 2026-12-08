@@ -245,17 +245,19 @@ async function readScopedGenreCoverage(scoped = [], audience = null, platform = 
 async function readAccountGenreCoverage(accountId) {
   if (!mongoose.Types.ObjectId.isValid(accountId)) return unavailable('invalid_account');
   const [account, associations, follower] = await Promise.all([
-    UgcCreatorAccount.findById(accountId).select('platform').lean(),
+    UgcCreatorAccount.findOne({ _id: accountId, deletionStatus: null }).select('platform').lean(),
     UgcContentAssociation.find({ accountId }).select('contentId publishedAt').lean(),
     UgcAccountMetricSnapshot.findOne({ accountId }).sort({ observedAt: -1 }).select('followerCount subscriberCount').lean(),
   ]);
+  if (!account) return unavailable('account_unavailable');
   const audience = account && account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
   return coverageFor(associations.map((row) => row.contentId), associations, audience, account && account.platform);
 }
 
 async function readCreatorGenreCoverage(creatorId) {
   if (!mongoose.Types.ObjectId.isValid(creatorId)) return unavailable('invalid_creator');
-  const associations = await UgcContentAssociation.find({ creatorId }).select('contentId publishedAt').lean();
+  const accountIds = await UgcCreatorAccount.distinct('_id', { creatorId, deletionStatus: null });
+  const associations = await UgcContentAssociation.find({ creatorId, accountId: { $in: accountIds } }).select('contentId publishedAt').lean();
   const unique = new Map();
   for (const row of associations) {
     if (!unique.has(String(row.contentId))) unique.set(String(row.contentId), row);
@@ -380,7 +382,8 @@ async function readGenreWorkspace(filters = {}) {
     if (toDate) contentQuery.publishedAt.$lte = toDate;
   }
   if (filters.creatorId && mongoose.Types.ObjectId.isValid(filters.creatorId)) {
-    const creatorLinks = await UgcContentAssociation.find({ creatorId: filters.creatorId }).select('contentId').lean();
+    const accountIds = await UgcCreatorAccount.distinct('_id', { creatorId: filters.creatorId, deletionStatus: null });
+    const creatorLinks = await UgcContentAssociation.find({ creatorId: filters.creatorId, accountId: { $in: accountIds } }).select('contentId').lean();
     const creatorContentIds = creatorLinks.map((row) => row.contentId);
     if (creatorContentIds.length === 0) {
       return {
@@ -706,7 +709,7 @@ function classificationMatchesDiscovery(row, filters, reasons) {
 }
 
 async function discoverInfluencers(filters = {}) {
-  const accountQuery = { status: 'active' };
+  const accountQuery = { status: 'active', deletionStatus: null };
   if (filters.platform === 'instagram' || filters.platform === 'youtube') accountQuery.platform = filters.platform;
   if (filters.creatorId && mongoose.Types.ObjectId.isValid(filters.creatorId)) accountQuery.creatorId = filters.creatorId;
   const accounts = await UgcCreatorAccount.find(accountQuery).limit(50).lean();

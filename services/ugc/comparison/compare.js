@@ -574,7 +574,7 @@ async function compareSubjects(input = {}) {
   const accountIds = normalized.filter((subject) => subject.type === 'account').map((subject) => subject.id);
   const [creators, accounts] = await Promise.all([
     creatorIds.length ? UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName status').lean() : [],
-    accountIds.length ? UgcCreatorAccount.find({ _id: { $in: accountIds } }).select('creatorId status platform').lean() : [],
+    accountIds.length ? UgcCreatorAccount.find({ _id: { $in: accountIds }, deletionStatus: null }).select('creatorId status platform').lean() : [],
   ]);
   const creatorById = new Map(creators.map((row) => [String(row._id), row]));
   const accountById = new Map(accounts.map((row) => [String(row._id), row]));

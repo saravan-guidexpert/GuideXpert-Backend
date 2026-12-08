@@ -13,7 +13,7 @@ const { isExpired } = require('./policy/retention');
 
 const CREATOR_FIELDS = ['displayName', 'organizationName', 'notes'];
 const ACCOUNT_FIELDS = ['profileUrl'];
-const LIST_QUERY = new Set(['q', 'status', 'platform', 'page', 'limit']);
+const LIST_QUERY = new Set(['q', 'status', 'platform', 'page', 'limit', 'directory']);
 const ACCOUNT_LIST_QUERY = new Set(['page', 'limit']);
 const QUERY_MS = 5000;
 const ACCOUNT_EMBED_LIMIT = 20;
@@ -176,7 +176,7 @@ function presentCreator(creator, accounts, accountCount, retrievalByAccount) {
 
 async function accountsFor(creatorIds) {
   if (creatorIds.length === 0) return new Map();
-  const rows = await UgcCreatorAccount.find({ creatorId: { $in: creatorIds } })
+  const rows = await UgcCreatorAccount.find({ creatorId: { $in: creatorIds }, deletionStatus: null })
     .sort({ platform: 1, _id: 1 })
     .maxTimeMS(QUERY_MS)
     .lean();
@@ -270,19 +270,44 @@ function listQuery(query) {
     q = query.q.trim();
     if (q.length > 80) throw new UgcError('invalid_request', 400, 'Search is too long.');
   }
-  return { page, limit, status, platform, q };
+  return { page, limit, status, platform, q, directory: query.directory === 'true' };
 }
 
 async function listCreators(query) {
   const parsed = listQuery(query || {});
-  const filter = {};
-  if (parsed.status !== 'all') filter.status = parsed.status;
+  const filter = { $and: [] };
+  const accountFilter = { deletionStatus: null, ...(parsed.platform ? { platform: parsed.platform } : {}) };
+  const [operational, deleted, scoped] = await Promise.all([
+    UgcCreatorAccount.distinct('creatorId', { deletionStatus: null }).maxTimeMS(QUERY_MS),
+    UgcCreatorAccount.distinct('creatorId', { deletionStatus: { $ne: null } }).maxTimeMS(QUERY_MS),
+    parsed.directory || parsed.platform ? UgcCreatorAccount.distinct('creatorId', {
+      ...accountFilter,
+      ...(parsed.directory && parsed.status !== 'all' ? { status: parsed.status } : {}),
+    }).maxTimeMS(QUERY_MS) : [],
+  ]);
+  const hasOperational = new Set(operational.map(String));
+  const deletedOnly = deleted.filter((id) => !hasOperational.has(String(id)));
+  filter.$and.push({ _id: { $nin: deletedOnly } });
+  if (parsed.directory) {
+    const accountless = parsed.platform ? [] : [{ _id: { $nin: [...operational, ...deleted] } }];
+    const matches = [{ _id: { $in: scoped } }, ...accountless];
+    if (parsed.status === 'active') filter.status = 'active';
+    if (parsed.status === 'archived') {
+      const archivedParents = parsed.platform
+        ? await UgcCreatorAccount.distinct('creatorId', accountFilter).maxTimeMS(QUERY_MS)
+        : operational;
+      matches.splice(1, matches.length - 1, { status: 'archived', _id: { $in: archivedParents } },
+        ...accountless.map((clause) => ({ ...clause, status: 'archived' })));
+    }
+    filter.$and.push({ $or: matches });
+  } else {
+    if (parsed.status !== 'all') filter.status = parsed.status;
+    if (parsed.platform) filter.$and.push({ _id: { $in: scoped } });
+  }
   if (parsed.q) {
     const pattern = escapeRegex(parsed.q);
     const handleNeedle = parsed.q.replace(/^@+/, '').trim();
-    const handleFilter = parsed.platform
-      ? { platform: parsed.platform, handle: { $regex: escapeRegex(handleNeedle), $options: 'i' } }
-      : { handle: { $regex: escapeRegex(handleNeedle), $options: 'i' } };
+    const handleFilter = { ...accountFilter, handle: { $regex: escapeRegex(handleNeedle), $options: 'i' } };
     const handleCreatorIds = handleNeedle
       ? await UgcCreatorAccount.distinct('creatorId', handleFilter).maxTimeMS(QUERY_MS)
       : [];
@@ -291,10 +316,6 @@ async function listCreators(query) {
       { organizationName: { $regex: pattern, $options: 'i' } },
       ...(handleCreatorIds.length ? [{ _id: { $in: handleCreatorIds } }] : []),
     ];
-  }
-  if (parsed.platform) {
-    const ids = await UgcCreatorAccount.distinct('creatorId', { platform: parsed.platform }).maxTimeMS(QUERY_MS);
-    filter._id = { $in: ids };
   }
   const skip = (parsed.page - 1) * parsed.limit;
   const [total, creators] = await Promise.all([
@@ -310,7 +331,10 @@ async function listCreators(query) {
   const retrieval = await accountReadContext([...grouped.values()].flat());
   return {
     creators: creators.map((creator) => {
-      const accounts = grouped.get(String(creator._id)) || [];
+      const allAccounts = grouped.get(String(creator._id)) || [];
+      const accounts = parsed.directory ? allAccounts.filter((account) =>
+        (!parsed.platform || account.platform === parsed.platform)
+        && (parsed.status === 'all' || (creator.status === 'archived' ? 'archived' : account.status) === parsed.status)) : allAccounts;
       return presentCreator(creator, accounts, accounts.length, retrieval);
     }),
     page: parsed.page,
@@ -375,7 +399,7 @@ async function listAccounts(creatorId, query) {
   const page = readPage(query.page);
   const limit = readLimit(query.limit);
   if ((page - 1) * limit > 10000) throw new UgcError('invalid_request', 400, 'Page is too far into the results.');
-  const filter = { creatorId: id };
+  const filter = { creatorId: id, deletionStatus: null };
   const skip = (page - 1) * limit;
   const [total, accounts] = await Promise.all([
     UgcCreatorAccount.countDocuments(filter).maxTimeMS(QUERY_MS),
@@ -465,7 +489,7 @@ async function updateAccount(adminId, creatorId, accountId, body) {
   const identity = parseProfileUrl(body.profileUrl);
   try {
     const account = await UgcCreatorAccount.findOneAndUpdate(
-      { _id: accountObjectId, creatorId: creatorObjectId, status: 'active', identityStatus: 'pending_verification' },
+      { _id: accountObjectId, creatorId: creatorObjectId, status: 'active', identityStatus: 'pending_verification', deletionStatus: null },
       {
         $set: {
           platform: identity.platform,

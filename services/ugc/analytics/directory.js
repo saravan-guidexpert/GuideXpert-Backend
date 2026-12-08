@@ -56,7 +56,7 @@ async function readAccountAndTrackingStats() {
   const creatorCollection = UgcCreator.collection.collectionName;
   const policyCollection = UgcSyncPolicy.collection.collectionName;
   const rows = await UgcCreatorAccount.aggregate([
-    { $match: { status: 'active' } },
+    { $match: { status: 'active', deletionStatus: null } },
     {
       $lookup: {
         from: creatorCollection,
@@ -137,7 +137,7 @@ async function readCollectedContentStats() {
         localField: 'accountId',
         foreignField: '_id',
         as: 'acct',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1, platform: 1 } }],
+        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1, platform: 1 } }],
       },
     },
     { $unwind: '$acct' },
@@ -181,7 +181,7 @@ async function readLatestSnapshotTime(Model) {
         localField: 'accountId',
         foreignField: '_id',
         as: 'acct',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1 } }],
+        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1 } }],
       },
     },
     { $unwind: '$acct' },
@@ -213,7 +213,7 @@ async function readProviderReportedRows() {
         localField: '_id',
         foreignField: '_id',
         as: 'acct',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { creatorId: 1, platform: 1 } }],
+        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1, platform: 1 } }],
       },
     },
     { $unwind: '$acct' },
@@ -233,7 +233,7 @@ async function readProviderReportedRows() {
 
 async function readAnalyticsOverview(input) {
   const [activeCreators, accountStats, collectedStats, latestAccountAt, latestContentAt, providerRows] = await Promise.all([
-    UgcCreator.countDocuments({ status: 'active' }),
+    creators.listCreators({ status: 'active', directory: 'true', limit: '1' }).then((result) => result.total),
     readAccountAndTrackingStats(),
     readCollectedContentStats(),
     readLatestSnapshotTime(UgcAccountMetricSnapshot),
@@ -304,6 +304,7 @@ async function readAnalyticsDirectory(input) {
   const listed = await creators.listCreators({
     q: input && input.q ? input.q : undefined,
     status: 'active',
+    directory: 'true',
     platform: input && input.platform ? input.platform : undefined,
     page: String((input && input.page) || 1),
     limit: String((input && input.pageSize) || 10),

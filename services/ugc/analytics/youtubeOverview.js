@@ -31,7 +31,7 @@ async function readYouTubeOverview({ now = new Date() } = {}) {
   const options = { maxTimeMS: 10000, allowDiskUse: true };
   const [accountRows, sampleRows] = await Promise.all([
     Account.aggregate([
-      { $match: { status: 'active', platform: 'youtube' } },
+      { $match: { status: 'active', platform: 'youtube', deletionStatus: null } },
       lookup(Creator, 'creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { _id: 1 } }]),
       { $match: { 'creator.0': { $exists: true } } },
       snapshotLookup(AccountSnapshot, '_id', 'accountId', cutoff, now, { contentCount: 1 }, { platform: 'youtube' }),
@@ -48,7 +48,7 @@ async function readYouTubeOverview({ now = new Date() } = {}) {
     ]).option(options),
     Association.aggregate([
       { $match: { platform: 'youtube' } },
-      lookup(Account, 'accountId', '_id', 'account', [{ $match: { platform: 'youtube', status: 'active' } }, { $project: { creatorId: 1 } }]),
+      lookup(Account, 'accountId', '_id', 'account', [{ $match: { platform: 'youtube', status: 'active', deletionStatus: null } }, { $project: { creatorId: 1 } }]),
       { $unwind: '$account' },
       lookup(Creator, 'account.creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { _id: 1 } }]),
       { $match: { 'creator.0': { $exists: true } } },

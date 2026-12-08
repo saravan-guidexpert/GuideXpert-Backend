@@ -82,7 +82,7 @@ async function authorizePolicy(accountId, patch = {}) {
 
 async function loadEligibleAccount(accountId) {
   const account = await UgcCreatorAccount.findById(accountId).lean();
-  if (!account || account.status !== 'active') return { ok: false, code: 'account_unavailable', message: 'The tracked account is not active.' };
+  if (!account || account.deletionStatus || account.status !== 'active') return { ok: false, code: 'account_unavailable', message: 'The tracked account is not active.' };
   if (account.identityStatus !== 'verified' || !account.platformAccountId) {
     return { ok: false, code: 'identity_unverified', message: 'Synchronization requires a verified platform account id.' };
   }

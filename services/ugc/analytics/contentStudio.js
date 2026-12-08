@@ -62,7 +62,7 @@ function snapshotRead(cutoff, activityRange) {
 }
 
 function makePipeline(input, query) {
-  const accountFilter = { status: 'active', 'verification.publicAccessibility': { $ne: 'restricted' } };
+  const accountFilter = { status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } };
   for (const [key, field] of [['accountId', '_id'], ['creatorId', 'creatorId']]) {
     if (input[key]) accountFilter[field] = new mongoose.Types.ObjectId(input[key]);
   }
