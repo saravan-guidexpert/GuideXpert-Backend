@@ -79,7 +79,7 @@ async function claimAccount(lease, now, accountId) {
     'youtubeCollection.blocked': false,
   } }, { new: true, sort: { 'youtubeCollection.lastStepAt': 1, _id: 1 } }).select('+youtubeChannelFingerprint').lean();
   // Accounts waiting for identity verification go before historical collection.
-  return await claim({ ...query, 'youtubeCollection.verificationCompletedAt': null, 'youtubeCollection.completedAt': null })
+  return await claim({ ...query, identityStatus: { $ne: 'verified' } })
     || claim(query);
 }
 
