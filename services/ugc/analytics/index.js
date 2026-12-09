@@ -408,11 +408,13 @@ async function readContentAnalytics(input) {
   if (activeAssociations.length === 0) return failure('content_unavailable', 'The content is not available.');
   const preferred = activeAssociations.find((row) => row.relationship === 'owned') || activeAssociations[0];
   const account = activeAccounts.find((row) => String(row._id) === String(preferred.accountId));
-  const storedSnapshots = await UgcContentMetricSnapshot.find({
+  // The newest observations, oldest first, as the account pages read them: reading the oldest ones made the last of
+  // those the post's "latest" metrics once it had more observations than this bound.
+  const storedSnapshots = (await UgcContentMetricSnapshot.find({
     contentId: content._id,
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
-  }).sort({ observedAt: 1, _id: 1 }).limit(HISTORY_PER_CONTENT).select('observedAt likeCount commentCount viewCount playCount').lean();
+  }).sort({ observedAt: -1, _id: -1 }).limit(HISTORY_PER_CONTENT).select('observedAt likeCount commentCount viewCount playCount').lean()).reverse();
   const snapshots = normalized.query.operational && account.platform === 'youtube'
     ? storedSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities)
       && !isExpired(content.lastObservedAt, normalized.query.now, 'metadata', normalized.query.capabilities))
@@ -421,10 +423,10 @@ async function readContentAnalytics(input) {
   const latest = snapshots[snapshots.length - 1];
   const thumbnails = await loadThumbnails([content], normalized.query.now || new Date());
   const item = { content, association: preferred, snapshot: latest, snapshots, thumbnail: thumbnails.get(String(content._id)) || null };
-  const storedAccountSnapshots = await UgcAccountMetricSnapshot.find({
+  const storedAccountSnapshots = (await UgcAccountMetricSnapshot.find({
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
-  }).sort({ observedAt: 1 }).limit(200).select('observedAt followerCount subscriberCount').lean();
+  }).sort({ observedAt: -1, _id: -1 }).limit(200).select('observedAt followerCount subscriberCount').lean()).reverse();
   const accountSnapshots = normalized.query.operational && account.platform === 'youtube'
     ? storedAccountSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities))
     : storedAccountSnapshots;
@@ -604,7 +606,8 @@ async function readContentLibrary(input) {
     : [];
   const activeCreatorIds = new Set(creators.map((row) => String(row._id)));
   const activeAccounts = accounts.filter((account) => activeCreatorIds.has(String(account.creatorId)));
-  const bundle = await loadBundle(activeAccounts, creator || { _id: null, displayName: '', status: 'active' }, query);
+  // The library shows each account's current audience and handle, so only the newest observation is needed.
+  const bundle = await loadBundle(activeAccounts, creator || { _id: null, displayName: '', status: 'active' }, query, { latestAccountSnapshotOnly: true });
   const needleText = input && input.q ? String(input.q).trim().toLowerCase() : '';
   let items = preferAssociation(bundle.items).filter((item) => textMatch(item, needleText));
   const contentIds = items.map((item) => item.content._id);

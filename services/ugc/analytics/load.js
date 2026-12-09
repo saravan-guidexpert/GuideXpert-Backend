@@ -174,10 +174,12 @@ function visibleAccountSnapshots(rows, accounts, query) {
   });
 }
 
-async function loadBundle(accounts, creator, query) {
+// latestAccountSnapshotOnly: the caller uses each account's newest observation only (not its history), so only that
+// one is read per account.
+async function loadBundle(accounts, creator, query, { latestAccountSnapshotOnly = false } = {}) {
   const accountIds = accounts.map((account) => account._id);
   const [accountRows, loaded] = await Promise.all([
-    readAccountSnapshots(accountIds, query.observedAt, accountSnapshotLimit(accounts.length)),
+    readAccountSnapshots(accountIds, query.observedAt, latestAccountSnapshotOnly ? 1 : accountSnapshotLimit(accounts.length)),
     loadItems(accounts, query),
   ]);
   return {
