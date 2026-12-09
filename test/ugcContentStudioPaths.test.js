@@ -70,4 +70,24 @@ describe('content studio platform paths agree with each other', { timeout: 12000
     assert.equal(studio.summary.instagram, 4);
     assert.equal(studio.summary.youtube, 4);
   });
+  test('deleting accounts, restricted accounts and inactive creators are excluded; others are kept', async () => {
+    const seed = async (extraAccount = {}, creatorStatus = 'active') => {
+      const creatorId = oid();
+      const accountId = oid();
+      const id = oid();
+      await Creator.collection.insertOne({ _id: creatorId, displayName: 'X', status: creatorStatus, createdAt: now, updatedAt: now });
+      await Account.collection.insertOne({ _id: accountId, creatorId, platform: 'instagram', status: 'active', deletionStatus: null, normalizedAccountKey: String(accountId), handle: 'x', verification: {}, createdAt: now, updatedAt: now, ...extraAccount });
+      await Content.collection.insertOne({ _id: id, platform: 'instagram', platformContentId: `x${id}`, publishedAt: now, createdAt: now, lastObservedAt: now, contentType: 'reel', contentTypeAvailability: 'present' });
+      await Association.collection.insertOne({ _id: oid(), contentId: id, accountId, creatorId, platform: 'instagram', relationship: 'owned', publishedAt: now });
+      await Snapshot.collection.insertOne({ _id: oid(), contentId: id, platform: 'instagram', observedAt: new Date(now.getTime() - 1000), sourceExecutionId: oid(), likeCount: { value: 1, availability: 'present' } });
+    };
+    const before = await total({ platform: 'instagram' });
+    await seed({ deletionStatus: 'processing' });
+    await seed({ deletionStatus: 'blocked' });
+    await seed({ verification: { publicAccessibility: 'restricted' } });
+    await seed({}, 'archived');
+    assert.equal(await total({ platform: 'instagram' }), before, 'none of the four is shown');
+    await seed({});
+    assert.equal(await total({ platform: 'instagram' }), before + 1, 'an eligible one is');
+  });
 });
