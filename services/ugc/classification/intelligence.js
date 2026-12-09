@@ -372,6 +372,9 @@ function validDateValue(value) {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+const WORKSPACE_SCAN_LIMIT = Math.min(100000, Math.max(1000, Number.parseInt(process.env.UGC_GENRE_WORKSPACE_SCAN_LIMIT, 10) || 20000));
+const WORKSPACE_MAX_TIME_MS = 8000;
+
 async function readGenreWorkspace(filters = {}) {
   const contentQuery = {};
   if (filters.platform === 'instagram' || filters.platform === 'youtube') contentQuery.platform = filters.platform;
@@ -420,14 +423,20 @@ async function readGenreWorkspace(filters = {}) {
   if (blockedContent.length) {
     contentQuery.$and.push({ _id: { $nin: blockedContent } });
   }
-  const content = await UgcContent.find(contentQuery)
+  // Bounded: the newest WORKSPACE_SCAN_LIMIT posts are scanned, under a time limit. A larger library reports
+  // `scan.truncated` so counts are never silently presented as complete. Narrow with filters to see older posts.
+  const scanned = await UgcContent.find(contentQuery)
     .sort({ publishedAt: -1, _id: -1 })
+    .limit(WORKSPACE_SCAN_LIMIT + 1)
+    .maxTimeMS(WORKSPACE_MAX_TIME_MS)
     .select('_id platform contentType contentTypeAvailability collectionSource publishedAt firstDiscoveredAt')
     .lean();
+  const scanTruncated = scanned.length > WORKSPACE_SCAN_LIMIT;
+  const content = scanTruncated ? scanned.slice(0, WORKSPACE_SCAN_LIMIT) : scanned;
   let ids = content.map((row) => row._id);
   const contentMetaById = new Map(content.map((row) => [String(row._id), row]));
   const associations = ids.length
-    ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId accountId creatorId publishedAt').lean()
+    ? await UgcContentAssociation.find({ contentId: { $in: ids } }).maxTimeMS(WORKSPACE_MAX_TIME_MS).select('contentId accountId creatorId publishedAt').lean()
     : [];
   const dated = new Map(content.map((row) => [String(row._id), row.publishedAt]));
   ids = ids.filter((id) => withinRange(dated.get(String(id)), filters.publishedFrom, filters.publishedTo));
@@ -473,7 +482,8 @@ async function readGenreWorkspace(filters = {}) {
     null,
     filteredContentRows,
   );
-  const creatorIds = [...new Set(ids.flatMap((id) => associations.filter((row) => String(row.contentId) === String(id)).map((row) => String(row.creatorId))))];
+  const inScope = new Set(ids.map(String));
+  const creatorIds = [...new Set(associations.filter((row) => inScope.has(String(row.contentId))).map((row) => String(row.creatorId)))];
   const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
   const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
   const previewIds = ids.slice(0, 25);
@@ -486,6 +496,7 @@ async function readGenreWorkspace(filters = {}) {
     ok: true,
     ...coverage,
     eligible,
+    scan: { limit: WORKSPACE_SCAN_LIMIT, scanned: content.length, truncated: scanTruncated },
     taxonomy: taxonomyList(),
     filters: {
       platform: filters.platform || null,
@@ -547,12 +558,13 @@ async function readClassificationQueue() {
   const attempts = [...instagram, ...(youtube[0]?.items || [])].sort((a, b) => b.createdAt - a.createdAt).slice(0, QUEUE_READ_LIMIT);
   const totalAttempts = await UgcClassificationAttempt.countDocuments(scope) + (youtube[0]?.total[0]?.count || 0);
   // Stored historical Instagram posts that do not have an attempt yet. The dispatcher queues them in bounded batches.
-  const attemptedContent = await UgcClassificationAttempt.distinct('contentId');
-  const awaitingQueue = await UgcContent.countDocuments({
-    collectionSource: 'historical_backfill',
-    platform: 'instagram',
-    _id: { $nin: [...attemptedContent, ...blocked] },
-  });
+  const awaitingRow = await UgcContent.aggregate([
+    { $match: { collectionSource: 'historical_backfill', platform: 'instagram', ...(blocked.length ? { _id: { $nin: blocked } } : {}) } },
+    { $lookup: { from: 'ugc_classification_attempts', localField: '_id', foreignField: 'contentId', as: 'attempt', pipeline: [{ $limit: 1 }, { $project: { _id: 1 } }] } },
+    { $match: { attempt: { $size: 0 } } },
+    { $count: 'count' },
+  ]).option({ maxTimeMS: 8000 });
+  const awaitingQueue = (awaitingRow[0] && awaitingRow[0].count) || 0;
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
   const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability publishedAt publishedAtAvailability durationSeconds lastSourceExecutionId').lean() : [];
