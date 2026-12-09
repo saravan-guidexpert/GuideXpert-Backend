@@ -17,6 +17,14 @@ Results are unchanged (existing studio/analytics/deletion tests plus new path-ag
 `UGC_STUDIO_MAX_TIME_MS` (default 25000, 5000-45000) sets the database limit.
 Still linear in library size and measured only on synthetic data; a remote database is slower.
 
+## Done since: batched engine (docs/ugc/PERFORMANCE_AUDIT.md)
+The default engine (`services/ugc/analytics/contentStudioBatched.js`) no longer joins per row. It reads associations by
+indexed account id, then content, snapshots (`$topN` per post) and classifications by id in bounded parallel batches,
+filters and ranks in memory, and reads only the page in full. On the 36,000-post benchmark library the all-platform
+studio went from about 4.2 s to about 0.43 s (median, in-memory MongoDB). The aggregation above remains as a fallback
+(`UGC_STUDIO_ENGINE=aggregate`, and automatically above 1,500 accounts) and as the test oracle. Cost is still linear in
+the number of matching posts, so the read model below remains the next step if the library grows roughly tenfold.
+
 ## Not done: precomputed read model (needs approval)
 A lasting fix is a materialized `ugc_content_studio_rows` collection (one row per content: card fields, latest and
 previous snapshot, classification summary, creator/account ids, published/collected timestamps) so the page is an
