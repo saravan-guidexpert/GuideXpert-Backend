@@ -27,3 +27,19 @@ test('the dispatcher no longer alternates YouTube with another slot and does not
   assert.equal(source.includes('% 2 === 0'), false);
   assert.equal(source.includes('!youtubeGenre?.processed'), false);
 });
+
+test('the dedicated YouTube genre run does nothing unless dispatch is explicitly enabled, and spends nothing', async () => {
+  const { handleYouTubeGenreRequest } = require('../services/ugc/sync/scheduledHttp');
+  const result = await handleYouTubeGenreRequest({ env: { NODE_ENV: 'production' } });
+  assert.ok(result.body.processed === undefined || result.body.processed === 0);
+  assert.notEqual(result.body.code, 'classified');
+});
+
+test('the cron is registered once, with its own path, and the dispatcher does not also classify YouTube', () => {
+  const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, '../vercel.json'), 'utf8'));
+  const youtube = vercel.crons.filter((cron) => cron.path === '/api/cron/ugc-youtube-genres');
+  assert.equal(youtube.length, 1);
+  const dispatcher = fs.readFileSync(path.join(__dirname, '../services/ugc/sync/scheduledHttp.js'), 'utf8');
+  const dispatchBody = dispatcher.slice(dispatcher.indexOf('async function runDispatchRequest'));
+  assert.equal(dispatchBody.includes('runYouTubeClassification'), false, 'one scheduling architecture only');
+});
