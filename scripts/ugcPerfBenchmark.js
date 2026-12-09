@@ -47,6 +47,8 @@ const OUT = flag('out') && flag('out') !== true ? String(flag('out')) : null;
 const COMPARE = flag('compare') && flag('compare') !== true ? String(flag('compare')) : null;
 // One-way delay added between the application and MongoDB, to model an Atlas round trip (2 ms each way = 4 ms RTT).
 const LATENCY_MS = Math.max(0, Number(flag('latency-ms', 0)) || 0);
+// Also create the proposed indexes of scripts/ugcPerformanceIndexes.js (not in production until approved), to measure them.
+const CANDIDATE_INDEXES = Boolean(flag('candidate-indexes', false));
 
 // Nothing in this script may reach a real database or a provider.
 for (const key of ['MONGODB_URI', 'MONGODB_URI_FALLBACK', 'APIFY_API_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
@@ -511,6 +513,11 @@ async function main() {
   const seeded = await seedLibrary();
   const modelFiles = fs.readdirSync(path.join(root, 'models')).filter((f) => /^Ugc.*\.js$/.test(f));
   for (const file of modelFiles) await model(file).init();
+  if (CANDIDATE_INDEXES) {
+    const { planIndexes, applyIndexes } = require(path.join(root, 'scripts', 'ugcPerformanceIndexes'));
+    const { created } = await applyIndexes(mongoose.connection.db, await planIndexes(mongoose.connection.db));
+    process.stdout.write(`(candidate indexes: ${created.join(', ')}) `);
+  }
   console.log(`done in ${((Date.now() - started) / 1000).toFixed(1)}s`);
   console.log('Library:', JSON.stringify(seeded.counts));
 

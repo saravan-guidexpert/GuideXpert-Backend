@@ -507,8 +507,9 @@ async function relatedContentFor(contentId, platform, limit = 8) {
     primaryGenre: source.primaryGenre,
   };
   if (topics.length) query.$or = [{ topics: { $in: topics } }, { primaryGenre: source.primaryGenre }];
+  // _id breaks ties so the list does not depend on the query plan.
   const rows = await UgcContentClassification.find(query)
-    .sort({ classifiedAt: -1 })
+    .sort({ classifiedAt: -1, _id: -1 })
     .limit(40)
     .select('contentId primaryGenre topics contentTitle detailedGenre subgenre status reviewStatus')
     .lean();
