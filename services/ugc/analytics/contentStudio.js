@@ -63,7 +63,36 @@ function snapshotRead(cutoff, activityRange) {
   ];
 }
 
-function makePipeline(input, query) {
+
+// Accounts and creators are few, so the eligible ones are read once and attached to each association from memory
+// instead of two $lookup stages per row. Falls back to the lookups when there are too many to embed.
+const MAX_RESOLVED_ACCOUNTS = 1500;
+async function resolveEligibleAccounts(input, query) {
+  const filter = { status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } };
+  for (const [key, field] of [['accountId', '_id'], ['creatorId', 'creatorId']]) {
+    if (input[key]) filter[field] = new mongoose.Types.ObjectId(input[key]);
+  }
+  if (query.platform) filter.platform = query.platform;
+  const accounts = await Account.find(filter).select('creatorId platform handle').limit(MAX_RESOLVED_ACCOUNTS + 1).lean();
+  if (accounts.length > MAX_RESOLVED_ACCOUNTS) return null;
+  const creators = await Creator.find({ _id: { $in: [...new Set(accounts.map((row) => row.creatorId))] }, status: 'active' }).select('displayName').lean();
+  const names = new Map(creators.map((row) => [String(row._id), row]));
+  const usable = accounts.filter((row) => names.has(String(row.creatorId)));
+  return usable.map((row) => ({ account: { _id: row._id, creatorId: row.creatorId, platform: row.platform, handle: row.handle },
+    creator: { _id: names.get(String(row.creatorId))._id, displayName: names.get(String(row.creatorId)).displayName } }));
+}
+
+function resolvedAccounts(resolved, platform) {
+  const rows = resolved.filter((row) => row.account.platform === platform);
+  return [
+    { $match: { accountId: { $in: rows.map((row) => row.account._id) } } },
+    { $set: { slot: { $indexOfArray: [rows.map((row) => row.account._id), '$accountId'] } } },
+    { $set: { account: { $arrayElemAt: [rows.map((row) => row.account), '$slot'] }, creator: { $arrayElemAt: [rows.map((row) => row.creator), '$slot'] } } },
+    { $unset: 'slot' },
+  ];
+}
+
+function makePipeline(input, query, resolved = null) {
   const accountFilter = { status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } };
   for (const [key, field] of [['accountId', '_id'], ['creatorId', 'creatorId']]) {
     if (input[key]) accountFilter[field] = new mongoose.Types.ObjectId(input[key]);
@@ -113,10 +142,12 @@ function makePipeline(input, query) {
   // aggregation (activity windows) and, unless approved genre classification is on, the classification lookup.
   const association = (platform) => [
     { $match: { platform, ...(ownership ? { relationship: { $in: ownership } } : {}) } },
-    lookup(Account, 'accountId', '_id', 'account', [{ $match: { ...accountFilter, platform } }, { $project: { creatorId: 1, platform: 1, handle: 1 } }]),
-    { $unwind: '$account' },
-    lookup(Creator, 'account.creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { displayName: 1 } }]),
-    { $unwind: '$creator' },
+    ...(resolved ? resolvedAccounts(resolved, platform) : [
+      lookup(Account, 'accountId', '_id', 'account', [{ $match: { ...accountFilter, platform } }, { $project: { creatorId: 1, platform: 1, handle: 1 } }]),
+      { $unwind: '$account' },
+      lookup(Creator, 'account.creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { displayName: 1 } }]),
+      { $unwind: '$creator' },
+    ]),
     { $set: { preference: { $cond: [{ $eq: ['$relationship', 'owned'] }, 0, 1] } } },
     { $sort: { contentId: 1, preference: 1, accountId: 1 } },
     { $group: { _id: '$contentId', association: { $first: { relationship: '$relationship', relationshipEvidence: '$relationshipEvidence' } },
@@ -210,7 +241,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
   if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
   const { query } = normalized;
   if (!input.observedAt) query.observedAt = query.now;
-  const { stages, activityRange } = makePipeline(input, query);
+  const { stages, activityRange } = makePipeline(input, query, await resolveEligibleAccounts(input, query));
   // Internal stored-field text matching for creator discovery. Expired metadata never matches.
   const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
   for (const term of terms) {
