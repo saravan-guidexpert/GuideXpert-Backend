@@ -173,6 +173,8 @@ async function compareWithOpenAI(evidencePackage, options = {}) {
   const provider = options.provider || 'openai';
   if (provider === 'mock') {
     providerCallCount += 1;
+    // Lets tests simulate a provider failure through the real failure-handling path. Mock provider only.
+    if (options.mockResponse instanceof Error) throw options.mockResponse;
     const body = options.mockResponse || defaultMockResponse(evidencePackage);
     return {
       httpStatus: 200,

@@ -370,6 +370,44 @@ describe('UGC AI comparison', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal(getProviderCallCount(), 1);
   });
 
+  test('a rejected mock response reports no possible expenditure', async () => {
+    const result = await runAiComparison({
+      subjects: subjects(),
+      objective: 'overall_performance',
+      adminId,
+      allowedCreatorIds: scope(),
+      provider: 'mock',
+      mockResponse: { status: 'ready', executiveSummary: 'x' },
+      now: NOW,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.mayIncurAiExpenditure, false);
+  });
+
+  test('provider failures report possible expenditure only when the outcome is unknown', async () => {
+    // A different objective each time: an unresolved attempt for the same request blocks a repeat (no duplicate charge).
+    const run = (error, objective) => runAiComparison({
+      subjects: subjects(), objective, adminId, allowedCreatorIds: scope(), provider: 'mock', mockResponse: error, now: NOW,
+    });
+    const ambiguous = Object.assign(new Error('socket hang up'), { code: 'submission_unknown', submission: 'ambiguous' });
+    const unknown = await run(ambiguous, 'overall_performance');
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.mayIncurAiExpenditure, true);
+    const timedOut = await run(Object.assign(new Error('timed out'), { code: 'timeout' }), 'engagement_growth');
+    assert.equal(timedOut.mayIncurAiExpenditure, true);
+    const rejected = await run(Object.assign(new Error('bad request'), { code: 'provider_failed' }), 'brand_awareness');
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.mayIncurAiExpenditure, false);
+  });
+
+  test('an unavailable live provider reports no possible expenditure', async () => {
+    const result = await runAiComparison({
+      subjects: subjects(), objective: 'overall_performance', adminId, allowedCreatorIds: scope(), provider: 'openai', now: NOW,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.mayIncurAiExpenditure, false);
+  });
+
   test('unsupported evidence references are rejected', () => {
     const validated = validateComparisonOutput({
       status: 'ready',
