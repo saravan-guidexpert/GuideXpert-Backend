@@ -3,7 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
-const LOCK_PATH = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+// The recorded live-validation lock. A test (or an operator) may point this at another file.
+const LOCK_FILE_DEFAULT = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+const lockPath = () => process.env.UGC_YOUTUBE_LOCK_FILE || LOCK_FILE_DEFAULT;
 
 function present(field) {
   return Boolean(field && (field.availability === 'present' || field.availability === 'zero') && field.value != null);
@@ -64,7 +66,7 @@ function assessObservation(observation) {
 }
 
 function assessLiveLock() {
-  const lock = JSON.parse(fs.readFileSync(LOCK_PATH, 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(lockPath(), 'utf8'));
   const assessment = assessObservation(lock.observation);
   return {
     ...assessment,

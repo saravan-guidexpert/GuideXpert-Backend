@@ -1,0 +1,323 @@
+{
+  "attemptId": "phase-6b1-youtube-one-channel-latest-5",
+  "status": "completed",
+  "ownerEvidence": {
+    "verifiedOn": "2026-12-02",
+    "projectName": "fixture-project",
+    "projectId": "guidexpert-ugc",
+    "youtubeDataApi": "enabled",
+    "dailySharedQuota": 10000,
+    "displayedUsageUnits": 0,
+    "keySuffix": "0000",
+    "billing": "disabled",
+    "expectedExpenditureInr": 0,
+    "source": "owner_cloud_console"
+  },
+  "startedAt": "2026-12-02T15:25:25.432Z",
+  "attempts": [
+    {
+      "endpoint": "channels.list",
+      "path": "/youtube/v3/channels",
+      "attemptedAt": "2026-12-02T15:25:25.432Z"
+    },
+    {
+      "endpoint": "playlistItems.list",
+      "path": "/youtube/v3/playlistItems",
+      "attemptedAt": "2026-12-02T15:25:25.639Z"
+    },
+    {
+      "endpoint": "videos.list",
+      "path": "/youtube/v3/videos",
+      "attemptedAt": "2026-12-02T15:25:26.040Z"
+    }
+  ],
+  "completed": [
+    {
+      "endpoint": "channels.list",
+      "httpStatus": 200,
+      "completedAt": "2026-12-02T15:25:25.638Z"
+    },
+    {
+      "endpoint": "playlistItems.list",
+      "httpStatus": 200,
+      "completedAt": "2026-12-02T15:25:26.040Z"
+    },
+    {
+      "endpoint": "videos.list",
+      "httpStatus": 200,
+      "completedAt": "2026-12-02T15:25:26.178Z"
+    }
+  ],
+  "confirmedResponses": [
+    {
+      "endpoint": "channels.list",
+      "httpStatus": 200,
+      "itemCount": 1,
+      "latencyMs": 205
+    },
+    {
+      "endpoint": "playlistItems.list",
+      "httpStatus": 200,
+      "itemCount": 5,
+      "latencyMs": 401
+    },
+    {
+      "endpoint": "videos.list",
+      "httpStatus": 200,
+      "itemCount": 5,
+      "latencyMs": 138
+    }
+  ],
+  "quota": {
+    "confirmedUnits": 3,
+    "potentiallyConsumedUnits": 3
+  },
+  "writesDatabase": false,
+  "error": null,
+  "observation": {
+    "observedAt": "2026-12-02T15:25:25.639Z",
+    "identity": {
+      "verified": true,
+      "returnedChannelId": "UCsyntheticchannel0000000",
+      "returnedHandle": "@syntheticchannel",
+      "returnedUploadsPlaylistId": "UUsyntheticchannel0000000"
+    },
+    "channel": {
+      "channelId": "UCsyntheticchannel0000000",
+      "title": {
+        "value": "Synthetic Channel",
+        "availability": "present"
+      },
+      "subscriberCount": {
+        "value": 37100000,
+        "availability": "present",
+        "hidden": false,
+        "exactAudienceMeasurement": false
+      },
+      "totalViews": {
+        "value": 41516616755,
+        "availability": "present"
+      },
+      "publishedVideoCount": {
+        "value": 34042,
+        "availability": "present"
+      },
+      "uploadsPlaylistId": {
+        "value": "UUsyntheticchannel0000000",
+        "availability": "present"
+      }
+    },
+    "channelNormalization": "normalized",
+    "content": {
+      "playlistVideoIds": [
+        "syntheticvid1",
+        "QBb1uOGI4tQ",
+        "j7RxFHg209c",
+        "qbh7gx487bo",
+        "byb9zhpeyUQ"
+      ],
+      "returnedVideoIds": [
+        "syntheticvid1",
+        "QBb1uOGI4tQ",
+        "j7RxFHg209c",
+        "qbh7gx487bo",
+        "byb9zhpeyUQ"
+      ],
+      "videoIdsMatchPlaylistSelection": true,
+      "normalization": "normalized",
+      "videos": [
+        {
+          "videoId": "syntheticvid1",
+          "title": {
+            "value": "Synthetic fixture video",
+            "availability": "present"
+          },
+          "publishedAt": {
+            "value": "2026-12-02T14:45:29.000Z",
+            "availability": "present"
+          },
+          "durationSeconds": {
+            "value": 23,
+            "availability": "present"
+          },
+          "views": {
+            "value": 1076,
+            "availability": "present"
+          },
+          "likes": {
+            "value": 6,
+            "availability": "present"
+          },
+          "comments": {
+            "value": 0,
+            "availability": "zero"
+          },
+          "metricAvailability": {
+            "views": "present",
+            "likes": "present",
+            "comments": "zero"
+          },
+          "normalization": "normalized",
+          "shortsClassification": "unsupported"
+        },
+        {
+          "videoId": "QBb1uOGI4tQ",
+          "title": {
+            "value": "#EnnoRatrulostayiGani Song from #Amigos #NandamuriKalyanRam #AshikaRanganath #Shorts",
+            "availability": "present"
+          },
+          "publishedAt": {
+            "value": "2026-12-02T13:45:36.000Z",
+            "availability": "present"
+          },
+          "durationSeconds": {
+            "value": 59,
+            "availability": "present"
+          },
+          "views": {
+            "value": 12947,
+            "availability": "present"
+          },
+          "likes": {
+            "value": 297,
+            "availability": "present"
+          },
+          "comments": {
+            "value": 0,
+            "availability": "zero"
+          },
+          "metricAvailability": {
+            "views": "present",
+            "likes": "present",
+            "comments": "zero"
+          },
+          "normalization": "normalized",
+          "shortsClassification": "unsupported"
+        },
+        {
+          "videoId": "j7RxFHg209c",
+          "title": {
+            "value": "Oye Oye 8K/4K Video | Yevadu | Ram Charan, Amy Jackson | Devi Sri Prasad | Vamshi Paidpally",
+            "availability": "present"
+          },
+          "publishedAt": {
+            "value": "2026-12-02T13:30:17.000Z",
+            "availability": "present"
+          },
+          "durationSeconds": {
+            "value": 220,
+            "availability": "present"
+          },
+          "views": {
+            "value": 2686,
+            "availability": "present"
+          },
+          "likes": {
+            "value": 211,
+            "availability": "present"
+          },
+          "comments": {
+            "value": 4,
+            "availability": "present"
+          },
+          "metricAvailability": {
+            "views": "present",
+            "likes": "present",
+            "comments": "present"
+          },
+          "normalization": "normalized",
+          "shortsClassification": "unsupported"
+        },
+        {
+          "videoId": "qbh7gx487bo",
+          "title": {
+            "value": "A catchy melody that brings butterflies to your heart.\ud83e\udd8b\u2764\ufe0f #Nuvvena song from #Anand.\u2764\ufe0f",
+            "availability": "present"
+          },
+          "publishedAt": {
+            "value": "2026-12-02T12:45:07.000Z",
+            "availability": "present"
+          },
+          "durationSeconds": {
+            "value": 34,
+            "availability": "present"
+          },
+          "views": {
+            "value": 1990,
+            "availability": "present"
+          },
+          "likes": {
+            "value": 23,
+            "availability": "present"
+          },
+          "comments": {
+            "value": 0,
+            "availability": "zero"
+          },
+          "metricAvailability": {
+            "views": "present",
+            "likes": "present",
+            "comments": "zero"
+          },
+          "normalization": "normalized",
+          "shortsClassification": "unsupported"
+        },
+        {
+          "videoId": "byb9zhpeyUQ",
+          "title": {
+            "value": "A fresh musical vibe that's worth listening to!\u2764\ufe0f\u200d\ud83d\udd25 #Balazon from Bala 369 (Atajani Kaanche) #Shorts",
+            "availability": "present"
+          },
+          "publishedAt": {
+            "value": "2026-12-02T10:52:57.000Z",
+            "availability": "present"
+          },
+          "durationSeconds": {
+            "value": 42,
+            "availability": "present"
+          },
+          "views": {
+            "value": 2054,
+            "availability": "present"
+          },
+          "likes": {
+            "value": 14,
+            "availability": "present"
+          },
+          "comments": {
+            "value": 0,
+            "availability": "zero"
+          },
+          "metricAvailability": {
+            "views": "present",
+            "likes": "present",
+            "comments": "zero"
+          },
+          "normalization": "normalized",
+          "shortsClassification": "unsupported"
+        }
+      ]
+    },
+    "requests": [
+      {
+        "endpoint": "channels.list",
+        "httpStatus": 200,
+        "latencyMs": 205,
+        "itemCount": 1
+      },
+      {
+        "endpoint": "playlistItems.list",
+        "httpStatus": 200,
+        "latencyMs": 401,
+        "itemCount": 5
+      },
+      {
+        "endpoint": "videos.list",
+        "httpStatus": 200,
+        "latencyMs": 138,
+        "itemCount": 5
+      }
+    ]
+  },
+  "_fixture": "Synthetic fixture. Not a live observation; contains no real channel or credential data."
+}

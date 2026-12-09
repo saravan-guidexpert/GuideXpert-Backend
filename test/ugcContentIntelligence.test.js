@@ -20,6 +20,8 @@ const UgcContentClassification = require('../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
 const UgcProviderExecution = require('../models/UgcProviderExecution');
 const Admin = require('../models/Admin');
+const UgcAutomationSettings = require('../models/UgcAutomationSettings');
+const { DERIVED_POLICY_VERSION, PROJECT_ID, API_CLIENT } = require('../services/ugc/policy/capabilities');
 const ugcAdminRoutes = require('../routes/ugcAdminRoutes');
 const { readAccountAnalytics, readContentAnalytics, readCreatorAnalytics } = require('../services/ugc/analytics');
 const { compareSubjects } = require('../services/ugc/comparison');
@@ -50,6 +52,29 @@ const {
 
 const NOW = new Date('2026-12-03T12:00:00.000Z');
 const SECRET = 'ugc-content-intelligence-secret';
+
+// YouTube genre classification is only available with a recorded written approval and the derived-analytics switch.
+// Tests that exercise approved YouTube behaviour record one, and remove it again so no other test inherits it.
+async function withYouTubeApproval(run) {
+  const previous = process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
+  process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = 'true';
+  await UgcAutomationSettings.deleteMany({});
+  await UgcAutomationSettings.create({
+    key: 'global',
+    youtubeApproval: {
+      source: 'youtube_written_approval', evidenceRef: 'fixture-only', approvedOn: '2020-01-01T00:00:00.000Z',
+      policyVersion: DERIVED_POLICY_VERSION, projectId: PROJECT_ID, apiClient: API_CLIENT,
+      derivedAnalytics: true, useCases: ['content_categorization'],
+    },
+  });
+  try {
+    return await run();
+  } finally {
+    await UgcAutomationSettings.deleteMany({});
+    if (previous === undefined) delete process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
+    else process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = previous;
+  }
+}
 
 function metric(availability, value = null) {
   return { value, availability };
@@ -301,7 +326,7 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     const row = await account(owner, 'instagram', 'ada');
     const youtube = await content('youtube', 'video-1', 'A Python tutorial', 'channel');
     const skipped = await noteIngestedContent(youtube);
-    assert.equal(skipped.reason, 'youtube_not_submitted');
+    assert.equal(skipped.reason, 'youtube_categorization_unavailable');
     assert.equal(await UgcClassificationAttempt.countDocuments(), 0);
     const item = await content('instagram', 'reel-1', 'A Python tutorial for beginners', row.platformAccountId);
     await link(row, item);
@@ -675,7 +700,7 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     }
   });
 
-  test('the review queue returns the stored original for each record and does not call a model', async () => {
+  test('the review queue returns the stored original for each record and does not call a model', async () => withYouTubeApproval(async () => {
     const future = Math.floor(Date.UTC(2030, 0, 1) / 1000).toString(16);
     const past = Math.floor(Date.UTC(2020, 0, 1) / 1000).toString(16);
     const owner = await creator('Ada');
@@ -853,9 +878,9 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     } finally {
       global.fetch = previous;
     }
-  });
+  }));
 
-  test('readGenreWorkspace and discoverInfluencers filter by publication timestamp, platform, creatorId, genre, and status without provider calls', async () => {
+  test('readGenreWorkspace and discoverInfluencers filter by publication timestamp, platform, creatorId, genre, and status without provider calls', async () => withYouTubeApproval(async () => {
     const ownerA = await creator('Creator Alpha');
     const ownerB = await creator('Creator Beta');
     const accA = await account(ownerA, 'instagram', 'alpha_ig');
@@ -985,5 +1010,5 @@ describe('UGC content intelligence', { timeout: 180000, concurrency: 1 }, () => 
     assert.equal(creatorPlatformDiscovery.influencers.length, 1);
     assert.equal(creatorPlatformDiscovery.influencers[0].creatorId, String(ownerA._id));
     assert.equal(creatorPlatformDiscovery.influencers[0].matchedPosts, 1);
-  });
+  }));
 });

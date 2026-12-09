@@ -219,7 +219,7 @@ describe('media handoff lifecycle', { timeout: 120000 }, () => {
     async function capture() {
       const captured = await captureMediaHandoffFromRaw({
         id: ID,
-        videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
+        videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
         slidesCount: 1,
       }, { platform: PLATFORM, platformContentId: ID, contentType: 'reel' }, { lookup, env: ENV });
       assert.equal(captured.ok, true);

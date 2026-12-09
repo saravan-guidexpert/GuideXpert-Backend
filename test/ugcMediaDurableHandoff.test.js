@@ -59,7 +59,7 @@ describe('UGC durable media handoffs and multimedia auth', { timeout: 120000 }, 
     await resetMediaHandoffsForTests();
     const captured = await captureMediaHandoffFromRaw({
       id: 'durable-reel-2',
-      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
+      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
       mediaUrlsExpireAt: '2031-01-01T00:00:00.000Z',
     }, { platform: 'instagram', platformContentId: 'durable-reel-2', contentType: 'reel' }, {
       env: ENV,
