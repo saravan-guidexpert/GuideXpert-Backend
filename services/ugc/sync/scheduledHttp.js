@@ -281,14 +281,13 @@ async function runDispatchRequest(input = {}) {
     }
   }
   let youtubeGenre = null;
-  // Alternate the existing classification slot with approved YouTube work. Instagram keeps its slot
-  // when YouTube has no due attempt, and the historical multimedia path remains independent.
+  // Approved YouTube work runs on every dispatch (no alternating slots) in a bounded batch sized to the time left
+  // in this invocation. Instagram classification and the historical multimedia path keep their own slots below.
   if (automation.classification.ok && functionRemaining() > 12000
-    && Math.floor(now.getTime() / 300000) % 2 === 0
     && env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED === 'true') {
     try {
       const { runYouTubeClassification } = require('../classification/youtubeQueue');
-      const result = await runYouTubeClassification({ env, now });
+      const result = await runYouTubeClassification({ env, now, deadlineMs: Math.min(15000, functionRemaining() - 8000) });
       youtubeGenre = { queued: result.queued, processed: result.processed, code: result.code };
     } catch {
       youtubeGenre = { code: 'youtube_genre_failed' };
@@ -314,7 +313,7 @@ async function runDispatchRequest(input = {}) {
   const spentOnUpgrade = Boolean(historicalUpgrade && Number(historicalUpgrade.processed) > 0);
   let classification = null;
   const classificationRemaining = functionRemaining();
-  if (!youtubeGenre?.processed && classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
+  if (classificationRemaining > 2000 && classificationEnabled() && automation.classification.ok) {
     try {
       const { runClassificationPass } = require('../classification/lifecycle');
       classification = await runClassificationPass({

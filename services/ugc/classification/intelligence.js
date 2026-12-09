@@ -716,6 +716,8 @@ function classificationMatchesDiscovery(row, filters, reasons) {
   return matched;
 }
 
+const YOUTUBE_AI_FILTERS = ['genre', 'status', 'evidenceLevel', 'language', 'contentIntent', 'detailedGenre', 'dominantGenre', 'secondaryGenre'];
+
 async function discoverInfluencers(filters = {}) {
   const accountQuery = { status: 'active', deletionStatus: null };
   if (filters.platform === 'instagram' || filters.platform === 'youtube') accountQuery.platform = filters.platform;
@@ -757,8 +759,12 @@ async function discoverInfluencers(filters = {}) {
   const results = [];
   for (const account of accounts) {
     if (!activeCreators.has(String(account.creatorId))) continue;
-    // YouTube lists stored videos only. Creator fit and averages stay outside the portfolio approval.
-    if (account.platform === 'youtube') {
+    // YouTube: official categories and text are answered from stored videos. AI genre, status, evidence, language,
+    // intent and subgenre filters are answered from the AI classifications, exactly as for Instagram, and only
+    // while the recorded YouTube approval allows categorization. Official categories never stand in for AI genres.
+    const youtubeAiPath = account.platform === 'youtube' && YOUTUBE_AI_FILTERS.some((key) => filters[key]);
+    if (youtubeAiPath && !(await readYouTubeGenreCapabilities(process.env, now)).classification) continue;
+    if (account.platform === 'youtube' && !youtubeAiPath) {
       const videos = await readYouTubeDiscovery(filters, { accountId: account._id });
       if (videos.total) {
         results.push({
@@ -774,18 +780,27 @@ async function discoverInfluencers(filters = {}) {
       }
       continue;
     }
-    if (filters.officialCategory) continue;
+    if (filters.officialCategory && account.platform !== 'youtube') continue;
     const follower = await UgcAccountMetricSnapshot.findOne({ accountId: account._id }).sort({ observedAt: -1 }).select('observedAt followerCount subscriberCount').lean();
     const audience = account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
     const associations = await UgcContentAssociation.find({ accountId: account._id }).select('contentId publishedAt').lean();
     let contentIds = associations.map((row) => row.contentId);
     const contentDocs = contentIds.length
-      ? await UgcContent.find({ _id: { $in: contentIds } }).select('_id platform contentType collectionSource publishedAt').lean()
+      ? await UgcContent.find({ _id: { $in: contentIds } }).select('_id platform contentType collectionSource publishedAt officialCategory').lean()
       : [];
     const accountContentById = new Map(contentDocs.map((row) => [String(row._id), row]));
     const published = contentDocs.filter((row) => row.publishedAt != null);
     if (filters.publishedFrom || filters.publishedTo) {
       contentIds = contentIds.filter((id) => withinRange(accountContentById.get(String(id))?.publishedAt, filters.publishedFrom, filters.publishedTo));
+    }
+    if (filters.officialCategory && account.platform === 'youtube') {
+      // Supplementary metadata narrows the set; the genre below still comes from the AI classification.
+      const wanted = String(filters.officialCategory);
+      contentIds = contentIds.filter((id) => {
+        const category = accountContentById.get(String(id))?.officialCategory;
+        const label = category && category.source === 'youtube' && typeof category.label === 'string' ? category.label : '';
+        return wanted === 'Category unavailable' ? label === '' : label === wanted;
+      });
     }
     const [allClassifications, allAttempts] = contentIds.length
       ? await Promise.all([

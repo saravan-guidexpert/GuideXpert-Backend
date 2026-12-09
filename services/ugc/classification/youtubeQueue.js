@@ -6,7 +6,22 @@ const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { noteIngestedContent } = require('./eligibility');
 const { runClassificationPass } = require('./lifecycle');
 
-async function runYouTubeClassification({ env, now = new Date(), provider } = {}) {
+// Bounded and configurable. Defaults keep one invocation well inside the Vercel limit; the per-pass cap of
+// runClassificationPass (4) is the hard ceiling.
+const DEFAULT_BATCH = 2;
+const MAX_BATCH = 4;
+const DEFAULT_CANDIDATES = 20;
+const MAX_CANDIDATES = 50;
+
+function boundedInt(value, fallback, max) {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isInteger(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, max);
+}
+
+async function runYouTubeClassification({ env = process.env, now = new Date(), provider, limit, deadlineMs, candidateLimit } = {}) {
+  const batch = boundedInt(limit != null ? limit : env.UGC_YOUTUBE_GENRE_BATCH, DEFAULT_BATCH, MAX_BATCH);
+  const candidates_ = boundedInt(candidateLimit != null ? candidateLimit : env.UGC_YOUTUBE_GENRE_CANDIDATES, DEFAULT_CANDIDATES, MAX_CANDIDATES);
   if (!(await readYouTubeGenreCapabilities(env, now)).classification) {
     return { queued: 0, processed: 0, code: 'youtube_categorization_unavailable' };
   }
@@ -28,15 +43,15 @@ async function runYouTubeClassification({ env, now = new Date(), provider } = {}
       ],
     } },
     { $match: { 'eligible.0': { $exists: true } } },
-    { $limit: 10 },
-  ]).option({ maxTimeMS: 1500 });
+    { $limit: candidates_ },
+  ]).option({ maxTimeMS: 5000 });
   let queued = 0;
   for (const content of candidates) {
     const result = await noteIngestedContent(content, { env, now, queueSource: 'historical' });
     if (result.recorded && !result.duplicate) queued += 1;
   }
-  const result = await runClassificationPass({ env, now, platform: 'youtube', limit: 1, provider, deadlineMs: 6000, owner: 'ugc-youtube-genre' });
+  const result = await runClassificationPass({ env, now, platform: 'youtube', limit: batch, provider, deadlineMs: Math.max(3000, Number(deadlineMs) || 12000), owner: 'ugc-youtube-genre' });
   return { queued, processed: result.processed || 0, code: result.code || null, results: result.results || [] };
 }
 
-module.exports = { runYouTubeClassification };
+module.exports = { runYouTubeClassification, boundedInt, DEFAULT_BATCH, MAX_BATCH };

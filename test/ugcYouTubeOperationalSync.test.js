@@ -196,7 +196,8 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
       derivedAnalytics: true, useCases: ['content_categorization'],
     };
     await Settings.create({ key: 'global', youtubeApproval: approval });
-    const backfill = await runYouTubeClassification({ now: now(), provider: 'mock' });
+    // One at a time keeps this scenario exact; the default batch is bounded separately below.
+    const backfill = await runYouTubeClassification({ now: now(), provider: 'mock', limit: 1 });
     assert.equal(backfill.queued, 2);
     assert.equal(backfill.processed, 1);
     const classified = await Classification.findOne({ platform: 'youtube', active: true }).lean();
