@@ -21,6 +21,7 @@ const AccountSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const Classification = require('../../../models/UgcContentClassification');
 const { RELATIONSHIPS } = require('./load');
 const { mapInChunks } = require('./chunks');
+const { compareValues } = require('./bsonOrder');
 
 const PAGE_CONTENT_FIELDS = 'platform platformContentId title caption description permalink permalinkSource officialCategory nativeMetadata '
   + 'publishedAt durationSeconds contentType contentTypeAvailability createdAt lastSourceExecutionId';
@@ -41,30 +42,6 @@ function bounds(from, to) {
     ...(from ? { $gte: from } : {}),
     ...(to ? { $lte: to } : {}),
   };
-}
-
-// BSON comparison order for the value types these rows hold (missing and null sort lowest, dates highest).
-function typeRank(value) {
-  if (value == null) return 0;
-  if (typeof value === 'number') return 1;
-  if (typeof value === 'string') return 2;
-  if (typeof value === 'boolean') return 8;
-  if (value instanceof Date) return 9;
-  if (value && value._bsontype === 'ObjectId') return 7;
-  return 3;
-}
-
-function compareValues(left, right) {
-  const leftRank = typeRank(left);
-  const rightRank = typeRank(right);
-  if (leftRank !== rightRank) return leftRank - rightRank;
-  if (leftRank === 0) return 0;
-  if (leftRank === 1) return left === right ? 0 : (left < right ? -1 : 1);
-  if (leftRank === 9) return left.getTime() - right.getTime();
-  const leftText = String(left);
-  const rightText = String(right);
-  if (leftText === rightText) return 0;
-  return leftText < rightText ? -1 : 1;
 }
 
 const later = (left, right) => compareValues(left, right) > 0;
@@ -111,10 +88,57 @@ async function idSet(model, filter, ids, maxTimeMS) {
   return new Set(rows.map((row) => String(row._id)));
 }
 
+// The full page rows: content, the two observations and the account's latest Instagram audience, read by id.
+async function readPageItems(page, query, maxTimeMS) {
+  if (!page.length) return [];
+  const accountIds = [...new Map(page.map((row) => [String(row.account._id), row.account._id])).values()];
+  const contentIds = [...new Map(page.map((row) => [row.key, row._id])).values()];
+  const [pageContent, pageSnapshots, audiences] = await Promise.all([
+    Content.find({ _id: { $in: contentIds } }).select(PAGE_CONTENT_FIELDS).lean().maxTimeMS(maxTimeMS),
+    Snapshot.find({ _id: { $in: page.flatMap((row) => [row.snapshot._id, row.previous && row.previous._id].filter(Boolean)) } })
+      .select(SNAPSHOT_FIELDS).lean().maxTimeMS(maxTimeMS),
+    AccountSnapshot.aggregate([
+      { $match: { accountId: { $in: accountIds }, platform: 'instagram', observedAt: { $lte: query.observedAt } } },
+      { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
+      { $group: { _id: '$accountId', audience: { $first: { _id: '$_id', observedAt: '$observedAt', followerCount: '$followerCount', handle: '$handle' } } } },
+    ]).option({ allowDiskUse: true, maxTimeMS }),
+  ]);
+  const fullContent = new Map(pageContent.map((row) => [String(row._id), row]));
+  const fullSnapshots = new Map(pageSnapshots.map((row) => [String(row._id), row]));
+  const audienceByAccount = new Map(audiences.map((row) => [String(row._id), row.audience]));
+  const items = [];
+  for (const row of page) {
+    const content = fullContent.get(row.key);
+    const snapshot = fullSnapshots.get(String(row.snapshot._id));
+    if (!content || !snapshot) continue;
+    const previous = row.previous ? fullSnapshots.get(String(row.previous._id)) : undefined;
+    const audience = audienceByAccount.get(String(row.account._id));
+    items.push({
+      _id: row._id,
+      content,
+      snapshot,
+      ...(previous ? { previous } : {}),
+      classification: row.classification,
+      association: row.association,
+      account: row.account,
+      creator: row.creator,
+      platform: row.platform,
+      ...(row.firstCollected !== undefined ? { firstCollected: row.firstCollected } : {}),
+      updatedEligible: row.updatedEligible,
+      awaitingEligible: row.awaitingEligible,
+      ...(audience ? { audience } : {}),
+    });
+  }
+  return items;
+}
+
+// plan.perAccount answers one studio page per eligible account, as if the studio had been asked once per account
+// with accountId set: each account's posts are grouped on their own, so every card names that account. It returns
+// Map<accountId, { pageTotal, items }> instead of the studio's facets.
 async function readStudioBatched(plan) {
   const {
     input, query, resolved, terms, retention, activityRange, sort, growthKey, relative, mode, calendar, from, dayBounds,
-    rules: { ACTIVITY, CLASSIFIABLE_FORMATS, UNCATEGORIZED }, maxTimeMS,
+    rules: { ACTIVITY, CLASSIFIABLE_FORMATS, UNCATEGORIZED }, maxTimeMS, perAccount = false,
   } = plan;
   const options = { allowDiskUse: true, maxTimeMS };
   // Classification filters can only match Instagram posts unless approved YouTube categorization is on, and the
@@ -136,7 +160,7 @@ async function readStudioBatched(plan) {
   for (const link of links) {
     const entry = entries.get(String(link.accountId));
     if (!entry || entry.account.platform !== link.platform) continue;
-    const key = `${link.contentId}:${link.platform}`;
+    const key = perAccount ? `${link.accountId}:${link.contentId}:${link.platform}` : `${link.contentId}:${link.platform}`;
     let group = groups.get(key);
     if (!group) {
       group = { contentId: link.contentId, platform: link.platform, first: null, creators: new Map(), accountIds: [] };
@@ -151,10 +175,10 @@ async function readStudioBatched(plan) {
     group.accountIds.push(entry.account._id);
   }
   const all = [...groups.values()];
-  const idsOn = (platform) => all.filter((group) => group.platform === platform).map((group) => group.contentId);
-  const instagramIds = idsOn('instagram');
-  const youtubeIds = idsOn('youtube');
-  const allIds = all.map((group) => group.contentId);
+  const distinct = (list) => [...new Map(list.map((group) => [String(group.contentId), group.contentId])).values()];
+  const instagramIds = distinct(all.filter((group) => group.platform === 'instagram'));
+  const youtubeIds = distinct(all.filter((group) => group.platform === 'youtube'));
+  const allIds = distinct(all);
 
   // 2. Content, latest observations and classifications, by id.
   const activityWindow = Object.entries(activityRange).map(([operator, value]) => ({ [operator]: ['$observedAt', value] }));
@@ -381,7 +405,7 @@ async function readStudioBatched(plan) {
   const datedInstagram = (row) => row.platform === 'instagram' && isDate(row.content.publishedAt);
 
   let days = [];
-  if (calendar) {
+  if (calendar && !perAccount) {
     const byDay = new Map();
     for (const row of activeRows) {
       if (row.platform !== 'instagram') continue;
@@ -416,44 +440,22 @@ async function readStudioBatched(plan) {
   const ordered = pageRows.slice().sort((left, right) => (Number(ranked(right)) - Number(ranked(left)))
     || (direction * compareValues(left.rank, right.rank))
     || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
-  const page = ordered.slice((query.page - 1) * query.pageSize, query.page * query.pageSize);
-  const accountIds = [...new Map(page.map((row) => [String(row.account._id), row.account._id])).values()];
-  const [pageContent, pageSnapshots, audiences] = page.length ? await Promise.all([
-    Content.find({ _id: { $in: page.map((row) => row._id) } }).select(PAGE_CONTENT_FIELDS).lean().maxTimeMS(maxTimeMS),
-    Snapshot.find({ _id: { $in: page.flatMap((row) => [row.snapshot._id, row.previous && row.previous._id].filter(Boolean)) } })
-      .select(SNAPSHOT_FIELDS).lean().maxTimeMS(maxTimeMS),
-    AccountSnapshot.aggregate([
-      { $match: { accountId: { $in: accountIds }, platform: 'instagram', observedAt: { $lte: query.observedAt } } },
-      { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
-      { $group: { _id: '$accountId', audience: { $first: { _id: '$_id', observedAt: '$observedAt', followerCount: '$followerCount', handle: '$handle' } } } },
-    ]).option(options),
-  ]) : [[], [], []];
-  const fullContent = new Map(pageContent.map((row) => [String(row._id), row]));
-  const fullSnapshots = new Map(pageSnapshots.map((row) => [String(row._id), row]));
-  const audienceByAccount = new Map(audiences.map((row) => [String(row._id), row.audience]));
-  const items = [];
-  for (const row of page) {
-    const content = fullContent.get(row.key);
-    const snapshot = fullSnapshots.get(String(row.snapshot._id));
-    if (!content || !snapshot) continue;
-    const previous = row.previous ? fullSnapshots.get(String(row.previous._id)) : undefined;
-    const audience = audienceByAccount.get(String(row.account._id));
-    items.push({
-      _id: row._id,
-      content,
-      snapshot,
-      ...(previous ? { previous } : {}),
-      classification: row.classification,
-      association: row.association,
-      account: row.account,
-      creator: row.creator,
-      platform: row.platform,
-      ...(row.firstCollected !== undefined ? { firstCollected: row.firstCollected } : {}),
-      updatedEligible: row.updatedEligible,
-      awaitingEligible: row.awaitingEligible,
-      ...(audience ? { audience } : {}),
-    });
+  const pageOf = (list) => list.slice((query.page - 1) * query.pageSize, query.page * query.pageSize);
+  if (perAccount) {
+    const byAccount = new Map();
+    for (const row of ordered) {
+      const accountKey = String(row.account._id);
+      if (!byAccount.has(accountKey)) byAccount.set(accountKey, []);
+      byAccount.get(accountKey).push(row);
+    }
+    const pages = [...byAccount.entries()].map(([accountKey, list]) => ({ accountKey, total: list.length, page: pageOf(list) }));
+    const items = await readPageItems(pages.flatMap((entry) => entry.page), query, maxTimeMS);
+    return new Map(pages.map(({ accountKey, total: count }) => [accountKey, {
+      pageTotal: total(count),
+      items: items.filter((item) => String(item.account._id) === accountKey),
+    }]));
   }
+  const items = await readPageItems(pageOf(ordered), query, maxTimeMS);
 
   const summaryRows = activeRows;
   return {

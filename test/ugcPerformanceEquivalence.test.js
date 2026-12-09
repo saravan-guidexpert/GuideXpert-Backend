@@ -122,6 +122,67 @@ describe('optimized analytics reads return what the previous queries returned', 
   });
 });
 
+describe('batched creator discovery returns what the per-account discovery returned', () => {
+  let mongo;
+  let library;
+  before(async () => {
+    mongo = await MongoMemoryServer.create();
+    await mongoose.connect(mongo.getUri(), { dbName: 'ugc_discovery_equivalence', monitorCommands: true });
+    library = await seedIrregularLibrary(mongoose.connection.db, { seed: 5, posts: 240 });
+  });
+  after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  function filterSets() {
+    const { now } = library;
+    const asha = String(library.creators.find((row) => row.displayName === 'Asha')._id);
+    const active = library.classifications.filter((row) => row.active);
+    const sample = active.find((row) => row.status === 'classified') || active[0];
+    const withSecondary = active.find((row) => row.secondaryGenres.length);
+    const range = { publishedFrom: new Date(now.getTime() - 30 * DAY).toISOString(), publishedTo: now.toISOString() };
+    return [
+      {}, { platform: 'instagram' }, { platform: 'youtube' }, { creatorId: asha }, { creatorId: 'not-an-id' },
+      { genre: sample.primaryGenre }, { genre: sample.primaryGenre, platform: 'youtube' }, { dominantGenre: sample.primaryGenre },
+      { secondaryGenre: withSecondary.secondaryGenres[0] },
+      ...['classified', 'pending', 'queued', 'failed', 'review_required', 'unclassified'].map((status) => ({ status })),
+      { evidenceLevel: sample.evidenceMode }, { topic: 'jee' }, { keyword: 'campus' }, { language: 'hi' }, { contentFormat: 'reel' },
+      { contentIntent: sample.contentIntent }, { detailedGenre: 'exam' }, range, { ...range, genre: sample.primaryGenre },
+      { officialCategory: 'Education' }, { officialCategory: 'Category unavailable' }, { keyword: 'jee', platform: 'youtube' },
+      { topic: 'coding' }, { contentFormat: 'video', platform: 'youtube' },
+      { followerMin: '1000' }, { followerMax: '50000' }, { engagementMin: '0.01' }, { coverageMin: '0.5' }, { freshnessHours: '48' },
+      { avgViewsMin: '100' }, { avgViewsMax: '100000' }, { postsPerDayMin: '0.1' },
+      { genre: sample.primaryGenre, topic: 'jee', followerMin: '10' },
+    ].map((filters) => ({ ...filters, now: now.toISOString() }));
+  }
+
+  test('every filter combination matches, with YouTube categorization off and on', async () => {
+    let listed = 0;
+    await withYouTubeCapability(async (label) => {
+      for (const filters of filterSets()) {
+        const actual = await intelligence.discoverInfluencers(filters);
+        assert.deepEqual(actual, await legacyIntelligence.discoverInfluencers(filters), `${label} ${JSON.stringify(filters)}`);
+        listed += actual.influencers.length;
+      }
+    });
+    assert.ok(listed > 100, `the fixture lists creators for most filters (${listed})`);
+  });
+
+  test('discovery needs a fixed number of database round trips, not about ten per account', async () => {
+    const run = async (read) => {
+      const counter = countCommands();
+      const result = await read({ now: library.now.toISOString() });
+      return { commands: counter.stop(), listed: result.influencers.length };
+    };
+    const batched = await run(intelligence.discoverInfluencers);
+    const previous = await run(legacyIntelligence.discoverInfluencers);
+    assert.equal(batched.listed, previous.listed);
+    assert.ok(batched.commands <= 30, `batched discovery used ${batched.commands} commands`);
+    assert.ok(previous.commands > 3 * batched.commands, `previous ${previous.commands} vs batched ${batched.commands}`);
+  });
+});
+
 describe('accuracy fixes found during the performance audit', () => {
   let mongo;
   let db;

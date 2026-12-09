@@ -57,10 +57,14 @@ function snapshotRead(cutoff, activityRange) {
 // Accounts and creators are few, so the eligible ones are read once and attached to each association from memory
 // instead of two $lookup stages per row. Falls back to the lookups when there are too many to embed.
 const MAX_RESOLVED_ACCOUNTS = 1500;
-async function resolveEligibleAccounts(input, query) {
+async function resolveEligibleAccounts(input, query, accountIds = null) {
   const filter = { status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } };
   for (const [key, field] of [['accountId', '_id'], ['creatorId', 'creatorId']]) {
     if (input[key]) filter[field] = new mongoose.Types.ObjectId(input[key]);
+  }
+  if (accountIds) {
+    filter._id = { $in: accountIds.map((id) => new mongoose.Types.ObjectId(String(id)))
+      .filter((id) => !input.accountId || String(id) === String(input.accountId)) };
   }
   if (query.platform) filter.platform = query.platform;
   const accounts = await Account.find(filter).select('creatorId platform handle').limit(MAX_RESOLVED_ACCOUNTS + 1).lean();
@@ -323,7 +327,8 @@ async function readStudioAggregate({ input, query, resolved, terms, retention, s
   return result;
 }
 
-async function readContentStudio(input, { terms = [] } = {}) {
+// Validates a studio request and resolves its eligible accounts: { ok: false, code, message } or { ok: true, plan }.
+async function planStudio(input, { terms = [], accountIds = null } = {}) {
   const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
   if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
   if (!normalized.ok) return normalized;
@@ -334,23 +339,25 @@ async function readContentStudio(input, { terms = [] } = {}) {
   if (!SORTS.includes(sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
     return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
   }
-  const resolved = await resolveEligibleAccounts(input, query);
+  const resolved = await resolveEligibleAccounts(input, query, accountIds);
   const relative = sort === 'growthViewsPercent';
   const from = input.calendarFrom || input.day;
   const to = input.calendarTo || input.day;
-  const activityRange = dateWindow(input.activityFrom, input.activityTo);
-  const plan = {
+  return { ok: true, plan: {
     input, query, resolved, terms, sort, relative,
     growthKey: relative ? 'views' : sort.startsWith('growth') ? sort.slice(6).toLowerCase() : null,
-    mode: input.mode || 'published', from, calendar: Boolean(from && to), dayBounds: bounds(from, to), activityRange,
+    mode: input.mode || 'published', from, calendar: Boolean(from && to), dayBounds: bounds(from, to),
+    activityRange: dateWindow(input.activityFrom, input.activityTo),
     retention: addCalendarDays(query.now, -STANDARD_RETENTION_DAYS),
     rules: { ACTIVITY, CLASSIFIABLE_FORMATS, UNCATEGORIZED }, maxTimeMS: STUDIO_MAX_TIME_MS,
-  };
-  const result = studioEngine(resolved) === 'batched' ? await readStudioBatched(plan) : await readStudioAggregate(plan);
-  const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
+  } };
+}
+
+// Studio cards for page rows, whichever engine produced them.
+function presentItems(rows, { query, activityRange }, thumbnails) {
   const inActivity = (date) => date instanceof Date && (!activityRange.$gte || date >= activityRange.$gte)
     && (!activityRange.$lte || date <= activityRange.$lte) && date <= query.observedAt;
-  const items = result.items.map((row) => {
+  return rows.map((row) => {
     const youtube = row.platform === 'youtube';
     return {
       ...contentCard({ ...row, thumbnail: thumbnails.get(String(row._id)) }),
@@ -367,6 +374,16 @@ async function readContentStudio(input, { terms = [] } = {}) {
       observations: youtube ? [] : [row.previous, row.snapshot].filter(Boolean),
     };
   });
+}
+
+async function readContentStudio(input, { terms = [] } = {}) {
+  const planned = await planStudio(input, { terms });
+  if (!planned.ok) return planned;
+  const { plan } = planned;
+  const { query, sort } = plan;
+  const result = studioEngine(plan.resolved) === 'batched' ? await readStudioBatched(plan) : await readStudioAggregate(plan);
+  const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
+  const items = presentItems(result.items, plan, thumbnails);
   const summary = result.summary[0] || {};
   const officialCategories = await readOfficialCategories({ creatorId: input.creatorId, accountId: input.accountId, now: query.now });
   return {
@@ -382,4 +399,21 @@ async function readContentStudio(input, { terms = [] } = {}) {
   };
 }
 
-module.exports = { readContentStudio, readOfficialCategories, studioEngine };
+// One studio page per account, each what readContentStudio({ ...input, accountId }) would list, from one batched read
+// instead of one studio read per account. { ok: false, ... } for an invalid request, else
+// { ok: true, pages: Map<accountId, { total, items }> }; accounts the studio does not list have no entry.
+async function readStudioPages(input, { terms = [], accountIds = [] } = {}) {
+  const planned = await planStudio(input, { terms, accountIds });
+  if (!planned.ok) return planned;
+  const { plan } = planned;
+  // accountIds bounds the resolved set far below MAX_RESOLVED_ACCOUNTS, so it always resolves.
+  if (!plan.resolved) throw new Error('Studio pages need a bounded account list.');
+  const pages = await readStudioBatched({ ...plan, perAccount: true });
+  const thumbnails = await loadThumbnails([...pages.values()].flatMap((page) => page.items.map((row) => row.content)), plan.query.now);
+  return { ok: true, pages: new Map([...pages.entries()].map(([accountId, page]) => [accountId, {
+    total: page.pageTotal[0]?.total || 0,
+    items: presentItems(page.items, plan, thumbnails),
+  }])) };
+}
+
+module.exports = { readContentStudio, readStudioPages, readOfficialCategories, studioEngine };
