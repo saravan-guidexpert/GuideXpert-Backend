@@ -40,6 +40,7 @@ const ID = String(new mongoose.Types.ObjectId());
 const ROUTES = [
   ['GET', '/status'],
   ['GET', '/compliance'],
+  ['GET', '/compliance/retention-impact'],
   ['GET', '/deletion-requests'],
   ['POST', '/deletion-requests'],
   ['POST', '/deletion-requests/request-key-1/process'],

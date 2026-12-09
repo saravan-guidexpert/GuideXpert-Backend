@@ -5,6 +5,7 @@ const requireAdmin = require('../middleware/requireAdmin');
 const requireAdminSection = require('../middleware/requireAdminSection');
 const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
+const { requestContext, scalarQuery, wrapHandler } = require('../services/ugc/http/failure');
 const analytics = require('../services/ugc/analytics');
 const directory = require('../services/ugc/analytics/directory');
 const { readContentStudio } = require('../services/ugc/analytics/contentStudio');
@@ -26,20 +27,11 @@ const intelligence = require('../services/ugc/classification/intelligence');
 const { reviewClassification } = require('../services/ugc/classification/review');
 
 const router = express.Router();
+router.use(requestContext, scalarQuery);
 const gate = [requireUgcEnabled, requireAdmin, requireAdminSection('ugc', 'UGC Analytics access is required.')];
 const QUERY_KEYS = ['page', 'pageSize', 'sort', 'ownership', 'timezone', 'platform', 'format', 'publishedFrom', 'publishedTo', 'observedAt'];
 
-function sendError(res, err) {
-  if (err instanceof UgcError) {
-    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
-  }
-  console.error('[ugc] analytics request failed');
-  return res.status(500).json({
-    success: false,
-    code: 'ugc_error',
-    message: 'The request could not be completed.',
-  });
-}
+const handle = wrapHandler('ugc-analytics');
 
 function statusFor(code) {
   if (code === 'unauthorized_subject' || code === 'operational_permission_required' || code === 'budget_blocked' || code === 'live_comparison_disabled') return 403;
@@ -71,16 +63,6 @@ function readQuery(query, extra = []) {
     if (input.q.length > 80) throw new UgcError('invalid_request', 400, 'The analytics query is not valid.');
   }
   return input;
-}
-
-function handle(action) {
-  return async (req, res) => {
-    try {
-      await action(req, res);
-    } catch (err) {
-      sendError(res, err);
-    }
-  };
 }
 
 router.get('/comparisons', gate, handle(async (req, res) => {
