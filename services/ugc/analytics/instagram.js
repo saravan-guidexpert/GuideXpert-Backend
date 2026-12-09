@@ -29,7 +29,7 @@ function lookup(model, localField, foreignField, pipeline, as) {
 
 function accountPipeline(now) {
   return [
-    { $match: { platform: PLATFORM, status: 'active', 'verification.publicAccessibility': { $ne: 'restricted' } } },
+    { $match: { platform: PLATFORM, status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } } },
     lookup(Creator, 'creatorId', '_id', [{ $match: { status: 'active' } }, { $project: { displayName: 1 } }], 'creator'),
     { $unwind: '$creator' },
     lookup(AccountSnapshot, '_id', 'accountId', [

@@ -20,6 +20,7 @@ const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { addCalendarDays, STANDARD_RETENTION_DAYS, isExpired } = require('../policy/retention');
 const { readPipelineStatus } = require('./pipelineStatus');
 const { readYouTubeDiscovery, readYouTubeCategories } = require('./youtubeDiscovery');
+const { readDeletionBlockedContentIds } = require('../eligibility/deletionScope');
 
 function unavailable(reason) {
   return {
@@ -414,6 +415,11 @@ async function readGenreWorkspace(filters = {}) {
     { platform: { $ne: 'youtube' } },
     ...(caps.classification ? [{ platform: 'youtube', lastObservedAt: { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) } }] : []),
   ] }];
+  // Content that only belongs to accounts being deleted is not an operational record.
+  const blockedContent = await readDeletionBlockedContentIds();
+  if (blockedContent.length) {
+    contentQuery.$and.push({ _id: { $nin: blockedContent } });
+  }
   const content = await UgcContent.find(contentQuery)
     .sort({ publishedAt: -1, _id: -1 })
     .select('_id platform contentType contentTypeAvailability collectionSource publishedAt firstDiscoveredAt')
@@ -525,11 +531,13 @@ async function readClassificationQueue() {
   // Newest first, so posts queued most recently are never the ones cut off by the read limit.
   const now = new Date();
   const caps = await readYouTubeGenreCapabilities(process.env, now);
-  const scope = { platform: { $ne: 'youtube' } };
+  const blocked = await readDeletionBlockedContentIds();
+  const notDeleting = blocked.length ? { contentId: { $nin: blocked } } : {};
+  const scope = { platform: { $ne: 'youtube' }, ...notDeleting };
   const [instagram, youtube] = await Promise.all([
     UgcClassificationAttempt.find(scope).sort({ createdAt: -1, _id: -1 }).limit(QUEUE_READ_LIMIT).lean(),
     caps.classification ? UgcClassificationAttempt.aggregate([
-      { $match: { platform: 'youtube' } },
+      { $match: { platform: 'youtube', ...notDeleting } },
       { $lookup: { from: 'ugc_content', localField: 'contentId', foreignField: '_id', as: 'source' } },
       { $match: { 'source.lastObservedAt': { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) }, 'source.deletionLockRef': null } },
       { $sort: { createdAt: -1, _id: -1 } },
@@ -543,7 +551,7 @@ async function readClassificationQueue() {
   const awaitingQueue = await UgcContent.countDocuments({
     collectionSource: 'historical_backfill',
     platform: 'instagram',
-    _id: { $nin: attemptedContent },
+    _id: { $nin: [...attemptedContent, ...blocked] },
   });
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];

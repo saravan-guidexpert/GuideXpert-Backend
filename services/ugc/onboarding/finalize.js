@@ -394,6 +394,7 @@ async function reconcileIncompleteAutoOnboarding(options = {}) {
   const pendingAccounts = await UgcCreatorAccount.find({
     platform: 'instagram',
     status: 'active',
+    deletionStatus: null,
     identityStatus: 'verified',
     platformAccountId: { $type: 'string', $ne: '' },
     'autoOnboarding.enabled': true,

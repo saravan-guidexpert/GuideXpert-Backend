@@ -4,6 +4,7 @@ const UgcContent = require('../../../models/UgcContent');
 const UgcContentClassification = require('../../../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../../../models/UgcClassificationAttempt');
 const UgcMediaHandoff = require('../../../models/UgcMediaHandoff');
+const { readDeletionBlockedContentIds } = require('../eligibility/deletionScope');
 const { SUPPORTED_AUTOMATIC_TYPES } = require('./automaticEligibility');
 
 const FAILED_ATTEMPT_STATUSES = new Set(['failed', 'provider_failed', 'provider_unavailable', 'submission_unknown', 'budget_blocked']);
@@ -50,8 +51,9 @@ function categorizeContent({ content, classification, attempt, handoffReady }) {
 
 async function buildHistoricalInventory(options = {}) {
   const now = options.now || new Date();
+  const blocked = await readDeletionBlockedContentIds();
   const [contents, classifications, attempts, handoffs] = await Promise.all([
-    UgcContent.find({}).select('platform platformContentId contentType publishedAt ownerPlatformAccountId').lean(),
+    UgcContent.find(blocked.length ? { _id: { $nin: blocked } } : {}).select('platform platformContentId contentType publishedAt ownerPlatformAccountId').lean(),
     UgcContentClassification.find({ active: true }).select('contentId status reviewStatus locked evidenceMode modelCalled version').lean(),
     UgcClassificationAttempt.find({}).select('contentId status ambiguous submissionStarted modelCalled chargeState').lean(),
     UgcMediaHandoff.find({ status: 'ready', expiresAt: { $gt: now } }).select('platformContentId').lean(),
