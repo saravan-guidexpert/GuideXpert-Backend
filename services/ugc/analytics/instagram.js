@@ -16,12 +16,19 @@ const { growth, usable } = require('./metrics');
 const { emptyActivity } = require('./time');
 const { loadThumbnails } = require('../classification/reviewPreview');
 const { genreById, UNCLASSIFIED } = require('../classification/taxonomy');
+const { mapInChunks } = require('./chunks');
+const { compareValues } = require('./bsonOrder');
 
 const PLATFORM = 'instagram';
 const METRICS = { likes: 'likeCount', comments: 'commentCount', views: 'viewCount' };
 const DAY = 86400000;
 const HISTORY_LIMIT = 120;
 const TOP_SIZE = 6;
+const QUERY_MS = 20000;
+// The content fields the period summary reads, and the fuller set a leaderboard card shows.
+const SUMMARY_FIELDS = 'platformContentId publishedAt contentType contentTypeAvailability';
+const CARD_FIELDS = 'platform platformContentId ownerPlatformAccountId contentType contentTypeAvailability publishedAt title caption permalink '
+  + 'permalinkSource firstSourceExecutionId lastSourceExecutionId';
 
 function lookup(model, localField, foreignField, pipeline, as) {
   return { $lookup: { from: model.collection.name, localField, foreignField, pipeline, as } };
@@ -46,35 +53,55 @@ function accountPipeline(now) {
   ];
 }
 
-function postPipeline(ids, query) {
+// The posts of the scoped accounts, read as sets: their associations once, then content, the latest observation made
+// for one of these accounts and the active classification, by id in bounded parallel batches. (This replaced an
+// aggregation that joined every association row to its content, snapshots and classification with correlated
+// lookups, twice per request.) Each post is { _id, associations, content, snapshot?, classification? }.
+async function readPosts(accountIds, query) {
   const relationships = RELATIONSHIPS[query.ownership];
-  return [
-    { $match: {
-      accountId: { $in: ids }, platform: PLATFORM, firstObservedAt: { $lte: query.observedAt },
-      ...(relationships ? { relationship: { $in: relationships } } : {}),
-    } },
-    // The content collection uniquely indexes platform + platformContentId.
-    { $group: { _id: '$contentId', associations: { $push: { accountId: '$accountId', relationship: '$relationship' } } } },
-    lookup(Content, '_id', '_id', [{ $match: {
-      platform: PLATFORM,
-      $or: [{ publishedAt: null }, { publishedAt: { $lte: query.observedAt } }],
-    } }, { $project: {
-      platform: 1, platformContentId: 1, ownerPlatformAccountId: 1, contentType: 1,
-      contentTypeAvailability: 1, publishedAt: 1, title: 1, caption: 1, permalink: 1,
-      permalinkSource: 1, firstSourceExecutionId: 1, lastSourceExecutionId: 1,
-    } }], 'content'),
-    { $unwind: '$content' },
-    ...(query.format ? [{ $match: query.format === 'unknown'
-      ? { $or: [{ 'content.contentTypeAvailability': { $ne: 'present' } }, { 'content.contentType': null }] }
-      : { 'content.contentType': query.format, 'content.contentTypeAvailability': 'present' },
-    }] : []),
-    lookup(ContentSnapshot, '_id', 'contentId', [
-      { $match: { observedAt: { $lte: query.observedAt }, accountId: { $in: ids } } },
-      { $sort: { observedAt: -1, _id: -1 } }, { $limit: 1 },
-      { $project: { observedAt: 1, likeCount: 1, commentCount: 1, viewCount: 1 } },
-    ], 'snapshot'),
-    { $set: { snapshot: { $first: '$snapshot' } } },
-  ];
+  const links = accountIds.length ? await Association.find({
+    accountId: { $in: accountIds }, platform: PLATFORM, firstObservedAt: { $lte: query.observedAt },
+    ...(relationships ? { relationship: { $in: relationships } } : {}),
+  }).select({ _id: 0, contentId: 1, accountId: 1, relationship: 1 }).lean().maxTimeMS(QUERY_MS) : [];
+  const grouped = new Map();
+  for (const link of links) {
+    const key = String(link.contentId);
+    if (!grouped.has(key)) grouped.set(key, { _id: link.contentId, associations: [] });
+    grouped.get(key).associations.push(link.relationship === undefined
+      ? { accountId: link.accountId } : { accountId: link.accountId, relationship: link.relationship });
+  }
+  const ids = [...grouped.values()].map((post) => post._id);
+  const format = !query.format ? [] : [query.format === 'unknown'
+    ? { $or: [{ contentTypeAvailability: { $ne: 'present' } }, { contentType: null }] }
+    : { contentType: query.format, contentTypeAvailability: 'present' }];
+  const [content, snapshots, classifications] = await Promise.all([
+    mapInChunks(ids, (part) => Content.find({
+      _id: { $in: part }, platform: PLATFORM,
+      $and: [{ $or: [{ publishedAt: null }, { publishedAt: { $lte: query.observedAt } }] }, ...format],
+    }).select(SUMMARY_FIELDS).lean().maxTimeMS(QUERY_MS)),
+    mapInChunks(ids, (part) => ContentSnapshot.aggregate([
+      { $match: { contentId: { $in: part }, observedAt: { $lte: query.observedAt }, accountId: { $in: accountIds } } },
+      { $group: { _id: '$contentId', snapshot: { $top: {
+        sortBy: { observedAt: -1, _id: -1 },
+        output: { _id: '$_id', observedAt: '$observedAt', likeCount: '$likeCount', commentCount: '$commentCount', viewCount: '$viewCount' },
+      } } } },
+    ]).allowDiskUse(true).option({ maxTimeMS: QUERY_MS })),
+    mapInChunks(ids, (part) => Classification.find({
+      contentId: { $in: part }, active: true, platform: PLATFORM, createdAt: { $lte: query.observedAt },
+    }).select('contentId primaryGenre reviewRequired status reviewStatus').lean().maxTimeMS(QUERY_MS)),
+  ]);
+  const contentById = new Map(content.map((row) => [String(row._id), row]));
+  const snapshotById = new Map(snapshots.map((row) => [String(row._id), row.snapshot]));
+  const classificationById = new Map(classifications.map(({ contentId, ...row }) => [String(contentId), row]));
+  const posts = [];
+  for (const [key, post] of grouped) {
+    const row = contentById.get(key);
+    if (!row) continue;
+    const snapshot = snapshotById.get(key);
+    const classification = classificationById.get(key);
+    posts.push({ ...post, content: row, ...(snapshot ? { snapshot } : {}), ...(classification ? { classification } : {}) });
+  }
+  return posts;
 }
 
 function metricTotals() {
@@ -322,37 +349,46 @@ async function safeCursor(cursor, consume) {
   }
 }
 
-async function leaderboard(pipeline, accounts, query, page) {
+// The top posts of the period by the chosen metric, ranked in memory exactly as the previous $sort did; only the
+// requested page is read in full.
+async function leaderboard(posts, accounts, query, page) {
   const viewEngagement = query.sort === 'viewEngagement';
   const rankFields = viewEngagement ? Object.values(METRICS) : [METRICS[query.sort] || METRICS.likes];
-  const rankPath = (field) => 'snapshot.' + field + '.value';
-  const dates = {
-    ...(query.publishedFrom ? { $gte: query.publishedFrom } : {}),
-    ...(query.publishedTo ? { $lte: query.publishedTo } : {}),
-  };
-  const rows = await Association.aggregate([
-    ...pipeline,
-    { $match: {
-      ...Object.fromEntries(rankFields.flatMap((field) => [
-        ['snapshot.' + field + '.availability', { $in: ['present', 'zero'] }],
-        [rankPath(field), { $type: 'number', ...(viewEngagement && field === METRICS.views ? { $gt: 0 } : {}) }],
-      ])),
-      ...(Object.keys(dates).length ? { 'content.publishedAt': dates } : {}),
-    } },
-    { $set: { rankValue: viewEngagement
-      ? { $multiply: [100, { $divide: [{ $add: ['$snapshot.likeCount.value', '$snapshot.commentCount.value'] }, '$snapshot.viewCount.value'] }] }
-      : '$' + rankPath(rankFields[0]) } },
-    { $sort: { rankValue: -1, 'content.platformContentId': 1, _id: 1 } },
-    { $skip: (page - 1) * TOP_SIZE }, { $limit: TOP_SIZE },
-  ]).allowDiskUse(true).option({ maxTimeMS: 20000 });
+  const countable = (metric, positive) => Boolean(metric) && ['present', 'zero'].includes(metric.availability)
+    && typeof metric.value === 'number' && (!positive || metric.value > 0);
+  const dated = query.publishedFrom || query.publishedTo;
+  const ranked = [];
+  for (const post of posts) {
+    const { snapshot } = post;
+    if (!snapshot || !rankFields.every((field) => countable(snapshot[field], viewEngagement && field === METRICS.views))) continue;
+    const published = post.content.publishedAt;
+    if (dated && !(published instanceof Date && (!query.publishedFrom || published >= query.publishedFrom)
+      && (!query.publishedTo || published <= query.publishedTo))) continue;
+    ranked.push({
+      post,
+      rankValue: viewEngagement
+        ? 100 * ((snapshot.likeCount.value + snapshot.commentCount.value) / snapshot.viewCount.value)
+        : snapshot[rankFields[0]].value,
+    });
+  }
+  ranked.sort((left, right) => (right.rankValue - left.rankValue)
+    || compareValues(left.post.content.platformContentId, right.post.content.platformContentId)
+    || compareValues(left.post._id, right.post._id));
+  const selected = ranked.slice((page - 1) * TOP_SIZE, page * TOP_SIZE);
+  const full = selected.length
+    ? await Content.find({ _id: { $in: selected.map(({ post }) => post._id) } }).select(CARD_FIELDS).lean().maxTimeMS(QUERY_MS) : [];
+  const contentById = new Map(full.map((row) => [String(row._id), row]));
+  const rows = selected.filter(({ post }) => contentById.has(String(post._id))).map(({ post, rankValue }) => ({
+    _id: post._id, associations: post.associations, content: contentById.get(String(post._id)), snapshot: post.snapshot, rankValue,
+  }));
   const thumbnails = await loadThumbnails(rows.map(({ content }) => content), query.now);
   return rows.map((row) => {
-    const selected = [...row.associations].sort((a, b) =>
+    const chosen = [...row.associations].sort((a, b) =>
       Number(b.relationship === 'owned') - Number(a.relationship === 'owned')
       || String(a.accountId).localeCompare(String(b.accountId)))[0];
-    const account = accounts.get(String(selected.accountId));
+    const account = accounts.get(String(chosen.accountId));
     return {
-      ...contentCard({ ...row, association: selected, thumbnail: thumbnails.get(String(row._id)) }),
+      ...contentCard({ ...row, association: chosen, thumbnail: thumbnails.get(String(row._id)) }),
       rankValue: row.rankValue, accountId: account.id, creatorName: account.name, handle: account.handle,
     };
   });
@@ -426,25 +462,16 @@ async function readInstagram(input) {
   if (ids.size && scoped.length !== ids.size) return { ok: false, code: 'account_unavailable', message: 'An Instagram account in this scope is unavailable.' };
   const accounts = new Map(scoped.map((doc) => [String(doc._id), accountRow(doc)]));
   const accountIds = scoped.map((doc) => doc._id);
-  const pipeline = postPipeline(accountIds, query);
-  const posts = [
-    ...pipeline,
-    lookup(Classification, '_id', 'contentId', [
-      { $match: { active: true, platform: PLATFORM, createdAt: { $lte: query.observedAt } } },
-      { $limit: 1 }, { $project: { primaryGenre: 1, reviewRequired: 1, status: 1, reviewStatus: 1 } },
-    ], 'classification'),
-    { $set: { classification: { $first: '$classification' } } },
-  ];
-  const [, aggregate, top] = await Promise.all([
+  const [, posts] = await Promise.all([
     safeCursor(AccountSnapshot.find({
       accountId: { $in: accountIds }, platform: PLATFORM, observedAt: { $lte: query.observedAt },
-    }).select('accountId observedAt followerCount contentCount').sort({ accountId: 1, observedAt: 1, _id: -1 }).maxTimeMS(20000).lean().cursor(),
+    }).select('accountId observedAt followerCount contentCount').sort({ accountId: 1, observedAt: 1, _id: -1 }).maxTimeMS(QUERY_MS).lean().cursor(),
     async (cursor) => {
       for await (const snapshot of cursor) addAccountObservation(accounts.get(String(snapshot.accountId)), snapshot, query);
     }),
-    safeCursor(Association.aggregate(posts).allowDiskUse(true).option({ maxTimeMS: 20000 }).cursor(), (cursor) => summarizePosts(cursor, accounts, query)),
-    leaderboard(pipeline, accounts, query, topPage),
+    readPosts(accountIds, query),
   ]);
+  const [aggregate, top] = await Promise.all([summarizePosts(posts, accounts, query), leaderboard(posts, accounts, query, topPage)]);
   const rows = [...accounts.values()].map(finishAccount);
   const active = rows.filter((row) => row.published > 0);
   const followers = sumAccounts(rows, 'followers');
