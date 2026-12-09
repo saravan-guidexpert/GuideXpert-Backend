@@ -18,6 +18,8 @@ const CLASSIFIABLE_FORMATS = ['reel', 'video', 'carousel', 'image'];
 const UNCATEGORIZED = 'Category unavailable';
 const ACTIVITY = ['published', 'collected', 'updated', 'classified', 'awaiting'];
 const MODES = ACTIVITY.slice(0, 4);
+// Database time limit for the studio query. Configurable, bounded below the 60 s function limit.
+const STUDIO_MAX_TIME_MS = Math.min(45000, Math.max(5000, Number.parseInt(process.env.UGC_STUDIO_MAX_TIME_MS, 10) || 25000));
 const FIELDS = { likes: 'likeCount', views: 'viewCount', comments: 'commentCount' };
 const lookup = (model, localField, foreignField, as, pipeline) => ({
   $lookup: { from: model.collection.name, localField, foreignField, as, pipeline },
@@ -106,11 +108,13 @@ function makePipeline(input, query) {
   }
   if (query.format) matches.format = query.format;
   if (input.undated === 'true') matches['content.publishedAt'] = null;
-  const stages = [
-    { $match: { ...(query.platform ? { platform: query.platform } : {}), ...(ownership ? { relationship: { $in: ownership } } : {}) } },
-    lookup(Account, 'accountId', '_id', 'account', [{ $match: accountFilter }, { $project: { creatorId: 1, platform: 1, handle: 1 } }]),
+  // The two platforms read different data, so each gets its own path and they are combined with $unionWith.
+  // A $lookup runs once per row even when it finds nothing, so YouTube rows skip the Instagram-only snapshot
+  // aggregation (activity windows) and, unless approved genre classification is on, the classification lookup.
+  const association = (platform) => [
+    { $match: { platform, ...(ownership ? { relationship: { $in: ownership } } : {}) } },
+    lookup(Account, 'accountId', '_id', 'account', [{ $match: { ...accountFilter, platform } }, { $project: { creatorId: 1, platform: 1, handle: 1 } }]),
     { $unwind: '$account' },
-    { $match: { $expr: { $eq: ['$platform', '$account.platform'] } } },
     lookup(Creator, 'account.creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { displayName: 1 } }]),
     { $unwind: '$creator' },
     { $set: { preference: { $cond: [{ $eq: ['$relationship', 'owned'] }, 0, 1] } } },
@@ -119,6 +123,7 @@ function makePipeline(input, query) {
       platform: { $first: '$platform' }, account: { $first: '$account' }, creator: { $first: '$creator' },
       creators: { $addToSet: '$creator._id' }, handles: { $addToSet: '$account.handle' }, names: { $addToSet: '$creator.displayName' } } },
     lookup(Content, '_id', '_id', 'content', [{ $match: {
+      platform,
       ...(query.publishedFrom || query.publishedTo ? timestampMatch('publishedAt', bounds(query.publishedFrom, query.publishedTo)) : {}),
       $and: [
         { $or: [{ publishedAt: null }, { publishedAt: { $lte: query.observedAt } }] },
@@ -127,7 +132,9 @@ function makePipeline(input, query) {
     } }, { $project: { platform: 1, platformContentId: 1, title: 1, caption: 1, description: 1, permalink: 1, permalinkSource: 1,
       officialCategory: 1, nativeMetadata: 1, publishedAt: 1, durationSeconds: 1, contentType: 1, contentTypeAvailability: 1, createdAt: 1, lastSourceExecutionId: 1 } }]),
     { $unwind: '$content' },
-    { $match: { $expr: { $eq: ['$platform', '$content.platform'] } } },
+  ];
+  const instagramPath = [
+    ...association('instagram'),
     lookup(Snapshot, '_id', 'contentId', 'observations', snapshotRead(query.observedAt, activityRange)),
     lookup(Classification, '_id', 'contentId', 'classification', classification),
     { $unwind: '$observations' },
@@ -135,6 +142,28 @@ function makePipeline(input, query) {
       updatedAtStored: '$observations.updatedAtStored', firstMetricAt: '$observations.firstMetricAt',
       classification: { $ifNull: [{ $first: '$classification' }, null] },
       format: { $cond: [{ $eq: ['$content.contentTypeAvailability', 'present'] }, { $ifNull: ['$content.contentType', 'unknown'] }, 'unknown'] } } },
+  ];
+  const youtubePath = [
+    ...association('youtube'),
+    // Two latest observations by index. YouTube has no activity windows, so no per-video aggregation is needed.
+    lookup(Snapshot, '_id', 'contentId', 'observations', [
+      { $match: { observedAt: { $lte: query.observedAt } } },
+      { $sort: { observedAt: -1, _id: -1 } }, { $limit: 2 },
+      { $project: { observedAt: 1, likeCount: 1, commentCount: 1, viewCount: 1, playCount: 1 } },
+    ]),
+    ...(query.youtubeGenre ? [lookup(Classification, '_id', 'contentId', 'classification', classification)] : []),
+    { $match: { 'observations.0': { $exists: true } } },
+    { $set: { snapshot: { $first: '$observations' }, previous: { $arrayElemAt: ['$observations', 1] },
+      updatedAtStored: null, firstMetricAt: null,
+      classification: query.youtubeGenre ? { $ifNull: [{ $first: '$classification' }, null] } : null,
+      format: { $cond: [{ $eq: ['$content.contentTypeAvailability', 'present'] }, { $ifNull: ['$content.contentType', 'unknown'] }, 'unknown'] } } },
+    { $unset: 'observations' },
+  ];
+  const stages = [
+    ...(query.platform === 'youtube' ? youtubePath : [
+      ...instagramPath,
+      ...(query.platform === 'instagram' ? [] : [{ $unionWith: { coll: Association.collection.name, pipeline: youtubePath } }]),
+    ]),
     { $match: { 'snapshot.observedAt': { $exists: true }, $or: [{ platform: 'instagram' }, { 'snapshot.observedAt': { $gt: retention } }] } },
     { $match: matches },
   ];
@@ -266,7 +295,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
       ]),
       { $project: { content: 1, snapshot: 1, previous: 1, classification: 1, association: 1, account: 1, creator: 1, platform: 1, firstCollected: 1, updatedEligible: 1, awaitingEligible: 1, audience: { $first: '$audience' } } },
     ],
-  } }]).allowDiskUse(true).option({ maxTimeMS: 20000 });
+  } }]).allowDiskUse(true).option({ maxTimeMS: STUDIO_MAX_TIME_MS });
   const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
   const inActivity = (date) => date instanceof Date && (!activityRange.$gte || date >= activityRange.$gte)
     && (!activityRange.$lte || date <= activityRange.$lte) && date <= query.observedAt;
