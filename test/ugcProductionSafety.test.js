@@ -40,6 +40,7 @@ const ID = String(new mongoose.Types.ObjectId());
 const ROUTES = [
   ['GET', '/status'],
   ['GET', '/compliance'],
+  ['GET', '/compliance/retention-impact'],
   ['GET', '/deletion-requests'],
   ['POST', '/deletion-requests'],
   ['POST', '/deletion-requests/request-key-1/process'],
@@ -337,7 +338,7 @@ describe('UGC production safety', { concurrency: 1 }, () => {
     const vercel = JSON.parse(fs.readFileSync(path.join(root, 'vercel.json'), 'utf8'));
     const ugcCrons = (vercel.crons || []).filter((cron) => /ugc/i.test(cron.path));
     for (const cron of ugcCrons) {
-      assert.match(cron.path, /^\/api\/cron\/ugc-(schedule|dispatch)$/);
+      assert.match(cron.path, /^\/api\/cron\/ugc-(schedule|dispatch|youtube-genres)$/);
     }
     assert.equal(/UGC_/.test(JSON.stringify(vercel.env || {})), false);
     const { handleScheduleRequest, handleDispatchRequest } = require('../services/ugc/sync/scheduledHttp');
@@ -349,6 +350,8 @@ describe('UGC production safety', { concurrency: 1 }, () => {
       assert.equal(dispatch.body.code, 'dispatcher_not_activated');
       assert.equal(schedule.body.providerRequests, 0);
       assert.equal(dispatch.body.providerRequests, 0);
+      return require('../services/ugc/sync/scheduledHttp').handleYouTubeGenreRequest({ env: {} })
+        .then((genres) => assert.equal(genres.body.code, 'dispatcher_not_activated'));
     }).then(() => {
       const example = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
       const identity = {

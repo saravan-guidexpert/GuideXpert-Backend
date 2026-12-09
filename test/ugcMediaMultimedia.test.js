@@ -45,6 +45,7 @@ const { buildEvidence } = require('../services/ugc/classification/evidence');
 const { sanitizeClassification, validateClassification } = require('../services/ugc/classification/validate');
 const UgcContentClassification = require('../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
+const { seedEligibleContent } = require('./helpers/ugcEligibleContent');
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x00]);
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
@@ -411,6 +412,7 @@ describe('UGC multimedia preparation', () => {
     });
     assert.equal(reviewed.ok, true);
     assert.equal(reviewed.classification.primaryGenre, 'lifestyle');
+    await seedEligibleContent({ contentId: baseline.contentId, platformContentId: baseline.platformContentId });
     const duplicate = await enqueueClassification({
       contentId: baseline.contentId,
       platform: 'instagram',
@@ -491,13 +493,13 @@ describe('UGC multimedia preparation', () => {
         contentType: { value: 'reel', availability: 'present' },
         contentUrl: { value: 'https://www.instagram.com/reel/abc/', availability: 'present' },
         thumbnailUrl: {
-          value: 'https://scontent.cdninstagram.com/v/t51.jpg?oe=6B16CCDA&oh=1',
+          value: 'https://scontent.cdninstagram.com/v/t51.jpg?oe=7FFFFFFF&oh=1',
           availability: 'present',
           signedOrTemporary: 'appears_signed',
           expiry: '2030-01-01T00:00:00.000Z',
         },
         videoUrl: {
-          value: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
+          value: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
           availability: 'present',
           signedOrTemporary: 'appears_signed',
           expiry: '2030-01-01T00:00:00.000Z',
@@ -531,8 +533,8 @@ describe('UGC multimedia preparation', () => {
       url: 'https://www.instagram.com/reel/FUTURE1/',
       ownerId: '111',
       ownerUsername: 'example',
-      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
-      coverUrl: 'https://scontent.cdninstagram.com/v/t51.jpg?oe=6B16CCDA&oh=1',
+      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
+      coverUrl: 'https://scontent.cdninstagram.com/v/t51.jpg?oe=7FFFFFFF&oh=1',
       durationSec: 29.1,
       caption: 'Campus tip',
     }, 'instagram-data-api/instagram-scraper', new Date().toISOString(), { runId: 'handoff-run' }, {
@@ -573,8 +575,9 @@ describe('UGC multimedia preparation', () => {
       assert.equal(consumed.ok, true);
     }
     assert.equal(await peekMediaHandoff('instagram', 'future-reel-1'), null);
+    await seedEligibleContent({ contentId: new mongoose.Types.ObjectId('000000000000000000000001'), platformContentId: 'future-reel-2' });
     const pending = await noteIngestedContent({
-      _id: '000000000000000000000001',
+      _id: new mongoose.Types.ObjectId('000000000000000000000001'),
       platform: 'instagram',
       platformContentId: 'future-reel-2',
       contentType: 'reel',
@@ -583,12 +586,13 @@ describe('UGC multimedia preparation', () => {
     // Capture a fresh handoff then ensure eligibility waits instead of caption-only enqueue.
     await captureMediaHandoffFromRaw({
       id: 'future-reel-2',
-      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
+      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
     }, { platform: 'instagram', platformContentId: 'future-reel-2', contentType: 'reel' }, {
       lookup: async () => [{ address: '157.240.0.1' }],
     });
+    await seedEligibleContent({ contentId: new mongoose.Types.ObjectId('000000000000000000000002'), platformContentId: 'future-reel-2b' });
     const waiting = await noteIngestedContent({
-      _id: '000000000000000000000002',
+      _id: new mongoose.Types.ObjectId('000000000000000000000002'),
       platform: 'instagram',
       platformContentId: 'future-reel-2',
       contentType: 'reel',

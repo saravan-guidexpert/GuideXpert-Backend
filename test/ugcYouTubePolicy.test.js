@@ -28,7 +28,9 @@ const { processDeletionRequest, recordDeletionRequest } = require('../services/u
 const { assessLiveLock, replayPlan } = require('../services/ugc/policy/replay');
 const { proposeQuotaReconciliation } = require('../services/ugc/policy/quotaReconciliation');
 
-const LOCK = path.join(__dirname, '..', '.ugc-validation', 'youtube-operational-sync-6b1.json');
+// A synthetic, committed fixture: the tests no longer depend on an untracked live-validation artifact.
+const LOCK = path.join(__dirname, 'fixtures', 'youtube-operational-sync-lock.json');
+process.env.UGC_YOUTUBE_LOCK_FILE = LOCK;
 const RETRIEVED = '2026-12-02T15:25:25.639Z';
 
 function metric(availability, value = null) {

@@ -196,7 +196,8 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
       derivedAnalytics: true, useCases: ['content_categorization'],
     };
     await Settings.create({ key: 'global', youtubeApproval: approval });
-    const backfill = await runYouTubeClassification({ now: now(), provider: 'mock' });
+    // One at a time keeps this scenario exact; the default batch is bounded separately below.
+    const backfill = await runYouTubeClassification({ now: now(), provider: 'mock', limit: 1 });
     assert.equal(backfill.queued, 2);
     assert.equal(backfill.processed, 1);
     const classified = await Classification.findOne({ platform: 'youtube', active: true }).lean();
@@ -271,9 +272,19 @@ describe('YouTube operational synchronization preparation', { timeout: 180000, c
     assert.deepEqual(pages.slice(-2), [null, 'overlap-page']);
     assert.equal(await UgcContent.countDocuments({ ownerPlatformAccountId: channel }), 9);
     assert.equal(await Attempt.countDocuments({ platform: 'youtube', queueSource: 'new_post' }), 7);
+    // The dedicated run clears several queued videos in one invocation, once each.
+    const { handleYouTubeGenreRequest } = require('../services/ugc/sync/scheduledHttp');
+    const genreRun = () => handleYouTubeGenreRequest({
+      env: { ...capability, UGC_ENABLED: 'true', UGC_DISPATCHER_ENABLED: 'true', UGC_SCHEDULED_SIMULATION: 'fixture' }, now: due,
+    });
+    const first = (await genreRun()).body;
+    assert.equal(first.processed, 7, JSON.stringify(first));
+    assert.equal((await genreRun()).body.code, 'no_work');
+    assert.equal(await Classification.countDocuments({ platform: 'youtube', active: true }), 9);
     await Settings.updateOne({ key: 'global' }, { $set: { 'youtubeApproval.revokedAt': due } });
+    assert.equal((await genreRun()).body.code, 'youtube_categorization_unavailable');
     assert.equal((await runYouTubeClassification({ now: due, provider: 'mock' })).processed, 0);
-    assert.equal(await Classification.countDocuments({ platform: 'youtube' }), 2);
+    assert.equal(await Classification.countDocuments({ platform: 'youtube' }), 9);
     assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.classified, 0);
     assert.equal((await readCreatorGenrePortfolio(portfolioInput)).genrePortfolio.youtube.ai, undefined);
     const afterSync = await Account.findById(account.id).lean();

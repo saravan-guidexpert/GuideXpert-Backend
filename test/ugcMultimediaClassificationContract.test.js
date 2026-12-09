@@ -51,6 +51,7 @@ const {
 const { processSameInvocationMultimedia, buildSettlement, paidSubmissionOccurred } = require('../services/ugc/media/sameInvocation');
 const ledger = require('../services/ugc/classification/spendLedger');
 const SpendEntry = require('../models/UgcClassificationSpendEntry');
+const { seedEligibleContent, clearEligibleContent } = require('./helpers/ugcEligibleContent');
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x00, 0x00]);
 const MP4 = Buffer.concat([Buffer.alloc(4), Buffer.from('ftypisom'), Buffer.alloc(32)]);
@@ -508,6 +509,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     await Promise.all([
       UgcContentClassification.deleteMany({}),
       UgcClassificationAttempt.deleteMany({}),
+      clearEligibleContent(),
       UgcMultimediaAuthorization.deleteMany({}),
       SpendEntry.deleteMany({}),
     ]);
@@ -524,7 +526,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
   async function seedHandoff(platformContentId) {
     const captured = await captureMediaHandoffFromRaw({
       id: platformContentId,
-      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=6B16CCDA&oh=1',
+      videoUrl: 'https://scontent.cdninstagram.com/v/t50.mp4?oe=7FFFFFFF&oh=1',
       mediaUrlsExpireAt: '2031-01-01T00:00:00.000Z',
     }, { platform: 'instagram', platformContentId, contentType: 'reel' }, {
       env: ENV,
@@ -615,6 +617,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
 
   async function run({ caption = 'Besties beyond the office', openai, transcription, platformContentId = REEL_ID, seed = true }) {
     const contentId = new mongoose.Types.ObjectId();
+    await seedEligibleContent({ contentId, platformContentId });
     if (seed) await seedHandoff(platformContentId);
     const before = jobDirectories().length;
     const result = await processSameInvocationMultimedia({
@@ -914,6 +917,7 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     process.env.UGC_MULTIMEDIA_MAX_USD = '0.0015';
     try {
       const contentId = new mongoose.Types.ObjectId();
+      await seedEligibleContent({ contentId, platformContentId: REEL_ID });
       await seedHandoff(REEL_ID);
       const jobsBefore = jobDirectories().length;
       const result = await processSameInvocationMultimedia({
@@ -940,7 +944,10 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
 
   test('Vercel execution keeps all temporary media under the OS temp directory and removes it', async () => {
     const savedVercel = process.env.VERCEL;
+    const savedVercelEnv = process.env.VERCEL_ENV;
     process.env.VERCEL = '1';
+    // Hosted side effects are only allowed on a production deployment, so simulate one precisely.
+    process.env.VERCEL_ENV = 'production';
     try {
       assert.equal(managedRoot().startsWith(require('os').tmpdir()), true);
       const outcome = await run({ openai: (request) => modelReply(request) });
@@ -951,6 +958,8 @@ describe('same-invocation multimedia pipeline (mocked providers, Vercel-compatib
     } finally {
       if (savedVercel === undefined) delete process.env.VERCEL;
       else process.env.VERCEL = savedVercel;
+      if (savedVercelEnv === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = savedVercelEnv;
     }
   });
 });

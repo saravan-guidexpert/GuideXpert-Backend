@@ -7,7 +7,9 @@ const POLICY_VERSION = 'youtube-developer-policies-2026-11-06';
 const DERIVED_POLICY_VERSION = 'youtube-derived-metrics-2026-09-14';
 const PROJECT_ID = 'guidexpert-ugc';
 const API_CLIENT = 'GuideXpert UGC Analytics';
-const LOCK_PATH = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+// The recorded live-validation lock. A test (or an operator) may point this at another file.
+const LOCK_FILE_DEFAULT = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+const lockPath = () => process.env.UGC_YOUTUBE_LOCK_FILE || LOCK_FILE_DEFAULT;
 const APPROVED_USE_CASES = new Set([
   'custom_channel_scores_and_ratios',
   'content_categorization',
@@ -96,7 +98,7 @@ function rejectClientCapabilityChange() {
 
 function readExecutionLock() {
   try {
-    const lock = JSON.parse(fs.readFileSync(LOCK_PATH, 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(lockPath(), 'utf8'));
     return {
       status: lock && lock.status ? lock.status : null,
       attemptId: lock && lock.attemptId ? lock.attemptId : null,

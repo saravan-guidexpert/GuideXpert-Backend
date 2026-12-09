@@ -5,6 +5,7 @@ const requireAdmin = require('../middleware/requireAdmin');
 const requireAdminSection = require('../middleware/requireAdminSection');
 const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
+const { requestContext, scalarQuery, wrapHandler } = require('../services/ugc/http/failure');
 const { readOperationsOverview, readSynchronizationHistory, readProviderReadiness } = require('../services/ugc/operations/readiness');
 const { isPreviewToken } = require('../services/ugc/operations/localActivation');
 const { executionActivation } = require('../services/ugc/operations/productionActivation');
@@ -48,25 +49,10 @@ function buildOperationsRouter(options = {}) {
   const env = options.env || process.env;
   const readPreflight = options.readPreflight || readServerPreflight;
   const router = express.Router();
+  router.use(requestContext, scalarQuery);
   const gate = [requireUgcEnabled, requireAdmin, requireAdminSection('ugc', 'UGC Analytics access is required.')];
 
-  function sendError(res, err) {
-    if (err instanceof UgcError) {
-      return res.status(err.status).json({ success: false, code: err.code, message: err.message });
-    }
-    console.error('[ugc] operations request failed');
-    return res.status(500).json({ success: false, code: 'ugc_error', message: 'The request could not be completed.' });
-  }
-
-  function handle(action) {
-    return async (req, res) => {
-      try {
-        await action(req, res);
-      } catch (err) {
-        sendError(res, err);
-      }
-    };
-  }
+  const handle = wrapHandler('ugc-operations');
 
   function sendRead(res, result) {
     const body = { ...result };

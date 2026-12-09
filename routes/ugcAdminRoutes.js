@@ -7,6 +7,7 @@ const requireAdminSection = require('../middleware/requireAdminSection');
 const { buildStatus } = require('../services/ugc/flags');
 const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
+const { requestContext, scalarQuery, wrapHandler } = require('../services/ugc/http/failure');
 const creators = require('../services/ugc/creatorService');
 const analyticsRoutes = require('./ugcAnalyticsRoutes');
 const operationsRoutes = require('./ugcOperationsRoutes');
@@ -14,30 +15,11 @@ const onboardingRoutes = require('./ugcOnboardingRoutes');
 const performance = require('../services/ugc/analytics/performanceRead');
 
 const router = express.Router();
+router.use(requestContext, scalarQuery);
 const sectionGate = requireAdminSection('ugc', 'UGC Analytics access is required.');
 const creatorGate = [requireUgcEnabled, requireAdmin, sectionGate];
 
-function sendError(res, err) {
-  if (err instanceof UgcError) {
-    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
-  }
-  console.error('[ugc] request failed');
-  return res.status(500).json({
-    success: false,
-    code: 'ugc_error',
-    message: 'The request could not be completed.',
-  });
-}
-
-function handle(action) {
-  return async (req, res) => {
-    try {
-      await action(req, res);
-    } catch (err) {
-      sendError(res, err);
-    }
-  };
-}
+const handle = wrapHandler('ugc-admin');
 
 function adminId(req) {
   return req.admin._id;

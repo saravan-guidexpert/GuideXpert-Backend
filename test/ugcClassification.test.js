@@ -9,6 +9,10 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 require('../config/mongooseSafety');
 const UgcContentClassification = require('../models/UgcContentClassification');
 const UgcClassificationAttempt = require('../models/UgcClassificationAttempt');
+const UgcCreator = require('../models/UgcCreator');
+const UgcCreatorAccount = require('../models/UgcCreatorAccount');
+const UgcContent = require('../models/UgcContent');
+const UgcContentAssociation = require('../models/UgcContentAssociation');
 const {
   assertTaxonomy,
   applyPrecedence,
@@ -42,6 +46,25 @@ function identity() {
   };
 }
 
+// Classification work is only accepted for content that has an active account under an active creator, so the
+// content under test is stored with one. Raw inserts keep the fixture independent of unrelated schema fields.
+async function eligibleIdentity() {
+  const content = identity();
+  const now = new Date();
+  const creatorId = new mongoose.Types.ObjectId();
+  const accountId = new mongoose.Types.ObjectId();
+  await UgcCreator.collection.insertOne({ _id: creatorId, displayName: 'Fixture creator', status: 'active', createdAt: now, updatedAt: now });
+  await UgcCreatorAccount.collection.insertOne({
+    _id: accountId, creatorId, platform: content.platform, status: 'active', deletionStatus: null,
+    normalizedAccountKey: String(accountId), handle: 'fixture', verification: {}, createdAt: now, updatedAt: now,
+  });
+  await UgcContent.collection.insertOne({ _id: content.contentId, platform: content.platform, platformContentId: content.platformContentId, createdAt: now });
+  await UgcContentAssociation.collection.insertOne({
+    _id: new mongoose.Types.ObjectId(), contentId: content.contentId, accountId, creatorId, platform: content.platform,
+  });
+  return content;
+}
+
 describe('UGC genre classification foundation', { timeout: 180000, concurrency: 1 }, () => {
   let mongo;
 
@@ -59,6 +82,10 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
     await Promise.all([
       UgcContentClassification.deleteMany({}),
       UgcClassificationAttempt.deleteMany({}),
+      UgcCreator.collection.deleteMany({}),
+      UgcCreatorAccount.collection.deleteMany({}),
+      UgcContent.collection.deleteMany({}),
+      UgcContentAssociation.collection.deleteMany({}),
     ]);
   });
 
@@ -140,7 +167,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
   });
 
   test('classification is idempotent, versioned, and does not replace a human correction', async () => {
-    const content = identity();
+    const content = await eligibleIdentity();
     const first = buildEvidence({ ...content, caption: 'Python tutorial for beginners' });
     const queued = await enqueueClassification(content, first.evidence);
     assert.equal(queued.attempt.status, 'pending');
@@ -179,7 +206,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
 
   test('review can approve, reject, or mark evidence insufficient without dropping the model output', async () => {
     async function classified(caption) {
-      const content = identity();
+      const content = await eligibleIdentity();
       const evidence = buildEvidence({ ...content, caption }).evidence;
       await enqueueClassification(content, evidence);
       await processAttempt(await claimAttempt({ owner: 'review' }), evidence);
@@ -204,7 +231,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
   });
 
   test('claims, stale workers, expired leases, and ambiguous submissions do not repeat work', async () => {
-    const content = identity();
+    const content = await eligibleIdentity();
     const evidence = buildEvidence({ ...content, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(content, evidence);
     const [first, second] = await Promise.all([claimAttempt({ owner: 'a' }), claimAttempt({ owner: 'b' })]);
@@ -227,7 +254,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
     assert.equal(ambiguous[0].ambiguous, true);
     assert.equal(await claimAttempt({ owner: 'd' }), null);
 
-    const other = identity();
+    const other = await eligibleIdentity();
     const otherEvidence = buildEvidence({ ...other, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(other, otherEvidence);
     const running = await claimAttempt({ owner: 'e' });
@@ -248,7 +275,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
   });
 
   test('invalid model output is bounded and insufficient evidence is unclassified', async () => {
-    const empty = identity();
+    const empty = await eligibleIdentity();
     const noEvidence = buildEvidence({ ...empty });
     const withheld = await enqueueClassification(empty, noEvidence.evidence);
     assert.equal(withheld.attempt.status, 'insufficient_evidence');
@@ -256,7 +283,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
     assert.equal(withheld.classification.modelConfidence, null);
     assert.equal(withheld.classification.confidenceMeaning, 'model_reported_uncalibrated');
 
-    const content = identity();
+    const content = await eligibleIdentity();
     const evidence = buildEvidence({ ...content, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(content, evidence);
     const attempt = await claimAttempt({ owner: 'invalid' });
@@ -270,7 +297,7 @@ describe('UGC genre classification foundation', { timeout: 180000, concurrency: 
   });
 
   test('a caption or model change does not classify the same content again', async () => {
-    const content = identity();
+    const content = await eligibleIdentity();
     const first = buildEvidence({ ...content, caption: 'Python tutorial' }).evidence;
     await enqueueClassification(content, first);
     await processAttempt(await claimAttempt({ owner: 'v1' }), first);

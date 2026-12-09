@@ -29,7 +29,7 @@ function lookup(model, localField, foreignField, pipeline, as) {
 
 function accountPipeline(now) {
   return [
-    { $match: { platform: PLATFORM, status: 'active', 'verification.publicAccessibility': { $ne: 'restricted' } } },
+    { $match: { platform: PLATFORM, status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } } },
     lookup(Creator, 'creatorId', '_id', [{ $match: { status: 'active' } }, { $project: { displayName: 1 } }], 'creator'),
     { $unwind: '$creator' },
     lookup(AccountSnapshot, '_id', 'accountId', [
@@ -396,7 +396,7 @@ async function listInstagramAccounts(input) {
   if (!normalized.ok) return normalized;
   const { page, now } = normalized.query;
   const pageSize = 20;
-  const search = input.q?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const search = typeof input.q === 'string' ? input.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : undefined;
   const [result] = await Account.aggregate([
     ...accountPipeline(now),
     ...(search ? [{ $match: { $or: [{ 'creator.displayName': { $regex: search, $options: 'i' } }, { handle: { $regex: search, $options: 'i' } }] } }] : []),
@@ -410,7 +410,7 @@ async function readInstagram(input) {
   if (!normalized.ok) return normalized;
   const { query } = normalized;
   query.sort = input.sort || query.sort;
-  const requested = [...new Set((input.accountIds || '').split(',').filter(Boolean).map((id) => id.toLowerCase()))];
+  const requested = [...new Set((typeof input.accountIds === 'string' ? input.accountIds : '').split(',').filter(Boolean).map((id) => id.toLowerCase()))];
   const topPage = Number(input.topPage || 1);
   if (requested.length > 100 || requested.some((id) => !mongoose.isObjectIdOrHexString(id))
     || !Number.isSafeInteger(topPage) || topPage < 1 || topPage > 100000

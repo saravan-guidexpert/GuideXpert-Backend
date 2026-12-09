@@ -9,12 +9,14 @@ const { publicPolicy, resolveCapabilities } = require('./capabilities');
 const { isExpired } = require('./retention');
 const { inventory } = require('./retentionService');
 
-const LOCK_PATH = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+// The recorded live-validation lock. A test (or an operator) may point this at another file.
+const LOCK_FILE_DEFAULT = path.join(__dirname, '../../../.ugc-validation/youtube-operational-sync-6b1.json');
+const lockPath = () => process.env.UGC_YOUTUBE_LOCK_FILE || LOCK_FILE_DEFAULT;
 const OVERDUE_MS = 6 * 60 * 60 * 1000;
 
 function externalCopyStatus() {
   try {
-    const lock = JSON.parse(fs.readFileSync(LOCK_PATH, 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(lockPath(), 'utf8'));
     if (lock && lock.observation) return 'pending_owner_redaction';
     return 'not_recorded';
   } catch {

@@ -578,7 +578,12 @@ async function compareSubjects(input = {}) {
   ]);
   const creatorById = new Map(creators.map((row) => [String(row._id), row]));
   const accountById = new Map(accounts.map((row) => [String(row._id), row]));
-  const allowed = Array.isArray(input.allowedCreatorIds) ? new Set(input.allowedCreatorIds.map(String)) : null;
+  // Preferred: validate the few requested creators directly. The legacy id list is still honoured when supplied.
+  let allowed = Array.isArray(input.allowedCreatorIds) ? new Set(input.allowedCreatorIds.map(String)) : null;
+  if (typeof input.authorizeCreators === 'function') {
+    const requested = [...creatorIds, ...accounts.map((row) => String(row.creatorId))];
+    allowed = await input.authorizeCreators(requested);
+  }
   for (const subject of normalized) {
     if (subject.type === 'creator') {
       const creator = creatorById.get(subject.id);

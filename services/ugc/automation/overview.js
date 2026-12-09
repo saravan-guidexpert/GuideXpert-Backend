@@ -10,6 +10,7 @@ const UgcDispatchStatus = require('../../../models/UgcDispatchStatus');
 const { ACTIVE_STATUSES } = require('../historical/constants');
 const { WINDOWS, activeWindow, nextWindowOpen } = require('../sync/cadence');
 const settings = require('./settings');
+const { readDeletionBlockedContentIds } = require('../eligibility/deletionScope');
 const { readClassificationStatus } = require('../operations/classificationStatus');
 const { describeBinaries } = require('../media/binaries');
 
@@ -107,7 +108,12 @@ async function accountsSection(policies) {
 }
 
 async function queueSection(now) {
-  const queuedMatch = { status: { $in: ['awaiting_evidence', 'budget_blocked'] }, failureReason: QUEUED_FAILURE_REASON };
+  const blocked = await readDeletionBlockedContentIds();
+  const queuedMatch = {
+    status: { $in: ['awaiting_evidence', 'budget_blocked'] },
+    failureReason: QUEUED_FAILURE_REASON,
+    ...(blocked.length ? { contentId: { $nin: blocked } } : {}),
+  };
   const [byStatus, bySource, next, rateLimited, failureCodes, dispatchRows] = await Promise.all([
     UgcClassificationAttempt.aggregate([{ $match: queuedMatch }, { $group: { _id: null, count: { $sum: 1 } } }]),
     UgcClassificationAttempt.aggregate([{ $match: queuedMatch }, { $group: { _id: '$queueSource', count: { $sum: 1 } } }]),

@@ -20,6 +20,7 @@ const { readYouTubeGenreCapabilities } = require('../policy/capabilities');
 const { addCalendarDays, STANDARD_RETENTION_DAYS, isExpired } = require('../policy/retention');
 const { readPipelineStatus } = require('./pipelineStatus');
 const { readYouTubeDiscovery, readYouTubeCategories } = require('./youtubeDiscovery');
+const { readDeletionBlockedContentIds } = require('../eligibility/deletionScope');
 
 function unavailable(reason) {
   return {
@@ -371,6 +372,9 @@ function validDateValue(value) {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+const WORKSPACE_SCAN_LIMIT = Math.min(100000, Math.max(1000, Number.parseInt(process.env.UGC_GENRE_WORKSPACE_SCAN_LIMIT, 10) || 20000));
+const WORKSPACE_MAX_TIME_MS = 8000;
+
 async function readGenreWorkspace(filters = {}) {
   const contentQuery = {};
   if (filters.platform === 'instagram' || filters.platform === 'youtube') contentQuery.platform = filters.platform;
@@ -414,14 +418,25 @@ async function readGenreWorkspace(filters = {}) {
     { platform: { $ne: 'youtube' } },
     ...(caps.classification ? [{ platform: 'youtube', lastObservedAt: { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) } }] : []),
   ] }];
-  const content = await UgcContent.find(contentQuery)
+  // Content that only belongs to accounts being deleted is not an operational record.
+  const blockedContent = await readDeletionBlockedContentIds();
+  if (blockedContent.length) {
+    contentQuery.$and.push({ _id: { $nin: blockedContent } });
+  }
+  // Bounded: the newest WORKSPACE_SCAN_LIMIT posts are scanned, under a time limit. A larger library reports
+  // `scan.truncated` so counts are never silently presented as complete. Narrow with filters to see older posts.
+  const scanned = await UgcContent.find(contentQuery)
     .sort({ publishedAt: -1, _id: -1 })
+    .limit(WORKSPACE_SCAN_LIMIT + 1)
+    .maxTimeMS(WORKSPACE_MAX_TIME_MS)
     .select('_id platform contentType contentTypeAvailability collectionSource publishedAt firstDiscoveredAt')
     .lean();
+  const scanTruncated = scanned.length > WORKSPACE_SCAN_LIMIT;
+  const content = scanTruncated ? scanned.slice(0, WORKSPACE_SCAN_LIMIT) : scanned;
   let ids = content.map((row) => row._id);
   const contentMetaById = new Map(content.map((row) => [String(row._id), row]));
   const associations = ids.length
-    ? await UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId accountId creatorId publishedAt').lean()
+    ? await UgcContentAssociation.find({ contentId: { $in: ids } }).maxTimeMS(WORKSPACE_MAX_TIME_MS).select('contentId accountId creatorId publishedAt').lean()
     : [];
   const dated = new Map(content.map((row) => [String(row._id), row.publishedAt]));
   ids = ids.filter((id) => withinRange(dated.get(String(id)), filters.publishedFrom, filters.publishedTo));
@@ -467,7 +482,8 @@ async function readGenreWorkspace(filters = {}) {
     null,
     filteredContentRows,
   );
-  const creatorIds = [...new Set(ids.flatMap((id) => associations.filter((row) => String(row.contentId) === String(id)).map((row) => String(row.creatorId))))];
+  const inScope = new Set(ids.map(String));
+  const creatorIds = [...new Set(associations.filter((row) => inScope.has(String(row.contentId))).map((row) => String(row.creatorId)))];
   const creators = creatorIds.length ? await UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName').lean() : [];
   const creatorName = new Map(creators.map((row) => [String(row._id), row.displayName]));
   const previewIds = ids.slice(0, 25);
@@ -480,6 +496,7 @@ async function readGenreWorkspace(filters = {}) {
     ok: true,
     ...coverage,
     eligible,
+    scan: { limit: WORKSPACE_SCAN_LIMIT, scanned: content.length, truncated: scanTruncated },
     taxonomy: taxonomyList(),
     filters: {
       platform: filters.platform || null,
@@ -525,11 +542,13 @@ async function readClassificationQueue() {
   // Newest first, so posts queued most recently are never the ones cut off by the read limit.
   const now = new Date();
   const caps = await readYouTubeGenreCapabilities(process.env, now);
-  const scope = { platform: { $ne: 'youtube' } };
+  const blocked = await readDeletionBlockedContentIds();
+  const notDeleting = blocked.length ? { contentId: { $nin: blocked } } : {};
+  const scope = { platform: { $ne: 'youtube' }, ...notDeleting };
   const [instagram, youtube] = await Promise.all([
     UgcClassificationAttempt.find(scope).sort({ createdAt: -1, _id: -1 }).limit(QUEUE_READ_LIMIT).lean(),
     caps.classification ? UgcClassificationAttempt.aggregate([
-      { $match: { platform: 'youtube' } },
+      { $match: { platform: 'youtube', ...notDeleting } },
       { $lookup: { from: 'ugc_content', localField: 'contentId', foreignField: '_id', as: 'source' } },
       { $match: { 'source.lastObservedAt': { $gt: addCalendarDays(now, -STANDARD_RETENTION_DAYS) }, 'source.deletionLockRef': null } },
       { $sort: { createdAt: -1, _id: -1 } },
@@ -539,12 +558,13 @@ async function readClassificationQueue() {
   const attempts = [...instagram, ...(youtube[0]?.items || [])].sort((a, b) => b.createdAt - a.createdAt).slice(0, QUEUE_READ_LIMIT);
   const totalAttempts = await UgcClassificationAttempt.countDocuments(scope) + (youtube[0]?.total[0]?.count || 0);
   // Stored historical Instagram posts that do not have an attempt yet. The dispatcher queues them in bounded batches.
-  const attemptedContent = await UgcClassificationAttempt.distinct('contentId');
-  const awaitingQueue = await UgcContent.countDocuments({
-    collectionSource: 'historical_backfill',
-    platform: 'instagram',
-    _id: { $nin: attemptedContent },
-  });
+  const awaitingRow = await UgcContent.aggregate([
+    { $match: { collectionSource: 'historical_backfill', platform: 'instagram', ...(blocked.length ? { _id: { $nin: blocked } } : {}) } },
+    { $lookup: { from: 'ugc_classification_attempts', localField: '_id', foreignField: 'contentId', as: 'attempt', pipeline: [{ $limit: 1 }, { $project: { _id: 1 } }] } },
+    { $match: { attempt: { $size: 0 } } },
+    { $count: 'count' },
+  ]).option({ maxTimeMS: 8000 });
+  const awaitingQueue = (awaitingRow[0] && awaitingRow[0].count) || 0;
   const ids = attempts.map((row) => row.contentId);
   const rows = ids.length ? await UgcContentClassification.find({ contentId: { $in: ids }, active: true }).lean() : [];
   const content = ids.length ? await UgcContent.find({ _id: { $in: ids } }).select('caption platformContentId permalink contentType contentTypeAvailability publishedAt publishedAtAvailability durationSeconds lastSourceExecutionId').lean() : [];
@@ -708,6 +728,8 @@ function classificationMatchesDiscovery(row, filters, reasons) {
   return matched;
 }
 
+const YOUTUBE_AI_FILTERS = ['genre', 'status', 'evidenceLevel', 'language', 'contentIntent', 'detailedGenre', 'dominantGenre', 'secondaryGenre'];
+
 async function discoverInfluencers(filters = {}) {
   const accountQuery = { status: 'active', deletionStatus: null };
   if (filters.platform === 'instagram' || filters.platform === 'youtube') accountQuery.platform = filters.platform;
@@ -749,8 +771,12 @@ async function discoverInfluencers(filters = {}) {
   const results = [];
   for (const account of accounts) {
     if (!activeCreators.has(String(account.creatorId))) continue;
-    // YouTube lists stored videos only. Creator fit and averages stay outside the portfolio approval.
-    if (account.platform === 'youtube') {
+    // YouTube: official categories and text are answered from stored videos. AI genre, status, evidence, language,
+    // intent and subgenre filters are answered from the AI classifications, exactly as for Instagram, and only
+    // while the recorded YouTube approval allows categorization. Official categories never stand in for AI genres.
+    const youtubeAiPath = account.platform === 'youtube' && YOUTUBE_AI_FILTERS.some((key) => filters[key]);
+    if (youtubeAiPath && !(await readYouTubeGenreCapabilities(process.env, now)).classification) continue;
+    if (account.platform === 'youtube' && !youtubeAiPath) {
       const videos = await readYouTubeDiscovery(filters, { accountId: account._id });
       if (videos.total) {
         results.push({
@@ -766,18 +792,27 @@ async function discoverInfluencers(filters = {}) {
       }
       continue;
     }
-    if (filters.officialCategory) continue;
+    if (filters.officialCategory && account.platform !== 'youtube') continue;
     const follower = await UgcAccountMetricSnapshot.findOne({ accountId: account._id }).sort({ observedAt: -1 }).select('observedAt followerCount subscriberCount').lean();
     const audience = account.platform === 'youtube' ? follower && follower.subscriberCount : follower && follower.followerCount;
     const associations = await UgcContentAssociation.find({ accountId: account._id }).select('contentId publishedAt').lean();
     let contentIds = associations.map((row) => row.contentId);
     const contentDocs = contentIds.length
-      ? await UgcContent.find({ _id: { $in: contentIds } }).select('_id platform contentType collectionSource publishedAt').lean()
+      ? await UgcContent.find({ _id: { $in: contentIds } }).select('_id platform contentType collectionSource publishedAt officialCategory').lean()
       : [];
     const accountContentById = new Map(contentDocs.map((row) => [String(row._id), row]));
     const published = contentDocs.filter((row) => row.publishedAt != null);
     if (filters.publishedFrom || filters.publishedTo) {
       contentIds = contentIds.filter((id) => withinRange(accountContentById.get(String(id))?.publishedAt, filters.publishedFrom, filters.publishedTo));
+    }
+    if (filters.officialCategory && account.platform === 'youtube') {
+      // Supplementary metadata narrows the set; the genre below still comes from the AI classification.
+      const wanted = String(filters.officialCategory);
+      contentIds = contentIds.filter((id) => {
+        const category = accountContentById.get(String(id))?.officialCategory;
+        const label = category && category.source === 'youtube' && typeof category.label === 'string' ? category.label : '';
+        return wanted === 'Category unavailable' ? label === '' : label === wanted;
+      });
     }
     const [allClassifications, allAttempts] = contentIds.length
       ? await Promise.all([

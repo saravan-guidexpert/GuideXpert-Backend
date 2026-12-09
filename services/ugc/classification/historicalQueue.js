@@ -1,5 +1,7 @@
 'use strict';
 
+const { readUnworkableContentIds } = require('../eligibility/deletionScope');
+
 /**
  * Historical posts are stored first, then queued for video genre classification.
  * Queueing writes one attempt and does not call a model or download media.
@@ -148,10 +150,13 @@ async function backfillHistoricalClassificationQueue(options = {}) {
   const UgcHistoricalCollection = require('../../../models/UgcHistoricalCollection');
   const declined = await UgcHistoricalCollection.find({ classifyAfterCollection: false }).select('executionIds').lean();
   const declinedExecutions = declined.flatMap((job) => job.executionIds || []);
+  // Posts with no eligible account (deleted, archived or archived creator) can never be queued. Leaving them in
+  // the selection would let a few of them occupy the head of the queue and starve every eligible post behind them.
+  const unworkable = await readUnworkableContentIds();
   const missing = await UgcContent.find({
     collectionSource: 'historical_backfill',
     platform: 'instagram',
-    _id: { $nin: attemptedIds },
+    _id: { $nin: unworkable.length ? [...attemptedIds, ...unworkable] : attemptedIds },
     ...(declinedExecutions.length ? { firstSourceExecutionId: { $nin: declinedExecutions } } : {}),
   }).sort({ createdAt: 1 }).limit(limit).lean();
   let queued = 0;
