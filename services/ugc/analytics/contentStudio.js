@@ -234,6 +234,21 @@ function valid(input) {
     && ['minLikes', 'maxLikes', 'minViews', 'minComments'].every((key) => input[key] == null || /^\d+$/.test(input[key]) && Number.isSafeInteger(Number(input[key])));
 }
 
+// Category names that stored, unexpired YouTube videos carry. The dropdown offers only what the selected creator or
+// account actually has. A plain indexed read: callers that only need the list must not run the studio aggregation.
+async function readOfficialCategories({ creatorId, accountId, now = new Date() } = {}) {
+  const retained = addCalendarDays(now, -STANDARD_RETENTION_DAYS);
+  const owners = creatorId || accountId ? await Account.distinct('platformAccountId', {
+    platform: 'youtube', status: 'active',
+    ...(accountId ? { _id: accountId } : {}), ...(creatorId ? { creatorId } : {}),
+  }) : null;
+  return (await Content.distinct('officialCategory.label', {
+    ...(owners ? { ownerPlatformAccountId: { $in: owners.filter(Boolean) } } : {}),
+    platform: 'youtube', lastObservedAt: { $gt: retained },
+    'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
+  })).filter(Boolean).sort((left, right) => left.localeCompare(right));
+}
+
 async function readContentStudio(input, { terms = [] } = {}) {
   const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
   if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
@@ -348,16 +363,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     };
   });
   const summary = result.summary[0] || {};
-  // The category dropdown offers only what the selected creator or account actually has.
-  const owners = input.creatorId || input.accountId ? await Account.distinct('platformAccountId', {
-    platform: 'youtube', status: 'active',
-    ...(input.accountId ? { _id: input.accountId } : {}), ...(input.creatorId ? { creatorId: input.creatorId } : {}),
-  }) : null;
-  const officialCategories = (await Content.distinct('officialCategory.label', {
-    ...(owners ? { ownerPlatformAccountId: { $in: owners.filter(Boolean) } } : {}),
-    platform: 'youtube', lastObservedAt: { $gt: retained },
-    'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
-  })).filter(Boolean).sort((left, right) => left.localeCompare(right));
+  const officialCategories = await readOfficialCategories({ creatorId: input.creatorId, accountId: input.accountId, now: query.now });
   return {
     ok: true, contractVersion: 1, studio: {
       summary: { ...summary, publishingCreators: result.publishingCreators[0]?.total || 0 },
@@ -371,4 +377,4 @@ async function readContentStudio(input, { terms = [] } = {}) {
   };
 }
 
-module.exports = { readContentStudio };
+module.exports = { readContentStudio, readOfficialCategories };

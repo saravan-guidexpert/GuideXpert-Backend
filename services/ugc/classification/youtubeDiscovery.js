@@ -1,7 +1,8 @@
 'use strict';
 
 const Account = require('../../../models/UgcCreatorAccount');
-const { readContentStudio } = require('../analytics/contentStudio');
+const mongoose = require('mongoose');
+const { readContentStudio, readOfficialCategories } = require('../analytics/contentStudio');
 
 // These compare creators or read AI classifications. Stored YouTube metadata cannot answer them.
 const UNSUPPORTED_FILTERS = [
@@ -68,10 +69,11 @@ async function readYouTubeDiscovery(filters = {}, { accountId, limit = 5 } = {})
   };
 }
 
-// Category names that stored, unexpired videos actually carry, for the genre dropdown.
+// Category names that stored, unexpired videos actually carry, for the genre dropdown. Read directly: the list does not
+// depend on any card, so it must not cost a full library query.
 async function readYouTubeCategories({ creatorId } = {}) {
-  const result = await readContentStudio({ platform: 'youtube', ...(creatorId ? { creatorId } : {}), pageSize: 1 });
-  return result.ok ? result.studio.officialCategories : [];
+  if (creatorId && !mongoose.isObjectIdOrHexString(creatorId)) return [];
+  return readOfficialCategories({ ...(creatorId ? { creatorId } : {}) });
 }
 
 module.exports = { readYouTubeDiscovery, readYouTubeCategories };
