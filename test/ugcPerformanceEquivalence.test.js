@@ -12,10 +12,9 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 require('../config/mongooseSafety');
 const UgcCreatorAccount = require('../models/UgcCreatorAccount');
 const UgcContent = require('../models/UgcContent');
-const UgcAutomationSettings = require('../models/UgcAutomationSettings');
-const { DERIVED_POLICY_VERSION, PROJECT_ID, API_CLIENT } = require('../services/ugc/policy/capabilities');
 const { STANDARD_RETENTION_DAYS, addCalendarDays } = require('../services/ugc/policy/retention');
 const { seedIrregularLibrary, DAY } = require('./helpers/ugcIrregularLibrary');
+const { withYouTubeCapability } = require('./helpers/ugcCapability');
 const legacyDirectory = require('./helpers/ugcLegacy/directory');
 const legacyYouTube = require('./helpers/ugcLegacy/youtubeOverview');
 const legacyIntelligence = require('./helpers/ugcLegacy/intelligence');
@@ -26,34 +25,6 @@ const { readYouTubeCategories } = require('../services/ugc/classification/youtub
 const intelligence = require('../services/ugc/classification/intelligence');
 
 const oid = () => new mongoose.Types.ObjectId();
-
-async function approveYouTubeCategorization() {
-  await UgcAutomationSettings.deleteMany({});
-  await UgcAutomationSettings.create({
-    key: 'global',
-    youtubeApproval: {
-      source: 'youtube_written_approval', evidenceRef: 'fixture-only', approvedOn: '2020-01-01T00:00:00.000Z',
-      policyVersion: DERIVED_POLICY_VERSION, projectId: PROJECT_ID, apiClient: API_CLIENT,
-      derivedAnalytics: true, useCases: ['content_categorization', 'custom_channel_scores_and_ratios'],
-    },
-  });
-}
-
-// Runs fn with YouTube genre classification switched off and then on, restoring the environment afterwards.
-async function withYouTubeCapability(fn) {
-  const previous = process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
-  try {
-    delete process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
-    await fn('youtube genre off');
-    process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = 'true';
-    await approveYouTubeCategorization();
-    await fn('youtube genre on');
-  } finally {
-    await UgcAutomationSettings.deleteMany({});
-    if (previous === undefined) delete process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED;
-    else process.env.UGC_YOUTUBE_DERIVED_ANALYTICS_ENABLED = previous;
-  }
-}
 
 // Queries issued, not counting the extra cursor batches (getMore) that a larger result needs.
 function countCommands() {

@@ -13,35 +13,25 @@ const { RELATIONSHIPS } = require('./load');
 const { contentCard, engagementReport } = require('./present');
 const { addCalendarDays, STANDARD_RETENTION_DAYS } = require('../policy/retention');
 const { loadThumbnails } = require('../classification/reviewPreview');
+const { readStudioBatched, metric, regex, localDate, bounds } = require('./contentStudioBatched');
 
 const CLASSIFIABLE_FORMATS = ['reel', 'video', 'carousel', 'image'];
 const UNCATEGORIZED = 'Category unavailable';
 const ACTIVITY = ['published', 'collected', 'updated', 'classified', 'awaiting'];
 const MODES = ACTIVITY.slice(0, 4);
+const SORTS = ['publishedAt', 'oldest', 'observed', 'likes', 'comments', 'views'];
 // Database time limit for the studio query. Configurable, bounded below the 60 s function limit.
 const STUDIO_MAX_TIME_MS = Math.min(45000, Math.max(5000, Number.parseInt(process.env.UGC_STUDIO_MAX_TIME_MS, 10) || 25000));
 const FIELDS = { likes: 'likeCount', views: 'viewCount', comments: 'commentCount' };
 const lookup = (model, localField, foreignField, as, pipeline) => ({
   $lookup: { from: model.collection.name, localField, foreignField, as, pipeline },
 });
-const metric = (path) => ({
-  $cond: [{ $and: [{ $in: [{ $ifNull: ['$' + path + '.availability', 'missing'] }, ['present', 'zero']] }, { $isNumber: '$' + path + '.value' }] }, '$' + path + '.value', null],
-});
-const regex = (value) => new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-const localDate = (value, timezone) => ({ $dateToString: { date: value, timezone, format: '%Y-%m-%d', onNull: null } });
 const calendarKey = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 
 function dateWindow(from, to) {
   return {
     ...(from ? { $gte: new Date(from) } : {}),
     ...(to ? { $lte: new Date(to) } : {}),
-  };
-}
-
-function bounds(from, to) {
-  return {
-    ...(from ? { $gte: from } : {}),
-    ...(to ? { $lte: to } : {}),
   };
 }
 
@@ -249,23 +239,22 @@ async function readOfficialCategories({ creatorId, accountId, now = new Date() }
   })).filter(Boolean).sort((left, right) => left.localeCompare(right));
 }
 
-async function readContentStudio(input, { terms = [] } = {}) {
-  const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
-  if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
-  if (!normalized.ok) return normalized;
-  if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
-  const { query } = normalized;
-  if (!input.observedAt) query.observedAt = query.now;
-  const { stages, activityRange } = makePipeline(input, query, await resolveEligibleAccounts(input, query));
+// Which engine answers a studio read. The batched engine is the default; the aggregation remains for account sets too
+// large to resolve in memory and can be forced with UGC_STUDIO_ENGINE=aggregate. Both return the same $facet shape.
+function studioEngine(resolved, env = process.env) {
+  return resolved && env.UGC_STUDIO_ENGINE !== 'aggregate' ? 'batched' : 'aggregate';
+}
+
+async function readStudioAggregate({ input, query, resolved, terms, retention, sort, growthKey, relative, mode, from, calendar, dayBounds, maxTimeMS }) {
+  const { stages, activityRange } = makePipeline(input, query, resolved);
   // Internal stored-field text matching for creator discovery. Expired metadata never matches.
-  const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
   for (const term of terms) {
     const needle = regex(term);
     stages.push({ $match: { $or: [
       { 'content.title.value': needle },
-      { 'content.officialCategory.label': needle, 'content.officialCategory.retrievedAt': { $gt: retained } },
-      { 'content.nativeMetadata.tags': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
-      { 'content.nativeMetadata.topics': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
+      { 'content.officialCategory.label': needle, 'content.officialCategory.retrievedAt': { $gt: retention } },
+      { 'content.nativeMetadata.tags': needle, 'content.nativeMetadata.retrievedAt': { $gt: retention } },
+      { 'content.nativeMetadata.topics': needle, 'content.nativeMetadata.retrievedAt': { $gt: retention } },
     ] } });
   }
   const activityMatches = {
@@ -275,13 +264,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     classified: { classified: true, ...timestampMatch('classification.classifiedAt', activityRange) },
     awaiting: { awaitingEligible: true, ...timestampMatch('firstCollected', activityRange) },
   };
-  const sort = input.sort || 'publishedAt';
   const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt', likes: '$likes', comments: '$comments', views: '$views' };
-  if (!Object.hasOwn(sortPaths, sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
-    return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
-  }
-  const relative = sort === 'growthViewsPercent';
-  const growthKey = relative ? 'views' : sort.startsWith('growth') ? sort.slice(6).toLowerCase() : null;
   const previousValue = growthKey ? metric('previous.' + FIELDS[growthKey]) : null;
   const change = { $subtract: ['$' + growthKey, previousValue] };
   const ranking = growthKey ? { $cond: [{ $and: [
@@ -289,12 +272,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     { $lt: ['$previous.observedAt', '$snapshot.observedAt'] },
     ...(relative ? [{ $gt: [previousValue, 0] }] : []),
   ] }, relative ? { $divide: [change, previousValue] } : change, null] } : sortPaths[sort];
-  const mode = input.mode || 'published';
   const basis = { published: '$content.publishedAt', collected: '$firstCollected', updated: '$snapshot.observedAt', classified: '$classification.classifiedAt' }[mode];
-  const from = input.calendarFrom || input.day;
-  const to = input.calendarTo || input.day;
-  const calendar = !!(from && to);
-  const dayBounds = bounds(from, to);
   const active = input.activity ? [{ $match: { platform: 'instagram', ...activityMatches[input.activity] } }] : [];
   const modeStages = mode === 'updated' && calendar ? [
     lookup(Snapshot, '_id', 'contentId', 'days', [
@@ -341,7 +319,34 @@ async function readContentStudio(input, { terms = [] } = {}) {
       ]),
       { $project: { content: 1, snapshot: 1, previous: 1, classification: 1, association: 1, account: 1, creator: 1, platform: 1, firstCollected: 1, updatedEligible: 1, awaitingEligible: 1, audience: { $first: '$audience' } } },
     ],
-  } }]).allowDiskUse(true).option({ maxTimeMS: STUDIO_MAX_TIME_MS });
+  } }]).allowDiskUse(true).option({ maxTimeMS });
+  return result;
+}
+
+async function readContentStudio(input, { terms = [] } = {}) {
+  const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
+  if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
+  if (!normalized.ok) return normalized;
+  if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
+  const { query } = normalized;
+  if (!input.observedAt) query.observedAt = query.now;
+  const sort = input.sort || 'publishedAt';
+  if (!SORTS.includes(sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
+    return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
+  }
+  const resolved = await resolveEligibleAccounts(input, query);
+  const relative = sort === 'growthViewsPercent';
+  const from = input.calendarFrom || input.day;
+  const to = input.calendarTo || input.day;
+  const activityRange = dateWindow(input.activityFrom, input.activityTo);
+  const plan = {
+    input, query, resolved, terms, sort, relative,
+    growthKey: relative ? 'views' : sort.startsWith('growth') ? sort.slice(6).toLowerCase() : null,
+    mode: input.mode || 'published', from, calendar: Boolean(from && to), dayBounds: bounds(from, to), activityRange,
+    retention: addCalendarDays(query.now, -STANDARD_RETENTION_DAYS),
+    rules: { ACTIVITY, CLASSIFIABLE_FORMATS, UNCATEGORIZED }, maxTimeMS: STUDIO_MAX_TIME_MS,
+  };
+  const result = studioEngine(resolved) === 'batched' ? await readStudioBatched(plan) : await readStudioAggregate(plan);
   const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
   const inActivity = (date) => date instanceof Date && (!activityRange.$gte || date >= activityRange.$gte)
     && (!activityRange.$lte || date <= activityRange.$lte) && date <= query.observedAt;
@@ -377,4 +382,4 @@ async function readContentStudio(input, { terms = [] } = {}) {
   };
 }
 
-module.exports = { readContentStudio, readOfficialCategories };
+module.exports = { readContentStudio, readOfficialCategories, studioEngine };
