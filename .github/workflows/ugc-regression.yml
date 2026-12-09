@@ -1,0 +1,46 @@
+# UGC regression gate. Mark the "UGC backend tests" check as required in the repository's branch protection
+# for `main` so a change with failing UGC tests cannot be merged.
+name: UGC regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'routes/ugc*.js'
+      - 'services/ugc/**'
+      - 'models/Ugc*.js'
+      - 'test/ugc*.test.js'
+      - 'test/helpers/**'
+      - 'test/fixtures/**'
+      - 'utils/ugc*.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/ugc-regression.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ugc-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ugc-backend-tests:
+    name: UGC backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Tests use an in-memory MongoDB and mocked providers. No secrets are provided to this job on purpose.
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # mongodb-memory-server downloads its MongoDB binary on first use (cached under node_modules/.cache).
+      - name: Run UGC tests
+        run: node --test --test-concurrency=2 test/ugc*.test.js
