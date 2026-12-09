@@ -117,6 +117,7 @@ async function buildEvidenceContext(input) {
     subjects: input.subjects,
     ...filtersFromInput(input),
     allowedCreatorIds: input.allowedCreatorIds,
+    authorizeCreators: input.authorizeCreators,
     operational: input.operational !== false,
     now: input.now ? () => input.now : undefined,
   });
@@ -397,6 +398,8 @@ async function runAiComparison(input = {}) {
     return failure(code, err.message || 'Provider failure', {
       providerCalls: getProviderCallCount() - startedCalls,
       retryable: false,
+      // A submitted request whose outcome is unknown may have been charged, so it is reported as such.
+      mayIncurAiExpenditure: Boolean(ambiguous || code === 'timeout' || code === 'submission_unknown'),
     });
   }
 
@@ -419,6 +422,8 @@ async function runAiComparison(input = {}) {
     });
     return failure(validated.code, validated.message, {
       providerCalls: getProviderCallCount() - startedCalls,
+      // The provider answered, so usage was charged even though the report was rejected.
+      mayIncurAiExpenditure: provider !== 'mock',
     });
   }
 
@@ -530,6 +535,8 @@ async function getComparisonById(id, input = {}) {
       publishedTo: comparison.period && comparison.period.publishedTo,
       observedAt: comparison.period && comparison.period.observedAt,
       allowedCreatorIds: input.allowedCreatorIds,
+      authorizeCreators: input.authorizeCreators,
+    authorizeCreators: input.authorizeCreators,
       operational: true,
       now: input.now,
     });

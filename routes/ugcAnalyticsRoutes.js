@@ -12,6 +12,7 @@ const { readContentStudio } = require('../services/ugc/analytics/contentStudio')
 const { readYouTubeOverview } = require('../services/ugc/analytics/youtubeOverview');
 const { readInstagram, listInstagramAccounts } = require('../services/ugc/analytics/instagram');
 const { compareSubjects } = require('../services/ugc/comparison');
+const { authorizeCreatorIds } = require('../services/ugc/comparison/scope');
 const { parseComparisonQuery } = require('../services/ugc/comparison/request');
 const {
   parseAiComparisonBody,
@@ -22,7 +23,6 @@ const {
   getProviderCallCount,
 } = require('../services/ugc/comparison/ai');
 const { attachOperatorGrants, decideOperation } = require('../services/ugc/operations/permissions');
-const UgcCreator = require('../models/UgcCreator');
 const intelligence = require('../services/ugc/classification/intelligence');
 const { reviewClassification } = require('../services/ugc/classification/review');
 
@@ -36,7 +36,9 @@ const handle = wrapHandler('ugc-analytics');
 function statusFor(code) {
   if (code === 'unauthorized_subject' || code === 'operational_permission_required' || code === 'budget_blocked' || code === 'live_comparison_disabled') return 403;
   if (code === 'account_unavailable' || code === 'creator_archived' || code === 'archived_subject' || code === 'content_unavailable' || code === 'not_found') return 404;
-  if (code === 'in_progress' || code === 'duplicate_submission') return 409;
+  if (code === 'in_progress' || code === 'duplicate_submission' || code === 'submission_unknown') return 409;
+  if (code === 'provider_failed' || code === 'invalid_response' || code === 'timeout') return 502;
+  if (code === 'openai_key_missing') return 503;
   return 400;
 }
 
@@ -67,10 +69,9 @@ function readQuery(query, extra = []) {
 
 router.get('/comparisons', gate, handle(async (req, res) => {
   const input = parseComparisonQuery(req.query);
-  const scope = await UgcCreator.find({ status: 'active' }).select('_id').limit(500).lean();
-  sendResult(res, await compareSubjects({
+    sendResult(res, await compareSubjects({
     ...input,
-    allowedCreatorIds: scope.map((row) => String(row._id)),
+    authorizeCreators: authorizeCreatorIds,
     operational: true,
   }));
 }));
@@ -84,10 +85,9 @@ router.get('/comparisons/history', gate, handle(async (req, res) => {
 
 router.get('/comparisons/history/:id', gate, handle(async (req, res) => {
   readQuery(req.query);
-  const scope = await UgcCreator.find({ status: 'active' }).select('_id').limit(500).lean();
-  sendResult(res, await getComparisonById(req.params.id, {
+    sendResult(res, await getComparisonById(req.params.id, {
     recheckEvidence: true,
-    allowedCreatorIds: scope.map((row) => String(row._id)),
+    authorizeCreators: authorizeCreatorIds,
   }));
 }));
 
@@ -105,12 +105,11 @@ router.post('/comparisons/ai', gate, handle(async (req, res) => {
   if (Buffer.byteLength(JSON.stringify(req.body || {}), 'utf8') > 32 * 1024) {
     throw new UgcError('invalid_request', 413, 'The comparison request is too large.');
   }
-  const scope = await UgcCreator.find({ status: 'active' }).select('_id').limit(500).lean();
-  const before = getProviderCallCount();
+    const before = getProviderCallCount();
   const result = await runAiComparison({
     ...input,
     adminId: admin._id,
-    allowedCreatorIds: scope.map((row) => String(row._id)),
+    authorizeCreators: authorizeCreatorIds,
     provider: 'openai',
     operational: true,
   });
@@ -120,7 +119,7 @@ router.post('/comparisons/ai', gate, handle(async (req, res) => {
       code: result.code,
       message: result.message,
       providerCalls: result.providerCalls || 0,
-      mayIncurAiExpenditure: false,
+      mayIncurAiExpenditure: result.mayIncurAiExpenditure === true,
     });
   }
   return res.status(200).json({
@@ -146,10 +145,9 @@ router.post('/comparisons/history/:id/refresh', gate, handle(async (req, res) =>
   for (const key of Object.keys(req.body || {})) {
     throw new UgcError('invalid_request', 400, 'Refresh does not accept client provider or budget overrides.');
   }
-  const scope = await UgcCreator.find({ status: 'active' }).select('_id').limit(500).lean();
-  const result = await refreshComparison(req.params.id, {
+    const result = await refreshComparison(req.params.id, {
     adminId: admin._id,
-    allowedCreatorIds: scope.map((row) => String(row._id)),
+    authorizeCreators: authorizeCreatorIds,
     provider: 'openai',
     operational: true,
   });

@@ -153,34 +153,17 @@ describe('UGC comparison API', { timeout: 180000, concurrency: 1 }, () => {
     assert.equal((await request(`${path}&allowedCreatorIds=${youtubeCreator._id}`, token)).status, 400);
     assert.equal((await request(`${path}&genre=sports`, token)).status, 400);
     assert.equal((await request(`${path}&format=nope`, token)).status, 400);
-    const originalFind = UgcCreator.find;
-    UgcCreator.find = function findScoped(filter) {
-      const query = originalFind.apply(this, arguments);
-      if (filter && filter.status === 'active' && filter._id == null) {
-        const select = query.select.bind(query);
-        query.select = function selectScoped(...selectArgs) {
-          const selected = select(...selectArgs);
-          const limit = selected.limit.bind(selected);
-          selected.limit = function limitScoped(...limitArgs) {
-            const limited = limit(...limitArgs);
-            const lean = limited.lean.bind(limited);
-            limited.lean = async function leanScoped() {
-              const rows = await lean();
-              return rows.filter((row) => String(row._id) !== String(instagramCreator._id));
-            };
-            return limited;
-          };
-          return selected;
-        };
-      }
-      return query;
-    };
+    // A creator outside the operational scope (every account under deletion) is refused with 403.
+    const accountsOfCreator = await UgcCreatorAccount.find({ creatorId: instagramCreator._id }).select('deletionStatus').lean();
+    await UgcCreatorAccount.updateMany({ creatorId: instagramCreator._id }, { $set: { deletionStatus: 'processing' } });
     try {
       const denied = await request(path, token);
       assert.equal(denied.status, 403);
       assert.equal(denied.body.code, 'unauthorized_subject');
     } finally {
-      UgcCreator.find = originalFind;
+      for (const row of accountsOfCreator) {
+        await UgcCreatorAccount.updateOne({ _id: row._id }, { $set: { deletionStatus: row.deletionStatus || null } });
+      }
     }
   });
 });

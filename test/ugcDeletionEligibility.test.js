@@ -31,7 +31,7 @@ async function account(creatorId, { status = 'active', deletionStatus = null, pl
   const _id = oid();
   await UgcCreatorAccount.collection.insertOne({
     _id, creatorId, platform, status, deletionStatus, handle: handle || `h${String(_id).slice(-6)}`,
-    verification: {}, createdAt: NOW, updatedAt: NOW,
+    normalizedAccountKey: String(_id), verification: {}, createdAt: NOW, updatedAt: NOW,
   });
   return _id;
 }
