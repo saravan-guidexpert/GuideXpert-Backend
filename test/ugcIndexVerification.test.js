@@ -37,6 +37,10 @@ describe('production index verification', { timeout: 120000 }, () => {
   });
 
   test('a missing collection and a dropped unique index are reported, and nothing is created or changed', async () => {
+    // Mongoose builds declared indexes (and so creates the collections) in the background after connecting. Wait for
+    // that to finish and start from a genuinely empty database; otherwise the outcome depends on machine speed.
+    await Promise.all([Entry.init(), Attempt.init()]);
+    await Promise.all([Entry.collection.drop().catch(() => null), Attempt.collection.drop().catch(() => null)]);
     const empty = await verifyIndexes({ models: ['UgcClassificationSpendEntry', 'UgcClassificationAttempt'] });
     assert.equal(empty.ok, false);
     assert.equal(empty.writes, false);
