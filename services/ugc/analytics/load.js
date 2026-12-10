@@ -1,5 +1,6 @@
 'use strict';
 
+const mongoose = require('mongoose');
 const UgcContent = require('../../../models/UgcContent');
 const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
@@ -7,6 +8,7 @@ const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapsh
 const { formatName } = require('./present');
 const { isExpired } = require('../policy/retention');
 const { loadThumbnails } = require('../classification/reviewPreview');
+const { mapInChunks } = require('./chunks');
 
 const HISTORY_PER_CONTENT = 50;
 const RELATIONSHIPS = {
@@ -79,22 +81,11 @@ function outsideYouTubeRetention(content, snapshot, query) {
     || isExpired(content.lastObservedAt, query.now, 'metadata', query.capabilities);
 }
 
-async function loadItems(accounts, query) {
-  const associations = await UgcContentAssociation.find(associationFilter(accounts, query))
-    .sort({ publishedAt: -1, contentId: 1 })
-    .limit(query.sampleLimit + 1)
-    .lean();
-  const truncated = associations.length > query.sampleLimit;
-  const kept = truncated ? associations.slice(0, query.sampleLimit) : associations;
-  const selected = kept;
-  const contentIds = selected.map((association) => association.contentId);
-  const [contentRows, history, latest] = await Promise.all([
-    contentIds.length ? UgcContent.find({ _id: { $in: contentIds } }).lean() : [],
-    historyByContent(contentIds, query.observedAt),
-    latestSnapshots(contentIds, query.observedAt),
-  ]);
-  const contentById = new Map(contentRows.map((row) => [String(row._id), row]));
+// Turns the stored rows of one creator or account into report items. Pure: no database access, so the single-account
+// reads and the batched directory read share exactly the same rules for dates, retention and missing observations.
+function assembleItems({ selected, accounts, contentById, history, latest, query }) {
   const cutoff = new Date(query.observedAt);
+  const accountById = new Map(accounts.map((account) => [String(account._id), account]));
   const items = [];
   const scoped = [];
   const matchedCountByAccount = {};
@@ -109,7 +100,7 @@ async function loadItems(accounts, query) {
     matchedCountByAccount[accountKey] = (matchedCountByAccount[accountKey] || 0) + 1;
     matchedCount += 1;
     if (!inContentScope(content, query)) continue;
-    const account = accounts.find((row) => String(row._id) === String(association.accountId));
+    const account = accountById.get(accountKey);
     const snapshot = latest.get(String(content._id)) || null;
     let snapshots = history.get(String(content._id)) || [];
     if (query.operational && account && account.platform === 'youtube') {
@@ -131,44 +122,165 @@ async function loadItems(accounts, query) {
     }
     items.push({ content, association, snapshot, snapshots });
   }
-  // Stored thumbnails come from the persisted provider execution. Read only.
-  const thumbnails = await loadThumbnails(items.map((item) => item.content), query.now || new Date());
-  for (const item of items) item.thumbnail = thumbnails.get(String(item.content._id)) || null;
-  return {
-    items,
-    scoped,
-    truncated,
-    matchedCount,
-    matchedCountByAccount,
-    excludedWithoutObservation,
-    excludedWithoutObservationByAccount,
-  };
+  return { items, scoped, matchedCount, matchedCountByAccount, excludedWithoutObservation, excludedWithoutObservationByAccount };
 }
 
-async function loadBundle(accounts, creator, query) {
+async function loadItems(accounts, query) {
+  const associations = await UgcContentAssociation.find(associationFilter(accounts, query))
+    .sort({ publishedAt: -1, contentId: 1 })
+    .limit(query.sampleLimit + 1)
+    .lean();
+  const truncated = associations.length > query.sampleLimit;
+  const selected = truncated ? associations.slice(0, query.sampleLimit) : associations;
+  const contentIds = selected.map((association) => association.contentId);
+  const [contentRows, history, latest] = await Promise.all([
+    contentIds.length ? UgcContent.find({ _id: { $in: contentIds } }).lean() : [],
+    historyByContent(contentIds, query.observedAt),
+    latestSnapshots(contentIds, query.observedAt),
+  ]);
+  const contentById = new Map(contentRows.map((row) => [String(row._id), row]));
+  const assembled = assembleItems({ selected, accounts, contentById, history, latest, query });
+  // Stored thumbnails come from the persisted provider execution. Read only.
+  const thumbnails = await loadThumbnails(assembled.items.map((item) => item.content), query.now || new Date());
+  for (const item of assembled.items) item.thumbnail = thumbnails.get(String(item.content._id)) || null;
+  return { ...assembled, truncated };
+}
+
+// Newest observations per account, oldest first. A creator with several accounts and a frequent schedule passes a
+// fixed total quickly, so the cap is per account: reading the oldest rows instead would freeze the latest audience.
+const ACCOUNT_SNAPSHOT_BUDGET = 200;
+const MIN_ACCOUNT_SNAPSHOTS = 30;
+
+function accountSnapshotLimit(accountCount) {
+  return Math.min(ACCOUNT_SNAPSHOT_BUDGET, Math.max(MIN_ACCOUNT_SNAPSHOTS, Math.floor(ACCOUNT_SNAPSHOT_BUDGET / Math.max(1, accountCount))));
+}
+
+async function readAccountSnapshots(accountIds, cutoff, perAccount) {
+  if (!accountIds.length) return [];
+  const rows = await UgcAccountMetricSnapshot.aggregate([
+    { $match: { accountId: { $in: accountIds }, observedAt: { $lte: cutoff } } },
+    { $group: { _id: '$accountId', rows: { $topN: { n: perAccount, sortBy: { observedAt: -1, _id: -1 }, output: '$$ROOT' } } } },
+  ]).option({ allowDiskUse: true, maxTimeMS: 15000 });
+  return rows.flatMap((row) => row.rows).sort((left, right) => new Date(left.observedAt) - new Date(right.observedAt)
+    || String(left._id).localeCompare(String(right._id)));
+}
+
+function visibleAccountSnapshots(rows, accounts, query) {
+  const byId = new Map(accounts.map((account) => [String(account._id), account]));
+  return rows.filter((row) => {
+    const account = byId.get(String(row.accountId));
+    if (!query.operational || !account || account.platform !== 'youtube') return true;
+    return !isExpired(row.observedAt, query.now, 'statistic', query.capabilities);
+  });
+}
+
+// latestAccountSnapshotOnly: the caller uses each account's newest observation only (not its history), so only that
+// one is read per account.
+async function loadBundle(accounts, creator, query, { latestAccountSnapshotOnly = false } = {}) {
   const accountIds = accounts.map((account) => account._id);
-  const [accountSnapshots, loaded] = await Promise.all([
-    UgcAccountMetricSnapshot.find({ accountId: { $in: accountIds }, observedAt: { $lte: query.observedAt } }).sort({ observedAt: 1 }).limit(200).lean()
-      .then((rows) => rows.filter((row) => {
-        const account = accounts.find((item) => String(item._id) === String(row.accountId));
-        if (!query.operational || !account || account.platform !== 'youtube') return true;
-        return !isExpired(row.observedAt, query.now, 'statistic', query.capabilities);
-      })),
+  const [accountRows, loaded] = await Promise.all([
+    readAccountSnapshots(accountIds, query.observedAt, latestAccountSnapshotOnly ? 1 : accountSnapshotLimit(accounts.length)),
     loadItems(accounts, query),
   ]);
   return {
     creator,
     account: accounts.length === 1 ? accounts[0] : null,
     accounts,
-    accountSnapshots,
+    accountSnapshots: visibleAccountSnapshots(accountRows, accounts, query),
     ...loaded,
   };
+}
+
+// Directory read for a page of creators at once: a handful of set-based queries instead of a full read per creator.
+// Only what a directory row shows is loaded (latest account observation and each post's latest metrics): no history,
+// classification coverage or thumbnails. Rules for what counts as a post are shared through assembleItems.
+function publishedNewestFirst(left, right) {
+  const leftTime = left.publishedAt ? new Date(left.publishedAt).getTime() : -Infinity;
+  const rightTime = right.publishedAt ? new Date(right.publishedAt).getTime() : -Infinity;
+  if (leftTime !== rightTime) return rightTime > leftTime ? 1 : -1;
+  const leftId = String(left.contentId);
+  const rightId = String(right.contentId);
+  if (leftId === rightId) return 0;
+  return leftId < rightId ? -1 : 1;
+}
+
+function emptyBundle(group) {
+  return {
+    creator: group.creator,
+    accounts: group.accounts,
+    accountSnapshots: [],
+    items: [],
+    scoped: [],
+    truncated: false,
+    matchedCount: 0,
+    matchedCountByAccount: {},
+    excludedWithoutObservation: 0,
+    excludedWithoutObservationByAccount: {},
+  };
+}
+
+async function loadDirectoryBundles(groups, query) {
+  const accountIds = groups.flatMap((group) => group.accounts.map((account) => account._id));
+  const result = new Map();
+  if (!accountIds.length) {
+    for (const group of groups) result.set(String(group.creator._id), emptyBundle(group));
+    return result;
+  }
+  const filter = associationFilter(accountIds.map((_id) => ({ _id })), query);
+  const [snapshotRows, perAccount] = await Promise.all([
+    UgcAccountMetricSnapshot.aggregate([
+      { $match: { accountId: { $in: accountIds }, observedAt: { $lte: query.observedAt } } },
+      { $group: { _id: '$accountId', row: { $topN: { n: 1, sortBy: { observedAt: -1, _id: -1 }, output: '$$ROOT' } } } },
+    ]).option({ maxTimeMS: 15000 }),
+    // Newest posts of every account. A creator's newest posts are among its accounts' newest posts, so merging the
+    // per-account lists reproduces the creator-wide newest-first sample without a per-row join to the creator.
+    UgcContentAssociation.aggregate([
+      { $match: filter },
+      { $group: { _id: '$accountId', rows: { $topN: { n: query.sampleLimit + 1, sortBy: { publishedAt: -1, contentId: 1 },
+        output: { accountId: '$accountId', contentId: '$contentId', relationship: '$relationship', publishedAt: '$publishedAt' } } } } },
+    ]).option({ allowDiskUse: true, maxTimeMS: 20000 }),
+  ]);
+  const rowsByAccount = new Map(perAccount.map((row) => [String(row._id), row.rows]));
+  const sampleByCreator = new Map();
+  const wanted = new Map();
+  for (const group of groups) {
+    const merged = group.accounts.flatMap((account) => rowsByAccount.get(String(account._id)) || [])
+      .sort(publishedNewestFirst)
+      .slice(0, query.sampleLimit + 1);
+    sampleByCreator.set(String(group.creator._id), merged);
+    for (const row of merged.slice(0, query.sampleLimit)) wanted.set(String(row.contentId), row.contentId);
+  }
+  const contentIds = [...wanted.values()];
+  const [contentRows, latestRows] = await Promise.all([
+    mapInChunks(contentIds, (ids) => UgcContent.find({ _id: { $in: ids } })
+      .select('platform platformContentId contentType contentTypeAvailability publishedAt lastObservedAt').lean()),
+    mapInChunks(contentIds, (ids) => latestSnapshots(ids, query.observedAt).then((map) => [...map.values()])),
+  ]);
+  const contentById = new Map(contentRows.map((row) => [String(row._id), row]));
+  const latest = new Map(latestRows.map((row) => [String(row._id), row]));
+  const snapshotByAccount = new Map(snapshotRows.map((row) => [String(row._id), row.row[0]]));
+  for (const group of groups) {
+    const rows = sampleByCreator.get(String(group.creator._id)) || [];
+    const truncated = rows.length > query.sampleLimit;
+    const selected = truncated ? rows.slice(0, query.sampleLimit) : rows;
+    const assembled = assembleItems({ selected, accounts: group.accounts, contentById, history: new Map(), latest, query });
+    const accountSnapshots = visibleAccountSnapshots(
+      group.accounts.map((account) => snapshotByAccount.get(String(account._id))).filter(Boolean),
+      group.accounts,
+      query,
+    ).sort((left, right) => new Date(left.observedAt) - new Date(right.observedAt));
+    result.set(String(group.creator._id), { creator: group.creator, accounts: group.accounts, accountSnapshots, truncated, ...assembled });
+  }
+  return result;
 }
 
 module.exports = {
   HISTORY_PER_CONTENT,
   RELATIONSHIPS,
   loadBundle,
+  loadDirectoryBundles,
+  assembleItems,
+  accountSnapshotLimit,
   associationFilter,
   inContentScope,
   latestSnapshots,

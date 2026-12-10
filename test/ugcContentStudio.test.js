@@ -104,14 +104,17 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
   assert.equal(portfolio.classified, 1);
   const clients = mongoose.connection.getClient();
   let command;
+  let snapshotRead;
   const capture = (event) => {
-    if (event.commandName === 'aggregate' && event.command.aggregate === 'ugc_content_associations') {
-      command = { aggregate: event.command.aggregate, pipeline: event.command.pipeline, cursor: {}, allowDiskUse: true };
-    }
+    if (event.commandName !== 'aggregate') return;
+    const read = { aggregate: event.command.aggregate, pipeline: event.command.pipeline, cursor: {}, allowDiskUse: true };
+    if (event.command.aggregate === 'ugc_content_associations') command = read;
+    if (event.command.aggregate === 'ugc_content_metric_snapshots' && JSON.stringify(read.pipeline).includes('$topN')) snapshotRead = read;
   };
   clients.on('commandStarted', capture);
   t.after(() => clients.off('commandStarted', capture));
   let seeded = 0;
+  let sampled;
   for (const scale of [100, 1000, 10000]) {
     const batch = Array.from({ length: scale - seeded }, id);
     await db.collection('ugc_content').insertMany(batch.map((_id) => ({
@@ -125,11 +128,23 @@ test('studio keeps calendar, activity, and distinct totals independent of page',
     })));
     seeded = scale;
     const start = performance.now();
-    const sampled = await readContentStudio({ ...input, day: '2026-12-07' });
+    sampled = await readContentStudio({ ...input, day: '2026-12-07' });
     assert.equal(sampled.content.total, scale + 1);
     assert.equal(sampled.content.items.length, 1);
     assert.equal(sampled.studio.days.find((row) => row.date === '2026-12-07').count, scale + 1);
     t.diagnostic(scale + ' additional posts: ' + Math.round(performance.now() - start) + ' ms');
+  }
+  // The batched engine reads the latest observations of the matching posts in bounded batches on the history index.
+  assert.ok(snapshotRead);
+  const batchedPlan = JSON.stringify(await db.command({ explain: snapshotRead, verbosity: 'queryPlanner' }));
+  assert.ok(batchedPlan.includes('ugc_content_snapshots_history') && batchedPlan.includes('IXSCAN'));
+  // The aggregation engine remains the fallback (UGC_STUDIO_ENGINE=aggregate, or too many accounts to resolve): it
+  // returns the same studio, and its snapshot read is still a $lookup.
+  process.env.UGC_STUDIO_ENGINE = 'aggregate';
+  try {
+    assert.deepEqual(await readContentStudio({ ...input, day: '2026-12-07' }), sampled);
+  } finally {
+    delete process.env.UGC_STUDIO_ENGINE;
   }
   assert.ok(command);
   const plan = await db.command({ explain: command, verbosity: 'queryPlanner' });

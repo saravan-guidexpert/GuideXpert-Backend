@@ -9,8 +9,8 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const { CONTRACT_VERSION, MAX_PAGE_SIZE, MAX_SAMPLE, DEFAULT_TIMEZONE, engagement, viewEngagement } = require('./metrics');
 const { validTimeZone } = require('./time');
-const { HISTORY_PER_CONTENT, loadBundle } = require('./load');
-const { buildReport, contentCard, contentListing, engagementReport, publicLink } = require('./present');
+const { HISTORY_PER_CONTENT, loadBundle, loadDirectoryBundles } = require('./load');
+const { buildReport, buildDirectoryReport, contentCard, contentListing, engagementReport, publicLink } = require('./present');
 const { loadThumbnails } = require('../classification/reviewPreview');
 const { resolveCapabilities, publicPolicy } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
@@ -288,6 +288,66 @@ async function readCreatorAnalytics(input) {
   };
 }
 
+// Directory rows for a whole page of creators. Equivalent to readCreatorAnalytics per creator for the fields a
+// directory row shows, but loaded with set-based queries instead of a dozen queries per creator.
+async function readCreatorDirectoryReports(creators, input = {}) {
+  const result = new Map();
+  const list = (creators || []).filter((creator) => creator && creator.status === 'active' && mongoose.Types.ObjectId.isValid(creator.id));
+  if (!list.length) return result;
+  const normalized = normalizeQuery({
+    now: input.now, timezone: input.timezone, observedAt: input.observedAt, platform: input.platform,
+    operational: input.operational === true, approval: input.approval,
+  });
+  if (!normalized.ok) return result;
+  const { query } = normalized;
+  const filter = { creatorId: { $in: list.map((creator) => new mongoose.Types.ObjectId(creator.id)) }, status: 'active', deletionStatus: null };
+  if (query.platform) filter.platform = query.platform;
+  const accountRows = await UgcCreatorAccount.find(filter).sort({ platform: 1, _id: 1 }).lean();
+  const accountsByCreator = new Map();
+  for (const account of accountRows) {
+    const key = String(account.creatorId);
+    if (!accountsByCreator.has(key)) accountsByCreator.set(key, []);
+    accountsByCreator.get(key).push(account);
+  }
+  const groups = list.map((creator) => {
+    const found = accountsByCreator.get(creator.id) || [];
+    return {
+      creator: { _id: new mongoose.Types.ObjectId(creator.id), displayName: creator.displayName, status: creator.status },
+      accounts: found.slice(0, 50),
+      accountsTruncated: found.length > 50,
+    };
+  });
+  const bundles = await loadDirectoryBundles(groups, query);
+  for (const group of groups) {
+    const bundle = bundles.get(String(group.creator._id));
+    const unique = dedupe(bundle.items);
+    const accounts = group.accounts.map((account) => {
+      const key = String(account._id);
+      const built = buildDirectoryReport({
+        creator: group.creator,
+        account,
+        accountSnapshots: bundle.accountSnapshots.filter((snapshot) => String(snapshot.accountId) === key),
+        truncated: bundle.truncated,
+        matchedCount: bundle.matchedCountByAccount[key] || 0,
+        excludedWithoutObservation: bundle.excludedWithoutObservationByAccount[key] || 0,
+      }, bundle.items.filter((item) => String(item.association.accountId) === key), query);
+      return query.operational ? restrictYouTubeReport(restrictYouTubeIdentity(built), query.capabilities) : built;
+    });
+    result.set(String(group.creator._id), {
+      accountCount: group.accounts.length,
+      truncated: group.accountsTruncated || bundle.truncated,
+      collected: {
+        source: 'collected_sample',
+        tracked: unique.length,
+        owned: unique.filter((item) => item.association.relationship === 'owned').length,
+        collaboratorAssociated: unique.filter((item) => item.association.relationship !== 'owned').length,
+      },
+      accounts,
+    });
+  }
+  return result;
+}
+
 function canonicalId(value) {
   if (value instanceof mongoose.Types.ObjectId) return String(value);
   if (typeof value !== 'string' || !mongoose.Types.ObjectId.isValid(value)) return null;
@@ -348,11 +408,13 @@ async function readContentAnalytics(input) {
   if (activeAssociations.length === 0) return failure('content_unavailable', 'The content is not available.');
   const preferred = activeAssociations.find((row) => row.relationship === 'owned') || activeAssociations[0];
   const account = activeAccounts.find((row) => String(row._id) === String(preferred.accountId));
-  const storedSnapshots = await UgcContentMetricSnapshot.find({
+  // The newest observations, oldest first, as the account pages read them: reading the oldest ones made the last of
+  // those the post's "latest" metrics once it had more observations than this bound.
+  const storedSnapshots = (await UgcContentMetricSnapshot.find({
     contentId: content._id,
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
-  }).sort({ observedAt: 1, _id: 1 }).limit(HISTORY_PER_CONTENT).select('observedAt likeCount commentCount viewCount playCount').lean();
+  }).sort({ observedAt: -1, _id: -1 }).limit(HISTORY_PER_CONTENT).select('observedAt likeCount commentCount viewCount playCount').lean()).reverse();
   const snapshots = normalized.query.operational && account.platform === 'youtube'
     ? storedSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities)
       && !isExpired(content.lastObservedAt, normalized.query.now, 'metadata', normalized.query.capabilities))
@@ -361,10 +423,10 @@ async function readContentAnalytics(input) {
   const latest = snapshots[snapshots.length - 1];
   const thumbnails = await loadThumbnails([content], normalized.query.now || new Date());
   const item = { content, association: preferred, snapshot: latest, snapshots, thumbnail: thumbnails.get(String(content._id)) || null };
-  const storedAccountSnapshots = await UgcAccountMetricSnapshot.find({
+  const storedAccountSnapshots = (await UgcAccountMetricSnapshot.find({
     accountId: account._id,
     observedAt: { $lte: normalized.query.observedAt },
-  }).sort({ observedAt: 1 }).limit(200).select('observedAt followerCount subscriberCount').lean();
+  }).sort({ observedAt: -1, _id: -1 }).limit(200).select('observedAt followerCount subscriberCount').lean()).reverse();
   const accountSnapshots = normalized.query.operational && account.platform === 'youtube'
     ? storedAccountSnapshots.filter((row) => !isExpired(row.observedAt, normalized.query.now, 'statistic', normalized.query.capabilities))
     : storedAccountSnapshots;
@@ -445,8 +507,9 @@ async function relatedContentFor(contentId, platform, limit = 8) {
     primaryGenre: source.primaryGenre,
   };
   if (topics.length) query.$or = [{ topics: { $in: topics } }, { primaryGenre: source.primaryGenre }];
+  // _id breaks ties so the list does not depend on the query plan.
   const rows = await UgcContentClassification.find(query)
-    .sort({ classifiedAt: -1 })
+    .sort({ classifiedAt: -1, _id: -1 })
     .limit(40)
     .select('contentId primaryGenre topics contentTitle detailedGenre subgenre status reviewStatus')
     .lean();
@@ -544,7 +607,8 @@ async function readContentLibrary(input) {
     : [];
   const activeCreatorIds = new Set(creators.map((row) => String(row._id)));
   const activeAccounts = accounts.filter((account) => activeCreatorIds.has(String(account.creatorId)));
-  const bundle = await loadBundle(activeAccounts, creator || { _id: null, displayName: '', status: 'active' }, query);
+  // The library shows each account's current audience and handle, so only the newest observation is needed.
+  const bundle = await loadBundle(activeAccounts, creator || { _id: null, displayName: '', status: 'active' }, query, { latestAccountSnapshotOnly: true });
   const needleText = input && input.q ? String(input.q).trim().toLowerCase() : '';
   let items = preferAssociation(bundle.items).filter((item) => textMatch(item, needleText));
   const contentIds = items.map((item) => item.content._id);
@@ -676,6 +740,7 @@ module.exports = {
   readAccountAnalytics,
   readAccountContent,
   readCreatorAnalytics,
+  readCreatorDirectoryReports,
   readCreatorGenrePortfolio,
   readContentAnalytics,
   readContentLibrary,

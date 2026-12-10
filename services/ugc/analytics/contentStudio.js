@@ -13,35 +13,25 @@ const { RELATIONSHIPS } = require('./load');
 const { contentCard, engagementReport } = require('./present');
 const { addCalendarDays, STANDARD_RETENTION_DAYS } = require('../policy/retention');
 const { loadThumbnails } = require('../classification/reviewPreview');
+const { readStudioBatched, metric, regex, localDate, bounds } = require('./contentStudioBatched');
 
 const CLASSIFIABLE_FORMATS = ['reel', 'video', 'carousel', 'image'];
 const UNCATEGORIZED = 'Category unavailable';
 const ACTIVITY = ['published', 'collected', 'updated', 'classified', 'awaiting'];
 const MODES = ACTIVITY.slice(0, 4);
+const SORTS = ['publishedAt', 'oldest', 'observed', 'likes', 'comments', 'views'];
 // Database time limit for the studio query. Configurable, bounded below the 60 s function limit.
 const STUDIO_MAX_TIME_MS = Math.min(45000, Math.max(5000, Number.parseInt(process.env.UGC_STUDIO_MAX_TIME_MS, 10) || 25000));
 const FIELDS = { likes: 'likeCount', views: 'viewCount', comments: 'commentCount' };
 const lookup = (model, localField, foreignField, as, pipeline) => ({
   $lookup: { from: model.collection.name, localField, foreignField, as, pipeline },
 });
-const metric = (path) => ({
-  $cond: [{ $and: [{ $in: [{ $ifNull: ['$' + path + '.availability', 'missing'] }, ['present', 'zero']] }, { $isNumber: '$' + path + '.value' }] }, '$' + path + '.value', null],
-});
-const regex = (value) => new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-const localDate = (value, timezone) => ({ $dateToString: { date: value, timezone, format: '%Y-%m-%d', onNull: null } });
 const calendarKey = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 
 function dateWindow(from, to) {
   return {
     ...(from ? { $gte: new Date(from) } : {}),
     ...(to ? { $lte: new Date(to) } : {}),
-  };
-}
-
-function bounds(from, to) {
-  return {
-    ...(from ? { $gte: from } : {}),
-    ...(to ? { $lte: to } : {}),
   };
 }
 
@@ -67,10 +57,14 @@ function snapshotRead(cutoff, activityRange) {
 // Accounts and creators are few, so the eligible ones are read once and attached to each association from memory
 // instead of two $lookup stages per row. Falls back to the lookups when there are too many to embed.
 const MAX_RESOLVED_ACCOUNTS = 1500;
-async function resolveEligibleAccounts(input, query) {
+async function resolveEligibleAccounts(input, query, accountIds = null) {
   const filter = { status: 'active', deletionStatus: null, 'verification.publicAccessibility': { $ne: 'restricted' } };
   for (const [key, field] of [['accountId', '_id'], ['creatorId', 'creatorId']]) {
     if (input[key]) filter[field] = new mongoose.Types.ObjectId(input[key]);
+  }
+  if (accountIds) {
+    filter._id = { $in: accountIds.map((id) => new mongoose.Types.ObjectId(String(id)))
+      .filter((id) => !input.accountId || String(id) === String(input.accountId)) };
   }
   if (query.platform) filter.platform = query.platform;
   const accounts = await Account.find(filter).select('creatorId platform handle').limit(MAX_RESOLVED_ACCOUNTS + 1).lean();
@@ -234,23 +228,37 @@ function valid(input) {
     && ['minLikes', 'maxLikes', 'minViews', 'minComments'].every((key) => input[key] == null || /^\d+$/.test(input[key]) && Number.isSafeInteger(Number(input[key])));
 }
 
-async function readContentStudio(input, { terms = [] } = {}) {
-  const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
-  if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
-  if (!normalized.ok) return normalized;
-  if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
-  const { query } = normalized;
-  if (!input.observedAt) query.observedAt = query.now;
-  const { stages, activityRange } = makePipeline(input, query, await resolveEligibleAccounts(input, query));
+// Category names that stored, unexpired YouTube videos carry. The dropdown offers only what the selected creator or
+// account actually has. A plain indexed read: callers that only need the list must not run the studio aggregation.
+async function readOfficialCategories({ creatorId, accountId, now = new Date() } = {}) {
+  const retained = addCalendarDays(now, -STANDARD_RETENTION_DAYS);
+  const owners = creatorId || accountId ? await Account.distinct('platformAccountId', {
+    platform: 'youtube', status: 'active',
+    ...(accountId ? { _id: accountId } : {}), ...(creatorId ? { creatorId } : {}),
+  }) : null;
+  return (await Content.distinct('officialCategory.label', {
+    ...(owners ? { ownerPlatformAccountId: { $in: owners.filter(Boolean) } } : {}),
+    platform: 'youtube', lastObservedAt: { $gt: retained },
+    'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
+  })).filter(Boolean).sort((left, right) => left.localeCompare(right));
+}
+
+// Which engine answers a studio read. The batched engine is the default; the aggregation remains for account sets too
+// large to resolve in memory and can be forced with UGC_STUDIO_ENGINE=aggregate. Both return the same $facet shape.
+function studioEngine(resolved, env = process.env) {
+  return resolved && env.UGC_STUDIO_ENGINE !== 'aggregate' ? 'batched' : 'aggregate';
+}
+
+async function readStudioAggregate({ input, query, resolved, terms, retention, sort, growthKey, relative, mode, from, calendar, dayBounds, maxTimeMS }) {
+  const { stages, activityRange } = makePipeline(input, query, resolved);
   // Internal stored-field text matching for creator discovery. Expired metadata never matches.
-  const retained = addCalendarDays(query.now, -STANDARD_RETENTION_DAYS);
   for (const term of terms) {
     const needle = regex(term);
     stages.push({ $match: { $or: [
       { 'content.title.value': needle },
-      { 'content.officialCategory.label': needle, 'content.officialCategory.retrievedAt': { $gt: retained } },
-      { 'content.nativeMetadata.tags': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
-      { 'content.nativeMetadata.topics': needle, 'content.nativeMetadata.retrievedAt': { $gt: retained } },
+      { 'content.officialCategory.label': needle, 'content.officialCategory.retrievedAt': { $gt: retention } },
+      { 'content.nativeMetadata.tags': needle, 'content.nativeMetadata.retrievedAt': { $gt: retention } },
+      { 'content.nativeMetadata.topics': needle, 'content.nativeMetadata.retrievedAt': { $gt: retention } },
     ] } });
   }
   const activityMatches = {
@@ -260,13 +268,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     classified: { classified: true, ...timestampMatch('classification.classifiedAt', activityRange) },
     awaiting: { awaitingEligible: true, ...timestampMatch('firstCollected', activityRange) },
   };
-  const sort = input.sort || 'publishedAt';
   const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt', likes: '$likes', comments: '$comments', views: '$views' };
-  if (!Object.hasOwn(sortPaths, sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
-    return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
-  }
-  const relative = sort === 'growthViewsPercent';
-  const growthKey = relative ? 'views' : sort.startsWith('growth') ? sort.slice(6).toLowerCase() : null;
   const previousValue = growthKey ? metric('previous.' + FIELDS[growthKey]) : null;
   const change = { $subtract: ['$' + growthKey, previousValue] };
   const ranking = growthKey ? { $cond: [{ $and: [
@@ -274,12 +276,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     { $lt: ['$previous.observedAt', '$snapshot.observedAt'] },
     ...(relative ? [{ $gt: [previousValue, 0] }] : []),
   ] }, relative ? { $divide: [change, previousValue] } : change, null] } : sortPaths[sort];
-  const mode = input.mode || 'published';
   const basis = { published: '$content.publishedAt', collected: '$firstCollected', updated: '$snapshot.observedAt', classified: '$classification.classifiedAt' }[mode];
-  const from = input.calendarFrom || input.day;
-  const to = input.calendarTo || input.day;
-  const calendar = !!(from && to);
-  const dayBounds = bounds(from, to);
   const active = input.activity ? [{ $match: { platform: 'instagram', ...activityMatches[input.activity] } }] : [];
   const modeStages = mode === 'updated' && calendar ? [
     lookup(Snapshot, '_id', 'contentId', 'days', [
@@ -326,11 +323,41 @@ async function readContentStudio(input, { terms = [] } = {}) {
       ]),
       { $project: { content: 1, snapshot: 1, previous: 1, classification: 1, association: 1, account: 1, creator: 1, platform: 1, firstCollected: 1, updatedEligible: 1, awaitingEligible: 1, audience: { $first: '$audience' } } },
     ],
-  } }]).allowDiskUse(true).option({ maxTimeMS: STUDIO_MAX_TIME_MS });
-  const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
+  } }]).allowDiskUse(true).option({ maxTimeMS });
+  return result;
+}
+
+// Validates a studio request and resolves its eligible accounts: { ok: false, code, message } or { ok: true, plan }.
+async function planStudio(input, { terms = [], accountIds = null } = {}) {
+  const normalized = normalizeQuery({ ...input, sort: 'publishedAt' });
+  if (normalized.ok) normalized.query.youtubeGenre = (await require('../policy/capabilities').readYouTubeGenreCapabilities()).classification;
+  if (!normalized.ok) return normalized;
+  if (!valid(input)) return { ok: false, code: 'invalid_query', message: 'The calendar or activity filters are invalid.' };
+  const { query } = normalized;
+  if (!input.observedAt) query.observedAt = query.now;
+  const sort = input.sort || 'publishedAt';
+  if (!SORTS.includes(sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
+    return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
+  }
+  const resolved = await resolveEligibleAccounts(input, query, accountIds);
+  const relative = sort === 'growthViewsPercent';
+  const from = input.calendarFrom || input.day;
+  const to = input.calendarTo || input.day;
+  return { ok: true, plan: {
+    input, query, resolved, terms, sort, relative,
+    growthKey: relative ? 'views' : sort.startsWith('growth') ? sort.slice(6).toLowerCase() : null,
+    mode: input.mode || 'published', from, calendar: Boolean(from && to), dayBounds: bounds(from, to),
+    activityRange: dateWindow(input.activityFrom, input.activityTo),
+    retention: addCalendarDays(query.now, -STANDARD_RETENTION_DAYS),
+    rules: { ACTIVITY, CLASSIFIABLE_FORMATS, UNCATEGORIZED }, maxTimeMS: STUDIO_MAX_TIME_MS,
+  } };
+}
+
+// Studio cards for page rows, whichever engine produced them.
+function presentItems(rows, { query, activityRange }, thumbnails) {
   const inActivity = (date) => date instanceof Date && (!activityRange.$gte || date >= activityRange.$gte)
     && (!activityRange.$lte || date <= activityRange.$lte) && date <= query.observedAt;
-  const items = result.items.map((row) => {
+  return rows.map((row) => {
     const youtube = row.platform === 'youtube';
     return {
       ...contentCard({ ...row, thumbnail: thumbnails.get(String(row._id)) }),
@@ -347,17 +374,18 @@ async function readContentStudio(input, { terms = [] } = {}) {
       observations: youtube ? [] : [row.previous, row.snapshot].filter(Boolean),
     };
   });
+}
+
+async function readContentStudio(input, { terms = [] } = {}) {
+  const planned = await planStudio(input, { terms });
+  if (!planned.ok) return planned;
+  const { plan } = planned;
+  const { query, sort } = plan;
+  const result = studioEngine(plan.resolved) === 'batched' ? await readStudioBatched(plan) : await readStudioAggregate(plan);
+  const thumbnails = await loadThumbnails(result.items.map((row) => row.content), query.now);
+  const items = presentItems(result.items, plan, thumbnails);
   const summary = result.summary[0] || {};
-  // The category dropdown offers only what the selected creator or account actually has.
-  const owners = input.creatorId || input.accountId ? await Account.distinct('platformAccountId', {
-    platform: 'youtube', status: 'active',
-    ...(input.accountId ? { _id: input.accountId } : {}), ...(input.creatorId ? { creatorId: input.creatorId } : {}),
-  }) : null;
-  const officialCategories = (await Content.distinct('officialCategory.label', {
-    ...(owners ? { ownerPlatformAccountId: { $in: owners.filter(Boolean) } } : {}),
-    platform: 'youtube', lastObservedAt: { $gt: retained },
-    'officialCategory.source': 'youtube', 'officialCategory.retrievedAt': { $gt: retained },
-  })).filter(Boolean).sort((left, right) => left.localeCompare(right));
+  const officialCategories = await readOfficialCategories({ creatorId: input.creatorId, accountId: input.accountId, now: query.now });
   return {
     ok: true, contractVersion: 1, studio: {
       summary: { ...summary, publishingCreators: result.publishingCreators[0]?.total || 0 },
@@ -371,4 +399,21 @@ async function readContentStudio(input, { terms = [] } = {}) {
   };
 }
 
-module.exports = { readContentStudio };
+// One studio page per account, each what readContentStudio({ ...input, accountId }) would list, from one batched read
+// instead of one studio read per account. { ok: false, ... } for an invalid request, else
+// { ok: true, pages: Map<accountId, { total, items }> }; accounts the studio does not list have no entry.
+async function readStudioPages(input, { terms = [], accountIds = [] } = {}) {
+  const planned = await planStudio(input, { terms, accountIds });
+  if (!planned.ok) return planned;
+  const { plan } = planned;
+  // accountIds bounds the resolved set far below MAX_RESOLVED_ACCOUNTS, so it always resolves.
+  if (!plan.resolved) throw new Error('Studio pages need a bounded account list.');
+  const pages = await readStudioBatched({ ...plan, perAccount: true });
+  const thumbnails = await loadThumbnails([...pages.values()].flatMap((page) => page.items.map((row) => row.content)), plan.query.now);
+  return { ok: true, pages: new Map([...pages.entries()].map(([accountId, page]) => [accountId, {
+    total: page.pageTotal[0]?.total || 0,
+    items: presentItems(page.items, plan, thumbnails),
+  }])) };
+}
+
+module.exports = { readContentStudio, readStudioPages, readOfficialCategories, studioEngine };

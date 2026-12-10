@@ -8,11 +8,11 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
 const creators = require('../creatorService');
 const { usable } = require('./metrics');
-const { readCreatorAnalytics } = require('./index');
+const { readCreatorDirectoryReports } = require('./index');
 const { publicPolicy, resolveCapabilities } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
 
-const ACCOUNT_COLLECTION_FALLBACK = 'ugc_creator_accounts';
+const QUERY_MS = 10000;
 
 function iso(value) {
   if (!value) return null;
@@ -52,74 +52,47 @@ function directoryAccount(report) {
   };
 }
 
-async function readAccountAndTrackingStats() {
-  const creatorCollection = UgcCreator.collection.collectionName;
-  const policyCollection = UgcSyncPolicy.collection.collectionName;
-  const rows = await UgcCreatorAccount.aggregate([
-    { $match: { status: 'active', deletionStatus: null } },
-    {
-      $lookup: {
-        from: creatorCollection,
-        localField: 'creatorId',
-        foreignField: '_id',
-        as: 'creator',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
-      },
-    },
-    { $match: { 'creator.0': { $exists: true } } },
-    {
-      $lookup: {
-        from: policyCollection,
-        localField: '_id',
-        foreignField: 'accountId',
-        as: 'policy',
-        pipeline: [{ $match: { platform: 'instagram' } }, { $project: { enabled: 1, paused: 1 } }],
-      },
-    },
-    { $unwind: { path: '$policy', preserveNullAndEmptyArrays: true } },
-    {
-      $addFields: {
-        isIgEligible: {
-          $and: [
-            { $eq: ['$platform', 'instagram'] },
-            { $eq: ['$identityStatus', 'verified'] },
-            { $ne: [{ $ifNull: ['$platformAccountId', ''] }, ''] },
-          ],
-        },
-      },
-    },
-    {
-      $group: {
-        _id: null,
-        totalRegisteredAccounts: { $sum: 1 },
-        instagramAccounts: { $sum: { $cond: [{ $eq: ['$platform', 'instagram'] }, 1, 0] } },
-        youtubeAccounts: { $sum: { $cond: [{ $eq: ['$platform', 'youtube'] }, 1, 0] } },
-        verifiedAccounts: { $sum: { $cond: [{ $eq: ['$identityStatus', 'verified'] }, 1, 0] } },
-        pendingVerificationAccounts: { $sum: { $cond: [{ $eq: ['$identityStatus', 'pending_verification'] }, 1, 0] } },
-        trackingEligible: { $sum: { $cond: ['$isIgEligible', 1, 0] } },
-        trackingPaused: { $sum: { $cond: [{ $and: ['$isIgEligible', { $eq: ['$policy.paused', true] }] }, 1, 0] } },
-        trackingEnabled: {
-          $sum: {
-            $cond: [
-              { $and: ['$isIgEligible', { $ne: ['$policy.paused', true] }, { $eq: ['$policy.enabled', true] }] },
-              1,
-              0,
-            ],
-          },
-        },
-      },
-    },
-  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
-  const stats = rows[0] || {};
-  const trackingEligible = stats.trackingEligible || 0;
-  const trackingPaused = stats.trackingPaused || 0;
-  const trackingEnabled = stats.trackingEnabled || 0;
+// The accounts that count on the overview: active, not deleted, and owned by an active creator. There is one row per
+// tracked account, so they are resolved once and applied as id lists. Joining every association and snapshot row back
+// to its account and creator (the earlier approach) cost two lookups per stored row and grew with the whole library.
+async function readEligibleAccounts() {
+  const [accounts, creatorRows] = await Promise.all([
+    UgcCreatorAccount.find({ status: 'active', deletionStatus: null })
+      .select('creatorId platform identityStatus platformAccountId').lean().maxTimeMS(QUERY_MS),
+    UgcCreator.find({ status: 'active' }).select('_id').lean().maxTimeMS(QUERY_MS),
+  ]);
+  const activeCreators = new Set(creatorRows.map((row) => String(row._id)));
+  return accounts.filter((account) => activeCreators.has(String(account.creatorId)));
+}
+
+function isTrackable(account) {
+  return account.platform === 'instagram'
+    && account.identityStatus === 'verified'
+    && account.platformAccountId != null
+    && account.platformAccountId !== '';
+}
+
+async function readAccountAndTrackingStats(accounts) {
+  const trackable = accounts.filter(isTrackable);
+  const policies = trackable.length
+    ? await UgcSyncPolicy.find({ accountId: { $in: trackable.map((account) => account._id) }, platform: 'instagram' })
+      .select('accountId enabled paused').lean().maxTimeMS(QUERY_MS)
+    : [];
+  const policyByAccount = new Map(policies.map((policy) => [String(policy.accountId), policy]));
+  let trackingPaused = 0;
+  let trackingEnabled = 0;
+  for (const account of trackable) {
+    const policy = policyByAccount.get(String(account._id));
+    if (policy && policy.paused === true) trackingPaused += 1;
+    else if (policy && policy.enabled === true) trackingEnabled += 1;
+  }
+  const trackingEligible = trackable.length;
   return {
-    totalRegisteredAccounts: stats.totalRegisteredAccounts || 0,
-    instagramAccounts: stats.instagramAccounts || 0,
-    youtubeAccounts: stats.youtubeAccounts || 0,
-    verifiedAccounts: stats.verifiedAccounts || 0,
-    pendingVerificationAccounts: stats.pendingVerificationAccounts || 0,
+    totalRegisteredAccounts: accounts.length,
+    instagramAccounts: accounts.filter((account) => account.platform === 'instagram').length,
+    youtubeAccounts: accounts.filter((account) => account.platform === 'youtube').length,
+    verifiedAccounts: accounts.filter((account) => account.identityStatus === 'verified').length,
+    pendingVerificationAccounts: accounts.filter((account) => account.identityStatus === 'pending_verification').length,
     trackingEligible,
     trackingPaused,
     trackingEnabled,
@@ -127,119 +100,70 @@ async function readAccountAndTrackingStats() {
   };
 }
 
-async function readCollectedContentStats() {
-  const creatorCollection = UgcCreator.collection.collectionName;
-  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
+// Distinct content linked to the given accounts. The unique {accountId, contentId} index covers the scan, so no
+// association document is read and nothing is joined.
+async function countDistinctContent(accountIds) {
+  if (!accountIds.length) return 0;
   const rows = await UgcContentAssociation.aggregate([
-    {
-      $lookup: {
-        from: accountCollection,
-        localField: 'accountId',
-        foreignField: '_id',
-        as: 'acct',
-        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1, platform: 1 } }],
-      },
-    },
-    { $unwind: '$acct' },
-    {
-      $lookup: {
-        from: creatorCollection,
-        localField: 'acct.creatorId',
-        foreignField: '_id',
-        as: 'creator',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
-      },
-    },
-    { $match: { 'creator.0': { $exists: true } } },
-    {
-      $facet: {
-        total: [{ $group: { _id: '$contentId' } }, { $count: 'count' }],
-        byPlatform: [
-          { $group: { _id: { platform: '$acct.platform', contentId: '$contentId' } } },
-          { $group: { _id: '$_id.platform', count: { $sum: 1 } } },
-        ],
-      },
-    },
-  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
-  const facet = rows[0] || {};
-  const byPlat = new Map((facet.byPlatform || []).map((item) => [item._id, item.count]));
-  return {
-    collectedContent: facet.total && facet.total[0] ? facet.total[0].count : 0,
-    collectedInstagram: byPlat.get('instagram') || 0,
-    collectedYouTube: byPlat.get('youtube') || 0,
-  };
+    { $match: { accountId: { $in: accountIds } } },
+    { $group: { _id: '$contentId' } },
+    { $count: 'count' },
+  ]).option({ allowDiskUse: true, maxTimeMS: QUERY_MS });
+  return rows[0] ? rows[0].count : 0;
 }
 
-async function readLatestSnapshotTime(Model) {
-  const creatorCollection = UgcCreator.collection.collectionName;
-  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
+async function readCollectedContentStats(accounts) {
+  const idsOn = (platform) => accounts.filter((account) => account.platform === platform).map((account) => account._id);
+  const [collectedContent, collectedInstagram, collectedYouTube] = await Promise.all([
+    countDistinctContent(accounts.map((account) => account._id)),
+    countDistinctContent(idsOn('instagram')),
+    countDistinctContent(idsOn('youtube')),
+  ]);
+  return { collectedContent, collectedInstagram, collectedYouTube };
+}
+
+async function readLatestSnapshotTime(Model, accountIds) {
+  if (!accountIds.length) return null;
   const rows = await Model.aggregate([
-    { $sort: { observedAt: -1 } },
-    {
-      $lookup: {
-        from: accountCollection,
-        localField: 'accountId',
-        foreignField: '_id',
-        as: 'acct',
-        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1 } }],
-      },
-    },
-    { $unwind: '$acct' },
-    {
-      $lookup: {
-        from: creatorCollection,
-        localField: 'acct.creatorId',
-        foreignField: '_id',
-        as: 'creator',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
-      },
-    },
-    { $match: { 'creator.0': { $exists: true } } },
-    { $limit: 1 },
-    { $project: { observedAt: 1 } },
-  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+    { $match: { accountId: { $in: accountIds } } },
+    { $group: { _id: null, observedAt: { $max: '$observedAt' } } },
+  ]).option({ allowDiskUse: true, maxTimeMS: QUERY_MS });
   return rows[0] ? rows[0].observedAt : null;
 }
 
-async function readProviderReportedRows() {
-  const creatorCollection = UgcCreator.collection.collectionName;
-  const accountCollection = UgcCreatorAccount.collection.collectionName || ACCOUNT_COLLECTION_FALLBACK;
-  return UgcAccountMetricSnapshot.aggregate([
+async function readProviderReportedRows(accounts) {
+  if (!accounts.length) return [];
+  const platformById = new Map(accounts.map((account) => [String(account._id), account.platform]));
+  const rows = await UgcAccountMetricSnapshot.aggregate([
+    { $match: { accountId: { $in: accounts.map((account) => account._id) } } },
     { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
     { $group: { _id: '$accountId', contentCount: { $first: '$contentCount' }, observedAt: { $first: '$observedAt' } } },
-    {
-      $lookup: {
-        from: accountCollection,
-        localField: '_id',
-        foreignField: '_id',
-        as: 'acct',
-        pipeline: [{ $match: { status: 'active', deletionStatus: null } }, { $project: { creatorId: 1, platform: 1 } }],
-      },
-    },
-    { $unwind: '$acct' },
-    {
-      $lookup: {
-        from: creatorCollection,
-        localField: 'acct.creatorId',
-        foreignField: '_id',
-        as: 'creator',
-        pipeline: [{ $match: { status: 'active' } }, { $project: { _id: 1 } }],
-      },
-    },
-    { $match: { 'creator.0': { $exists: true } } },
-    { $project: { _id: 1, platform: '$acct.platform', contentCount: 1, observedAt: 1 } },
-  ]).option({ allowDiskUse: true, maxTimeMS: 10000 });
+  ]).option({ allowDiskUse: true, maxTimeMS: QUERY_MS });
+  return rows.map((row) => ({
+    _id: row._id,
+    platform: platformById.get(String(row._id)),
+    contentCount: row.contentCount,
+    observedAt: row.observedAt,
+  }));
 }
 
 async function readAnalyticsOverview(input) {
   const [activeCreators, accountStats, collectedStats, latestAccountAt, latestContentAt, providerRows] = await Promise.all([
     creators.listCreators({ status: 'active', directory: 'true', limit: '1' }).then((result) => result.total),
-    readAccountAndTrackingStats(),
-    readCollectedContentStats(),
-    readLatestSnapshotTime(UgcAccountMetricSnapshot),
-    readLatestSnapshotTime(UgcContentMetricSnapshot),
-    readProviderReportedRows(),
-  ]);
+    // The eligible accounts are read once; every figure below is then a direct read of its own collection.
+    readEligibleAccounts().then(async (accounts) => {
+      const ids = accounts.map((account) => account._id);
+      return Promise.all([
+        readAccountAndTrackingStats(accounts),
+        readCollectedContentStats(accounts),
+        readLatestSnapshotTime(UgcAccountMetricSnapshot, ids),
+        readLatestSnapshotTime(UgcContentMetricSnapshot, ids),
+        readProviderReportedRows(accounts),
+      ]);
+    }),
+  ]).then(([total, [accountStats, collectedStats, latestAccountAt, latestContentAt, providerRows]]) => (
+    [total, accountStats, collectedStats, latestAccountAt, latestContentAt, providerRows]
+  ));
   const now = input && input.now ? input.now() : new Date();
   const capabilities = input && input.operational === true ? resolveCapabilities({ approval: input.approval }) : null;
   let providerReported = 0;
@@ -309,26 +233,27 @@ async function readAnalyticsDirectory(input) {
     page: String((input && input.page) || 1),
     limit: String((input && input.pageSize) || 10),
   });
+  // One batched read for the whole page. A creator that cannot be read is left out, as before.
+  const reports = await readCreatorDirectoryReports(listed.creators, {
+    now: input && input.now,
+    timezone: input && input.timezone,
+    observedAt: input && input.observedAt,
+    platform: input && input.platform,
+    operational: input && input.operational === true,
+    approval: input && input.approval,
+  });
   const rows = [];
   for (const creator of listed.creators) {
-    const report = await readCreatorAnalytics({
-      creatorId: creator.id,
-      now: input && input.now,
-      timezone: input && input.timezone,
-      observedAt: input && input.observedAt,
-      platform: input && input.platform,
-      operational: input && input.operational === true,
-      approval: input && input.approval,
-    });
-    if (!report.ok) continue;
+    const report = reports.get(String(creator.id));
+    if (!report) continue;
     rows.push({
       creatorId: creator.id,
       displayName: creator.displayName,
       status: creator.status,
-      accountCount: report.creatorOverview.accountCount,
-      collected: report.creatorOverview.collected,
-      truncated: report.creatorOverview.truncated,
-      accounts: report.creatorOverview.accounts.map(directoryAccount),
+      accountCount: report.accountCount,
+      collected: report.collected,
+      truncated: report.truncated,
+      accounts: report.accounts.map(directoryAccount),
     });
   }
   return {
@@ -344,4 +269,5 @@ async function readAnalyticsDirectory(input) {
 module.exports = {
   readAnalyticsOverview,
   readAnalyticsDirectory,
+  directoryAccount,
 };

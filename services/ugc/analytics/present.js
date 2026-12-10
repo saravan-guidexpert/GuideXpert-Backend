@@ -429,8 +429,27 @@ function buildReport(bundle, items, query) {
   };
 }
 
+// What one directory row shows: account overview, engagement and data quality. The other report sections
+// (content listing, growth series, posting and format breakdowns) need history that a directory does not load.
+function buildDirectoryReport(bundle, items, query) {
+  const latest = latestSnapshot(bundle.accountSnapshots, query.observedAt);
+  const scoped = {
+    ...query,
+    truncated: bundle.truncated,
+    matchedCount: bundle.matchedCount,
+    excludedWithoutObservation: bundle.excludedWithoutObservation || 0,
+  };
+  return {
+    contractVersion: 1,
+    accountOverview: accountOverview(bundle, items, query),
+    engagement: engagementReport(items, latest, bundle.account.platform),
+    dataQuality: dataQuality(items, bundle.accountSnapshots, latest && latest.contentCount, scoped),
+  };
+}
+
 module.exports = {
   buildReport,
+  buildDirectoryReport,
   formatName,
   latestSnapshot,
   contentCard,

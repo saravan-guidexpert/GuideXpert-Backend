@@ -8,90 +8,112 @@ const AccountSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const ContentSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const { publicPolicy } = require('../policy/capabilities');
 const { STANDARD_RETENTION_DAYS, addCalendarDays } = require('../policy/retention');
+const { mapInChunks } = require('./chunks');
 
-function lookup(model, localField, foreignField, as, pipeline) {
-  return { $lookup: { from: model.collection.name, localField, foreignField, as, pipeline } };
+const QUERY_MS = 10000;
+
+// A metric counts only when the provider reported a real number (including a reported zero).
+function counted(metric) {
+  return Boolean(metric)
+    && (metric.availability === 'present' || metric.availability === 'zero')
+    && typeof metric.value === 'number';
 }
 
-const numericMetric = (field) => ({
-  $and: [{ $in: ['$' + field + '.availability', ['present', 'zero']] }, { $isNumber: '$' + field + '.value' }],
-});
-
-function snapshotLookup(model, localField, foreignField, cutoff, now, fields, match = {}) {
-  return lookup(model, localField, foreignField, 'snapshot', [
-    { $match: { observedAt: { $gt: cutoff, $lte: now }, ...match } },
-    { $sort: { observedAt: -1, _id: -1 } },
-    { $limit: 1 },
-    { $project: { observedAt: 1, ...fields } },
-  ]);
+function later(current, candidate) {
+  if (!candidate) return current;
+  return !current || new Date(candidate) > new Date(current) ? candidate : current;
 }
 
+// Read as a set: the connected channels are a small list that is resolved once, and the video and snapshot rows are read
+// by id in bounded batches. The earlier version joined every association row to its account, creator, video and
+// snapshot with a correlated lookup (four per row), so it took seconds on a library of a few tens of thousands of videos.
 async function readYouTubeOverview({ now = new Date() } = {}) {
   const cutoff = addCalendarDays(now, -STANDARD_RETENTION_DAYS);
-  const options = { maxTimeMS: 10000, allowDiskUse: true };
-  const [accountRows, sampleRows] = await Promise.all([
-    Account.aggregate([
-      { $match: { status: 'active', platform: 'youtube', deletionStatus: null } },
-      lookup(Creator, 'creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { _id: 1 } }]),
-      { $match: { 'creator.0': { $exists: true } } },
-      snapshotLookup(AccountSnapshot, '_id', 'accountId', cutoff, now, { contentCount: 1 }, { platform: 'youtube' }),
-      { $unwind: { path: '$snapshot', preserveNullAndEmptyArrays: true } },
-      { $set: { hasReported: numericMetric('snapshot.contentCount') } },
-      { $group: {
-        _id: null,
-        connectedChannels: { $sum: 1 },
-        verifiedChannels: { $sum: { $cond: [{ $eq: ['$identityStatus', 'verified'] }, 1, 0] } },
-        reportedVideos: { $sum: { $cond: ['$hasReported', '$snapshot.contentCount.value', 0] } },
-        reportingChannels: { $sum: { $cond: ['$hasReported', 1, 0] } },
-        latestObservedAt: { $max: '$snapshot.observedAt' },
-      } },
-    ]).option(options),
-    Association.aggregate([
-      { $match: { platform: 'youtube' } },
-      lookup(Account, 'accountId', '_id', 'account', [{ $match: { platform: 'youtube', status: 'active', deletionStatus: null } }, { $project: { creatorId: 1 } }]),
-      { $unwind: '$account' },
-      lookup(Creator, 'account.creatorId', '_id', 'creator', [{ $match: { status: 'active' } }, { $project: { _id: 1 } }]),
-      { $match: { 'creator.0': { $exists: true } } },
-      { $group: { _id: '$contentId', channels: { $addToSet: '$accountId' } } },
-      lookup(Content, '_id', '_id', 'content', [{ $match: {
-        platform: 'youtube', lastObservedAt: { $gt: cutoff, $lte: now },
-        $or: [{ publishedAt: null }, { publishedAt: { $lte: now } }],
-      } }, { $project: { publishedAt: 1 } }]),
-      { $unwind: '$content' },
-      snapshotLookup(ContentSnapshot, '_id', 'contentId', cutoff, now, { viewCount: 1 }),
-      { $unwind: '$snapshot' },
-      { $set: { hasViews: numericMetric('snapshot.viewCount') } },
-      { $facet: {
-        counts: [{ $group: {
-          _id: null, collectedVideos: { $sum: 1 }, videosWithViews: { $sum: { $cond: ['$hasViews', 1, 0] } },
-          latestObservedAt: { $max: '$snapshot.observedAt' }, latestPublishedAt: { $max: '$content.publishedAt' },
-        } }],
-        channels: [
-          { $unwind: '$channels' },
-          { $group: { _id: '$channels', hasViews: { $max: { $cond: ['$hasViews', 1, 0] } } } },
-          { $group: { _id: null, channelsWithSamples: { $sum: 1 }, channelsWithViews: { $sum: '$hasViews' } } },
-        ],
-      } },
-    ]).option(options),
+  const [accounts, creatorRows] = await Promise.all([
+    Account.find({ status: 'active', platform: 'youtube', deletionStatus: null })
+      .select('creatorId identityStatus').lean().maxTimeMS(QUERY_MS),
+    Creator.find({ status: 'active' }).select('_id').lean().maxTimeMS(QUERY_MS),
   ]);
-  const accounts = accountRows[0] || {};
-  const sample = sampleRows[0]?.counts[0] || {};
-  const coverage = sampleRows[0]?.channels[0] || {};
-  const latestObservedAt = [accounts.latestObservedAt, sample.latestObservedAt].filter(Boolean).sort((a, b) => b - a)[0] || null;
+  const activeCreators = new Set(creatorRows.map((row) => String(row._id)));
+  const channels = accounts.filter((account) => activeCreators.has(String(account.creatorId)));
+  const channelIds = channels.map((account) => account._id);
+
+  const [accountSnapshots, links] = channelIds.length ? await Promise.all([
+    AccountSnapshot.aggregate([
+      { $match: { accountId: { $in: channelIds }, platform: 'youtube', observedAt: { $gt: cutoff, $lte: now } } },
+      { $sort: { accountId: 1, observedAt: -1, _id: -1 } },
+      { $group: { _id: '$accountId', observedAt: { $first: '$observedAt' }, contentCount: { $first: '$contentCount' } } },
+    ]).option({ allowDiskUse: true, maxTimeMS: QUERY_MS }),
+    Association.find({ platform: 'youtube', accountId: { $in: channelIds } })
+      .select({ accountId: 1, contentId: 1, _id: 0 }).lean().maxTimeMS(QUERY_MS),
+  ]) : [[], []];
+
+  const latestByChannel = new Map(accountSnapshots.map((row) => [String(row._id), row]));
+  let reportedVideos = 0;
+  let reportingChannels = 0;
+  let accountLatest = null;
+  for (const channel of channels) {
+    const snapshot = latestByChannel.get(String(channel._id));
+    if (!snapshot) continue;
+    accountLatest = later(accountLatest, snapshot.observedAt);
+    if (counted(snapshot.contentCount)) {
+      reportedVideos += snapshot.contentCount.value;
+      reportingChannels += 1;
+    }
+  }
+
+  const channelsByContent = new Map();
+  const contentObjectIds = new Map();
+  for (const link of links) {
+    const key = String(link.contentId);
+    if (!channelsByContent.has(key)) channelsByContent.set(key, new Set());
+    channelsByContent.get(key).add(String(link.accountId));
+    contentObjectIds.set(key, link.contentId);
+  }
+  const videos = await mapInChunks([...contentObjectIds.values()], (ids) => Content.find({
+    _id: { $in: ids },
+    platform: 'youtube',
+    lastObservedAt: { $gt: cutoff, $lte: now },
+    $or: [{ publishedAt: null }, { publishedAt: { $lte: now } }],
+  }).select('publishedAt').lean().maxTimeMS(QUERY_MS));
+  const publishedAt = new Map(videos.map((row) => [String(row._id), row.publishedAt]));
+  const snapshots = await mapInChunks(videos.map((row) => row._id), (ids) => ContentSnapshot.aggregate([
+    { $match: { contentId: { $in: ids }, observedAt: { $gt: cutoff, $lte: now } } },
+    { $sort: { contentId: 1, observedAt: -1, _id: -1 } },
+    { $group: { _id: '$contentId', observedAt: { $first: '$observedAt' }, viewCount: { $first: '$viewCount' } } },
+  ]).option({ allowDiskUse: true, maxTimeMS: QUERY_MS }));
+
+  let collectedVideos = 0;
+  let videosWithViews = 0;
+  let sampleLatest = null;
+  let latestPublishedAt = null;
+  const channelHasViews = new Map();
+  for (const snapshot of snapshots) {
+    const hasViews = counted(snapshot.viewCount);
+    collectedVideos += 1;
+    if (hasViews) videosWithViews += 1;
+    sampleLatest = later(sampleLatest, snapshot.observedAt);
+    latestPublishedAt = later(latestPublishedAt, publishedAt.get(String(snapshot._id)));
+    for (const channel of channelsByContent.get(String(snapshot._id)) || []) {
+      channelHasViews.set(channel, Boolean(channelHasViews.get(channel)) || hasViews);
+    }
+  }
+
+  const latestObservedAt = [accountLatest, sampleLatest].filter(Boolean).sort((a, b) => b - a)[0] || null;
   return {
     ok: true,
     contractVersion: 1,
     youtubeOverview: {
-      connectedChannels: accounts.connectedChannels || 0,
-      verifiedChannels: accounts.verifiedChannels || 0,
-      reportedVideos: accounts.reportingChannels ? accounts.reportedVideos : null,
-      reportingChannels: accounts.reportingChannels || 0,
-      collectedVideos: sample.collectedVideos || 0,
-      videosWithViews: sample.videosWithViews || 0,
-      channelsWithSamples: coverage.channelsWithSamples || 0,
-      channelsWithViews: coverage.channelsWithViews || 0,
+      connectedChannels: channels.length,
+      verifiedChannels: channels.filter((account) => account.identityStatus === 'verified').length,
+      reportedVideos: reportingChannels ? reportedVideos : null,
+      reportingChannels,
+      collectedVideos,
+      videosWithViews,
+      channelsWithSamples: channelHasViews.size,
+      channelsWithViews: [...channelHasViews.values()].filter(Boolean).length,
       latestObservedAt,
-      latestPublishedAt: sample.latestPublishedAt || null,
+      latestPublishedAt: latestPublishedAt || null,
     },
     youtubePolicy: publicPolicy(),
   };

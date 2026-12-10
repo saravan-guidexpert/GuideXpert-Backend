@@ -27,8 +27,14 @@ const {
 
 const MAX_RANGE_MS = 366 * 24 * 60 * 60 * 1000;
 const MAX_ACCOUNT_SNAPSHOTS = 120;
+// Every account observation of a comparison window (at most 366 days, collected a few times a day). Read newest
+// first, so the comparison pair is always the newest even past this bound.
+const MAX_WINDOW_ACCOUNT_SNAPSHOTS = 1500;
+// Newest observations kept per post for its momentum series (momentum reads the last three).
+const HISTORY_PER_POST = 20;
+// Accounts of one creator compared at a time.
+const ACCOUNT_CONCURRENCY = 4;
 const MAX_CONTENT = 50;
-const MAX_CONTENT_SNAPSHOTS = 400;
 const MAX_PAGE_SIZE = 25;
 
 function failure(code, message) {
@@ -67,19 +73,6 @@ const COLLECTION_GRACE_MS = 2 * 60 * 1000;
 
 function collectionEnd(at) {
   return new Date(new Date(at).getTime() + COLLECTION_GRACE_MS);
-}
-
-function snapshotAt(rows, at, after) {
-  const target = collectionEnd(at).getTime();
-  const floor = after == null ? null : new Date(after).getTime();
-  let chosen = null;
-  for (const row of rows) {
-    const time = new Date(row.observedAt).getTime();
-    if (time > target) continue;
-    if (floor != null && time <= floor) continue;
-    if (!chosen || time >= new Date(chosen.observedAt).getTime()) chosen = row;
-  }
-  return chosen;
 }
 
 function asItem(content, association, snapshot, history) {
@@ -139,12 +132,13 @@ async function buildAccountPerformance(account, input) {
   if (!COMPARISONS.includes(comparison)) return failure('invalid_query', 'The comparison is not valid.');
   const bounds = rangeArgs(input, now);
   if (!bounds.ok) return bounds;
-  const snapshots = await UgcAccountMetricSnapshot.find({
+  // Newest first, then oldest first: reading the oldest rows of a long window made a weeks-old pair the "latest".
+  const snapshots = (await UgcAccountMetricSnapshot.find({
     accountId: account._id,
     observedAt: { $gte: bounds.from, $lte: bounds.to },
-  }).sort({ observedAt: 1 }).limit(MAX_ACCOUNT_SNAPSHOTS)
+  }).sort({ observedAt: -1, _id: -1 }).limit(MAX_WINDOW_ACCOUNT_SNAPSHOTS)
     .select('observedAt followerCount followingCount contentCount')
-    .lean();
+    .lean()).reverse();
   const pair = selectAccountPair(snapshots, comparison, { from: input.from, to: input.to });
   if (pair.status !== 'present') {
     return {
@@ -172,31 +166,35 @@ async function buildAccountPerformance(account, input) {
       .lean()
     : [];
   const contentById = new Map(contents.map((row) => [String(row._id), row]));
-  const contentSnapshots = contentIds.length
-    ? await UgcContentMetricSnapshot.find({
-      contentId: { $in: contentIds },
-      accountId: account._id,
-      observedAt: { $gte: bounds.from, $lte: collectionEnd(pair.to.observedAt) },
-    }).sort({ observedAt: 1 }).limit(MAX_CONTENT_SNAPSHOTS)
-      .select('contentId observedAt likeCount commentCount viewCount')
-      .lean()
-    : [];
-  const byContent = new Map();
-  for (const row of contentSnapshots) {
-    const key = String(row.contentId);
-    const list = byContent.get(key) || [];
-    list.push(row);
-    byContent.set(key, list);
-  }
+  // Per post: its newest observations up to the latest collection, and its newest observation up to the previous
+  // one. (A single read of the window's oldest rows, capped for all posts together, left out the recent
+  // observations the comparison is about once a window held more than a few days of collections.)
+  const fields = { _id: '$_id', contentId: '$contentId', observedAt: '$observedAt', likeCount: '$likeCount', commentCount: '$commentCount', viewCount: '$viewCount' };
+  const upTo = (end) => ({ contentId: { $in: contentIds }, accountId: account._id, observedAt: { $gte: bounds.from, $lte: collectionEnd(end) } });
+  const newestFirst = { observedAt: -1, _id: -1 };
+  const [recentRows, previousRows] = contentIds.length ? await Promise.all([
+    UgcContentMetricSnapshot.aggregate([
+      { $match: upTo(pair.to.observedAt) },
+      { $group: { _id: '$contentId', rows: { $topN: { n: HISTORY_PER_POST, sortBy: newestFirst, output: fields } } } },
+    ]).option({ maxTimeMS: 15000 }),
+    UgcContentMetricSnapshot.aggregate([
+      { $match: upTo(pair.from.observedAt) },
+      { $group: { _id: '$contentId', row: { $top: { sortBy: newestFirst, output: fields } } } },
+    ]).option({ maxTimeMS: 15000 }),
+  ]) : [[], []];
+  const recentByContent = new Map(recentRows.map((row) => [String(row._id), row.rows]));
+  const previousByContent = new Map(previousRows.map((row) => [String(row._id), row.row]));
+  const fromTime = new Date(pair.from.observedAt).getTime();
   const previousItems = [];
   const latestItems = [];
   for (const association of associations) {
     const content = contentById.get(String(association.contentId));
     if (!content) continue;
-    const series = byContent.get(String(association.contentId)) || [];
-    const previous = snapshotAt(series, pair.from.observedAt, null);
-    const latest = snapshotAt(series, pair.to.observedAt, pair.from.observedAt);
-    const history = historyFor(series.filter((row) => new Date(row.observedAt) <= collectionEnd(pair.to.observedAt)));
+    const recent = recentByContent.get(String(association.contentId)) || [];
+    // Each post's newest observation up to the previous collection, and its newest one after it, up to the latest.
+    const previous = previousByContent.get(String(association.contentId)) || null;
+    const latest = recent.length && new Date(recent[0].observedAt).getTime() > fromTime ? recent[0] : null;
+    const history = historyFor([...recent].reverse());
     const base = { ...content, relationship: association.relationship };
     if (previous) previousItems.push(asItem(base, association, previous, history));
     if (latest) latestItems.push(asItem(base, association, latest, history));
@@ -381,12 +379,13 @@ async function readContentPerformance(input = {}) {
   const now = input.now instanceof Date ? input.now : new Date();
   const bounds = rangeArgs(input, now);
   if (!bounds.ok) return bounds;
-  const snapshots = await UgcContentMetricSnapshot.find({
+  // The newest observations of the window, oldest first: previous and latest are the last two.
+  const snapshots = (await UgcContentMetricSnapshot.find({
     contentId: content._id,
     observedAt: { $gte: bounds.from, $lte: bounds.to },
-  }).sort({ observedAt: 1 }).limit(MAX_ACCOUNT_SNAPSHOTS)
+  }).sort({ observedAt: -1, _id: -1 }).limit(MAX_ACCOUNT_SNAPSHOTS)
     .select('observedAt likeCount commentCount viewCount')
-    .lean();
+    .lean()).reverse();
   const points = historyFor(snapshots);
   const viewPoints = snapshots
     .map((row) => ({ observedAt: row.observedAt, value: usable(row.viewCount) }))
@@ -437,10 +436,16 @@ async function readCreatorPerformance(input = {}) {
     .limit(20)
     .select('platform handle status creatorId')
     .lean();
-  const performances = [];
-  for (const account of accounts) {
-    performances.push(await buildAccountPerformance(account, { ...input, comparison: input.comparison || 'previous_latest' }));
-  }
+  // A few accounts at a time instead of one after another; results keep the account order.
+  const performances = new Array(accounts.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, accounts.length) }, async () => {
+    while (next < accounts.length) {
+      const index = next;
+      next += 1;
+      performances[index] = await buildAccountPerformance(accounts[index], { ...input, comparison: input.comparison || 'previous_latest' });
+    }
+  }));
   return {
     ok: true,
     creatorId: String(creator._id),
