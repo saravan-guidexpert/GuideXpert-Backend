@@ -7,6 +7,7 @@ const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapshot');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const { validatePermalink } = require('../permalink');
+const { signedThumbnailPath, storedThumbnailIds } = require('../media/thumbnailStore');
 
 const THUMB_HOSTS = new Set([
   'i.ytimg.com',
@@ -148,6 +149,13 @@ function thumbnailFromExecution(item, now) {
   return permittedThumbnail(raw, now);
 }
 
+// The saved copy stands in when the provider's link is gone or has expired.
+function withStoredCopy(thumbnail, contentId, stored, now) {
+  if (thumbnail.availability === 'present' || !stored) return thumbnail;
+  const url = signedThumbnailPath(contentId, now);
+  return url ? { url, availability: 'present' } : thumbnail;
+}
+
 function slidesFromExecution(item, now) {
   const slides = Array.isArray(item && item.carouselSlides) ? item.carouselSlides : [];
   const urls = [];
@@ -205,7 +213,7 @@ function storedReviewPreview(content, context = {}, now = new Date()) {
     comments: countMetric(snapshot && snapshot.commentCount),
     views: countMetric(snapshot && snapshot.viewCount),
     hashtags: hashtagsFromCaption(caption),
-    thumbnail: thumbnailFromExecution(context.executionItem, now),
+    thumbnail: withStoredCopy(thumbnailFromExecution(context.executionItem, now), content._id, context.storedThumbnail, now),
     carouselThumbnails: slidesFromExecution(context.executionItem, now),
     creators,
     influencers: creators.map((row) => row.displayName).filter(Boolean),
@@ -251,7 +259,7 @@ async function loadReviewContext(contents) {
   const ids = docs.map((row) => row._id).filter(Boolean);
   const context = new Map();
   if (!ids.length) return context;
-  const [associations, snapshots, executions] = await Promise.all([
+  const [associations, snapshots, executions, storedThumbnails] = await Promise.all([
     UgcContentAssociation.find({ contentId: { $in: ids } }).select('contentId creatorId accountId').lean(),
     UgcContentMetricSnapshot.aggregate([
       { $match: { contentId: { $in: ids } } },
@@ -266,6 +274,7 @@ async function loadReviewContext(contents) {
       },
     ]),
     loadExecutionPreviews(docs.map((row) => row.lastSourceExecutionId).filter(Boolean)),
+    storedThumbnailIds(ids),
   ]);
   const creatorIds = [...new Set(associations.map((row) => String(row.creatorId)))];
   const accountIds = [...new Set(associations.map((row) => String(row.accountId)).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
@@ -302,6 +311,7 @@ async function loadReviewContext(contents) {
       creators: creatorRows,
       snapshot: snapshotByContent.get(key) || null,
       executionItem,
+      storedThumbnail: storedThumbnails.has(key),
     });
   }
   return context;
@@ -314,13 +324,15 @@ async function loadReviewContext(contents) {
 async function loadThumbnails(contents, now = new Date()) {
   const docs = Array.isArray(contents) ? contents : [];
   const result = new Map();
-  const executionIds = docs.map((row) => row.lastSourceExecutionId).filter(Boolean);
-  if (!executionIds.length) return result;
-  const executions = await loadExecutionPreviews(executionIds);
+  if (!docs.length) return result;
+  const [executions, stored] = await Promise.all([
+    loadExecutionPreviews(docs.map((row) => row.lastSourceExecutionId).filter(Boolean)),
+    storedThumbnailIds(docs.map((row) => row._id).filter(Boolean)),
+  ]);
   for (const content of docs) {
     const items = content.lastSourceExecutionId ? executions.get(String(content.lastSourceExecutionId)) : null;
     const item = matchExecutionItem(items, content.platformContentId);
-    result.set(String(content._id), thumbnailFromExecution(item, now));
+    result.set(String(content._id), withStoredCopy(thumbnailFromExecution(item, now), content._id, stored.has(String(content._id)), now));
   }
   return result;
 }

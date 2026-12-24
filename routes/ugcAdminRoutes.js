@@ -9,6 +9,7 @@ const requireUgcEnabled = require('../services/ugc/requireUgcEnabled');
 const { UgcError } = require('../services/ugc/errors');
 const { requestContext, scalarQuery, wrapHandler } = require('../services/ugc/http/failure');
 const creators = require('../services/ugc/creatorService');
+const { validSignature } = require('../services/ugc/media/thumbnailStore');
 const analyticsRoutes = require('./ugcAnalyticsRoutes');
 const operationsRoutes = require('./ugcOperationsRoutes');
 const onboardingRoutes = require('./ugcOnboardingRoutes');
@@ -31,6 +32,24 @@ function rejectWritableBody(body) {
     throw new UgcError('unknown_field', 400, 'The request contains a field that cannot be written.');
   }
 }
+
+// Saved post images. No admin token (an <img> cannot send one): the signed address, issued only inside
+// authenticated responses, is the permission.
+router.get('/thumbnail/:contentId', requireUgcEnabled, handle(async (req, res) => {
+  if (!validSignature(req.params.contentId, req.query.e, req.query.s)) {
+    throw new UgcError('not_found', 404, 'The image is not available.');
+  }
+  const UgcContentThumbnail = require('../models/UgcContentThumbnail');
+  const image = await UgcContentThumbnail.findById(req.params.contentId);
+  if (!image) throw new UgcError('not_found', 404, 'The image is not available.');
+  res.set({
+    'Content-Type': image.contentType,
+    'Cache-Control': 'private, max-age=86400',
+    'X-Content-Type-Options': 'nosniff',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+  });
+  res.status(200).send(image.data);
+}));
 
 router.get('/status', requireAdmin, sectionGate, (req, res) => {
   const access = Array.isArray(req.admin.sectionAccess) ? req.admin.sectionAccess : [];

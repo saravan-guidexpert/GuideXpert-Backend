@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const { recordAccountSyncOutcome } = require('./accountSyncStatus');
+const { captureThumbnails } = require('../media/thumbnailStore');
 const UgcProviderExecution = require('../../../models/UgcProviderExecution');
 const UgcIngestion = require('../../../models/UgcIngestion');
 const { sanitizeError } = require('../execution/sanitize');
@@ -288,6 +289,9 @@ async function runClaimed(ingestion, token, execution, plan, options) {
   const status = failures.length === 0 ? 'completed' : completed.size > 0 ? 'partially_completed' : 'failed';
   const finished = await finish(recorded.ingestion, token, status, failures[0] ? failures[0].code : null, failures[0] ? failures[0].message : null, options);
   if (finished && finished.status === status) {
+    if (account.platform === 'instagram') {
+      await captureThumbnails(execution.result && execution.result.content, { fetchImage: options.fetchImage });
+    }
     try {
       await recordAccountSyncOutcome(account._id, status, options.clock ? options.clock() : new Date());
     } catch {
