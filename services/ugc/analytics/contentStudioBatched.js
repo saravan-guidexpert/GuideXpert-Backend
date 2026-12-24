@@ -211,7 +211,7 @@ async function readStudioBatched(plan) {
     ]).option(options)),
     mapInChunks(youtubeIds, (ids) => Snapshot.aggregate([
       { $match: { contentId: { $in: ids }, observedAt: { $lte: query.observedAt } } },
-      { $group: { _id: '$contentId', latest: latest({ _id: '$_id', observedAt: '$observedAt' }) } },
+      { $group: { _id: '$contentId', latest: latest({ _id: '$_id', observedAt: '$observedAt', likes: metric('likeCount'), comments: metric('commentCount'), views: metric('viewCount') }) } },
     ]).option(options)),
     mapInChunks(query.youtubeGenre ? allIds : instagramIds, (ids) => Classification.find({ contentId: { $in: ids }, ...classificationFilter })
       .select(CLASSIFICATION_FIELDS).lean().maxTimeMS(maxTimeMS)),
@@ -351,7 +351,7 @@ async function readStudioBatched(plan) {
         : null;
     } else {
       row.rank = { publishedAt: row.content.publishedAt, oldest: row.content.publishedAt, observed: row.snapshot.observedAt,
-        likes: row.likes, comments: row.comments, views: row.views }[sort];
+        likes: row.snapshot.likes, comments: row.snapshot.comments, views: row.snapshot.views }[sort];
     }
   }
   if (growthKey) rows = rows.filter((row) => typeof row.rank === 'number');

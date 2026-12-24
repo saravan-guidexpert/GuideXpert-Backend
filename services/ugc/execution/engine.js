@@ -18,6 +18,9 @@ const { consumeRetryAuthorization, recordConsumedExecution, restoreRetryAuthoriz
 
 const YOUTUBE_PROVIDER = 'youtube-data-api-v3';
 const ACTIVE_STATUSES = ['queued', 'submitting', 'submitted', 'running', 'ambiguous_submission', 'timed_out'];
+const UNCONFIRMED_RELEASE_MS = 24 * 60 * 60 * 1000;
+const ABANDONED_READ_MS = 15 * 60 * 1000;
+const RELEASABLE_OPERATIONS = new Set(['instagram_profile', 'instagram_content', 'youtube_channel', 'youtube_uploads', 'youtube_metadata']);
 
 function platformFor(operation) {
   return operation.startsWith('youtube_') ? 'youtube' : 'instagram';
@@ -75,6 +78,10 @@ function createExecutionEngine(options = {}) {
   const maxBackoffMs = options.maxBackoffMs || 120000;
   const maxPollDurationMs = options.maxPollDurationMs || 15 * 60 * 1000;
   const pollBatchSize = options.pollBatchSize || 5;
+  // After this long no provider run can still be alive (runs are submitted with a much shorter provider timeout),
+  // so a job whose outcome was never confirmed may safely give up its account slot.
+  const unconfirmedReleaseMs = options.unconfirmedReleaseMs || UNCONFIRMED_RELEASE_MS;
+  const abandonedReadMs = options.abandonedReadMs || ABANDONED_READ_MS;
   const secrets = Array.isArray(options.redactSecrets) ? options.redactSecrets : [];
   const hooks = options.hooks || {};
   const adapters = {
@@ -101,6 +108,84 @@ function createExecutionEngine(options = {}) {
     return { ok: true, execution: updated };
   }
 
+  function olderThan(execution, ms) {
+    // Measured from when the provider could first have started, not from when the problem was noticed.
+    const since = execution.submittedAt || execution.startedAt || execution.ambiguousAt || execution.createdAt;
+    return Boolean(since) && clock().getTime() - new Date(since).getTime() > ms;
+  }
+
+  function leaseExpired(execution) {
+    return !execution.leaseExpiresAt || new Date(execution.leaseExpiresAt) <= clock();
+  }
+
+  async function closeStale(execution, status) {
+    const patch = { status, completedAt: clock(), leaseToken: null, leaseExpiresAt: null, leaseOwner: null, nextPollAt: null };
+    // A queued job never reached the provider, so its charge is a known zero.
+    if (execution.status === 'queued') {
+      Object.assign(patch, { chargeState: 'known', actualUsd: 0 });
+      if (execution.budgetStatus === 'reserved') {
+        const ledger = await applyLedger({ ...execution, ...patch });
+        if (!ledgerAccepted(ledger)) return;
+        patch.budgetStatus = 'settled';
+      }
+    }
+    // Charge fields of a submitted job are left as they are: an unreported charge stays visible for reconciliation.
+    await UgcProviderExecution.updateOne({ _id: execution._id, status: execution.status }, { $set: patch });
+  }
+
+  /** True only when the provider can no longer be working on this Instagram job. */
+  async function providerHasFinished(execution) {
+    if (execution.providerRunId && adapters.instagram && typeof adapters.instagram.getRun === 'function') {
+      try {
+        const run = await adapters.instagram.getRun(execution.providerRunId);
+        return run.outcome !== 'pending';
+      } catch {
+        return olderThan(execution, unconfirmedReleaseMs);
+      }
+    }
+    return olderThan(execution, unconfirmedReleaseMs);
+  }
+
+  /**
+   * One account operation holds one slot. This frees the slot when the job holding it is finished or abandoned,
+   * and never while a provider run may still be working. Historical batches are not touched.
+   */
+  async function releaseStale({ accountId, operation, exceptKey }) {
+    if (!RELEASABLE_OPERATIONS.has(operation)) return;
+    const holder = () => UgcProviderExecution.findOne({
+      accountId,
+      operation,
+      status: { $in: ACTIVE_STATUSES },
+      ...(exceptKey ? { idempotencyKey: { $ne: exceptKey } } : {}),
+    }).lean();
+    let execution = await holder();
+    if (!execution) return;
+    if (execution.status === 'submitting' || execution.settlementPending) {
+      await recoverInterrupted({ accountId });
+      execution = await holder();
+      if (!execution) return;
+    }
+    if (execution.status === 'queued') {
+      if (leaseExpired(execution) && olderThan(execution, abandonedReadMs)) await closeStale(execution, 'cancelled');
+      return;
+    }
+    // YouTube reads start no run and no charge, so an interrupted one can simply be repeated.
+    if (execution.platform === 'youtube') {
+      const interrupted = execution.status === 'timed_out' || execution.status === 'ambiguous_submission';
+      if (interrupted || (leaseExpired(execution) && olderThan(execution, abandonedReadMs))) await closeStale(execution, 'failed');
+      return;
+    }
+    if (execution.status === 'submitted' || execution.status === 'running') {
+      if (adapters.instagram && olderThan(execution, maxPollDurationMs)) {
+        await pollOne(execution._id, 'ugc-stale-release', monotonicNow());
+        execution = await holder();
+      }
+    }
+    if (execution && (execution.status === 'timed_out' || execution.status === 'ambiguous_submission')) {
+      if (await providerHasFinished(execution)) await closeStale(execution, 'failed');
+    }
+  }
+
   async function createExecution(input) {
     const operation = input && input.operation;
     const platform = platformFor(operation || '');
@@ -113,6 +198,7 @@ function createExecutionEngine(options = {}) {
     if (account.status !== 'active') return failure('account_archived', 'Archived accounts cannot start an execution.');
     if (account.deletionStatus) return failure('account_deletion_in_progress', 'An account in deletion cannot start an execution.');
     if (account.platform !== platform) return failure('invalid_configuration', 'The account platform does not match the operation.');
+    await releaseStale({ accountId: account._id, operation, exceptKey: input.idempotencyKey });
     const unrestricted = input.unrestricted === true;
     // Permanent automation does not stop on a failed run whose charge was never reported. A run that may still be
     // billing is an ambiguous submission, which stays active and blocks a duplicate on its own.
@@ -589,7 +675,19 @@ function createExecutionEngine(options = {}) {
         nextStatus: 'succeeded', actualUsd, chargeState: actualUsd == null ? 'unknown' : 'known', result: null,
       });
     }
-    const boundedRead = await runBounded(current, () => readInstagram(current, run), startedAt);
+    // Results collected long ago must not be stored as if they were observed now.
+    const expired = olderThan(current, unconfirmedReleaseMs);
+    const boundedRead = expired ? null : await runBounded(current, () => readInstagram(current, run), startedAt);
+    if (expired || (!boundedRead.ok && boundedRead.code !== 'stale_worker' && boundedRead.code !== 'invocation_budget'
+      && olderThan(current, maxPollDurationMs))) {
+      const charged = typeof run.actualChargedUsd === 'number' ? run.actualChargedUsd : null;
+      return commitOutcome(current, {
+        nextStatus: 'failed',
+        actualUsd: charged,
+        chargeState: charged == null ? 'unknown' : 'known',
+        error: { code: 'dataset_unavailable', message: 'The provider run finished but its results can no longer be used. The next collection reads the account again.' },
+      });
+    }
     if (!boundedRead.ok) {
       if (boundedRead.code === 'stale_worker') return boundedRead;
       const scheduled = await writeOwned(current, {
@@ -826,17 +924,18 @@ function createExecutionEngine(options = {}) {
     const fresh = await UgcProviderExecution.findById(claimed._id).lean();
     if (!fresh || fresh.leaseToken !== claimed.leaseToken) return failure('stale_worker', 'The execution lease is no longer current.');
     const pollStarted = fresh.submittedAt || fresh.startedAt || fresh.createdAt;
-    if (pollStarted && current.getTime() - new Date(pollStarted).getTime() > maxPollDurationMs) {
-      return commitOutcome(fresh, {
-        nextStatus: 'timed_out',
-        actualUsd: null,
-        chargeState: 'unknown',
-        error: {
-          code: 'timed_out',
-          message: 'Local polling stopped after the maximum duration. This does not show that the provider stopped processing or charging. The run was not resubmitted.',
-        },
-      });
-    }
+    // Being late to poll (a missed cron, a deployment) says nothing about the run, so the provider is always
+    // asked first. The maximum duration applies only to a run it still reports as working, or cannot report.
+    const overdue = Boolean(pollStarted) && current.getTime() - new Date(pollStarted).getTime() > maxPollDurationMs;
+    const giveUp = () => commitOutcome(fresh, {
+      nextStatus: 'timed_out',
+      actualUsd: null,
+      chargeState: 'unknown',
+      error: {
+        code: 'timed_out',
+        message: 'Local polling stopped after the maximum duration. This does not show that the provider stopped processing or charging. The run was not resubmitted.',
+      },
+    });
     const bounded = await runBounded(fresh, () => adapters.instagram.getRun(fresh.providerRunId), startedAt);
     if (!bounded.ok && bounded.code === 'stale_worker') return bounded;
     if (!bounded.ok && bounded.code === 'invocation_budget') {
@@ -849,9 +948,9 @@ function createExecutionEngine(options = {}) {
       });
     }
     if (!bounded.ok) {
+      if (overdue) return giveUp();
       const err = bounded.error;
-      const withinWindow = !pollStarted || current.getTime() - new Date(pollStarted).getTime() <= maxPollDurationMs;
-      if (withinWindow && (bounded.invocationLimited || bounded.timedOut || (err && err.code === 'rate_limited'))) {
+      if ((bounded.invocationLimited || bounded.timedOut || (err && err.code === 'rate_limited'))) {
         const delay = pollingDelay({
           pollCount: fresh.pollCount,
           pollIntervalMs,
@@ -885,6 +984,7 @@ function createExecutionEngine(options = {}) {
     }
     const run = bounded.result;
     if (run.outcome === 'pending') {
+      if (overdue) return giveUp();
       const delay = pollingDelay({ pollCount: fresh.pollCount, pollIntervalMs, maxBackoffMs });
       const nextStatus = fresh.status === 'submitted' ? 'running' : undefined;
       return writeOwned(fresh, {
@@ -1054,6 +1154,7 @@ function createExecutionEngine(options = {}) {
   }
 
   return {
+    releaseStale,
     createExecution,
     reserveOnly,
     markSubmissionIntent,

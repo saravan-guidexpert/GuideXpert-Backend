@@ -29,6 +29,7 @@ const UgcAccountDeletion = require('../../models/UgcAccountDeletion');
 const Admin = require('../../models/Admin');
 const { UgcError } = require('./errors');
 const { closeUnsubmittedReservation } = require('./execution/budget');
+const { youtubeSchedule } = require('./creatorService');
 
 const QUERY_MS = 10000;
 const PAGE_LIMIT = 100;
@@ -84,6 +85,13 @@ async function dashboardCounts() {
   return { activeAccounts, archivedAccounts, pendingDeletions, permanentlyDeleted };
 }
 
+/** The same automatic-sync state the Creators and Tracking screens show. */
+function synchronizationState(account, policy) {
+  if (account.platform === 'youtube') return youtubeSchedule(account, policy);
+  if (policy) return policy.enabled && !policy.paused ? 'enabled' : policy.enabled && policy.paused ? 'paused' : 'disabled';
+  return account.autoOnboarding?.autoSyncEnabled === false ? 'disabled' : 'not configured';
+}
+
 async function listAccounts(query = {}) {
   const allowed = new Set(['q', 'status', 'platform', 'verification', 'sync', 'page', 'limit']);
   if (!query || typeof query !== 'object' || Array.isArray(query) || Object.keys(query).some((key) => !allowed.has(key))) {
@@ -132,18 +140,18 @@ async function listAccounts(query = {}) {
     clauses.push(search);
   }
   if (query.sync) {
-    const policyFilter = query.sync === 'enabled'
-      ? { enabled: true, paused: { $ne: true } }
-      : query.sync === 'paused'
-        ? { enabled: true, paused: true }
-        : null;
-    if (policyFilter) {
-      const policyIds = await UgcSyncPolicy.distinct('accountId', policyFilter).maxTimeMS(QUERY_MS);
-      clauses.push({ _id: { $in: policyIds } });
-    } else {
-      const enabledIds = await UgcSyncPolicy.distinct('accountId', { enabled: true }).maxTimeMS(QUERY_MS);
-      clauses.push({ _id: { $nin: enabledIds } });
-    }
+    // The filter applies the same rule as the column, which for YouTube is not just the stored policy.
+    const [all, allPolicies] = await Promise.all([
+      UgcCreatorAccount.find({ deletionStatus: null })
+        .select('platform onboardingStage youtubeCollection.autoSyncEnabled autoOnboarding.autoSyncEnabled').maxTimeMS(QUERY_MS).lean(),
+      UgcSyncPolicy.find({}).select('accountId enabled paused cadence preferenceSource').maxTimeMS(QUERY_MS).lean(),
+    ]);
+    const policyFor = new Map(allPolicies.map((policy) => [String(policy.accountId), policy]));
+    const wanted = query.sync === 'enabled' || query.sync === 'paused' ? query.sync : 'off';
+    clauses.push({ _id: { $in: all.filter((account) => {
+      const state = synchronizationState(account, policyFor.get(String(account._id)));
+      return wanted === 'off' ? state !== 'enabled' && state !== 'paused' : state === wanted;
+    }).map((account) => account._id) } });
   }
   const filter = clauses.length === 1 ? clauses[0] : { $and: clauses };
   const [total, rows] = await Promise.all([
@@ -154,7 +162,7 @@ async function listAccounts(query = {}) {
   const creatorIds = [...new Set(rows.map((row) => String(row.creatorId)))].map((id) => new mongoose.Types.ObjectId(id));
   const [creators, policies, contentStats] = await Promise.all([
     creatorIds.length ? UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName organizationName status').lean() : [],
-    accountIds.length ? UgcSyncPolicy.find({ accountId: { $in: accountIds } }).select('accountId enabled paused cadence').lean() : [],
+    accountIds.length ? UgcSyncPolicy.find({ accountId: { $in: accountIds } }).select('accountId enabled paused cadence preferenceSource').lean() : [],
     accountIds.length ? UgcContentAssociation.aggregate([
       { $match: { accountId: { $in: accountIds } } },
       { $lookup: {
@@ -179,9 +187,7 @@ async function listAccounts(query = {}) {
   const accounts = rows.map((account) => {
     const creator = creatorById.get(String(account.creatorId)) || {};
     const policy = policyById.get(String(account._id));
-    const syncStatus = policy
-      ? (policy.enabled && !policy.paused ? 'enabled' : policy.enabled && policy.paused ? 'paused' : 'disabled')
-      : (account.autoOnboarding?.autoSyncEnabled === false ? 'disabled' : 'not configured');
+    const syncStatus = synchronizationState(account, policy);
     return {
       id: String(account._id),
       creatorId: String(account.creatorId),

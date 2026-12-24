@@ -9,6 +9,8 @@ const START_USD = 0.0005;
 const PROFILE_EVENT_USD = 0.000693;
 const POST_EVENT_USD = 0.000308;
 const MAX_CONTENT_ITEMS = 5;
+// The provider stops a run itself after this long, so no run can outlive the job that tracks it.
+const RUN_TIMEOUT_SECONDS = 3600;
 // A historical collection is a separately governed mode. The five-item rule above still applies to every
 // ordinary caller; only the historical mode may request a larger bounded batch.
 const MAX_HISTORY_ITEMS = 100;
@@ -189,7 +191,7 @@ function createInstagramAdapter({ request, actorId = PRIMARY_ACTOR } = {}) {
       response = await request({
         method: 'POST',
         path: `/acts/${actorPathId(actorId)}/runs`,
-        query: { maxItems: limit, ...(cap == null ? {} : { maxTotalChargeUsd: cap }), memory: 256 },
+        query: { maxItems: limit, ...(cap == null ? {} : { maxTotalChargeUsd: cap }), memory: 256, timeout: RUN_TIMEOUT_SECONDS },
         headers,
         body: input,
       });

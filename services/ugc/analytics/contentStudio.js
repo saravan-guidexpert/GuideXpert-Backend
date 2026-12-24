@@ -268,7 +268,9 @@ async function readStudioAggregate({ input, query, resolved, terms, retention, s
     classified: { classified: true, ...timestampMatch('classification.classifiedAt', activityRange) },
     awaiting: { awaitingEligible: true, ...timestampMatch('firstCollected', activityRange) },
   };
-  const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt', likes: '$likes', comments: '$comments', views: '$views' };
+  // Count sorts order both platforms by the reported count. YouTube stays out of growth, calendars and count filters.
+  const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt',
+    likes: metric('snapshot.likeCount'), comments: metric('snapshot.commentCount'), views: metric('snapshot.viewCount') };
   const previousValue = growthKey ? metric('previous.' + FIELDS[growthKey]) : null;
   const change = { $subtract: ['$' + growthKey, previousValue] };
   const ranking = growthKey ? { $cond: [{ $and: [

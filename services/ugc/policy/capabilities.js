@@ -108,7 +108,14 @@ function readExecutionLock() {
   }
 }
 
-function publicPolicy(capabilities = resolveCapabilities({})) {
+// The same settings that let scheduled YouTube collection run (execution/live.js and the dispatcher).
+function youtubeCollectionEnabled(env) {
+  return env.UGC_YOUTUBE_PUBLIC_COLLECTION_ENABLED === 'true' && env.UGC_YOUTUBE_PROJECT_QUOTA_VERIFIED === 'true'
+    && env.UGC_DISPATCHER_ENABLED === 'true' && Boolean(String(env.YOUTUBE_API_KEY || '').trim())
+    && !require('../../../config/deploymentRuntime').hostedSideEffectsBlocked(env);
+}
+
+function publicPolicy(capabilities = resolveCapabilities({}), env = process.env) {
   const lock = readExecutionLock();
   const verified = lock.status === 'completed' && lock.attemptId === 'phase-6b1-youtube-one-channel-latest-5';
   return {
@@ -117,7 +124,7 @@ function publicPolicy(capabilities = resolveCapabilities({})) {
     rawMetrics: 'subject_to_standard_retention',
     derivedAnalytics: capabilities.derivedAnalytics ? 'approved' : 'approval_pending',
     extendedRetention: capabilities.extendedRetention ? 'approved' : 'approval_pending',
-    liveSynchronization: 'disabled',
+    liveSynchronization: youtubeCollectionEnabled(env) ? 'enabled' : 'disabled',
     expiredData: 'suppressed',
     executionLock: lock.status,
     ingestionPerformed: false,
