@@ -6,7 +6,6 @@ const mongoose = require('mongoose');
 const UgcCreator = require('../../../models/UgcCreator');
 const UgcCreatorAccount = require('../../../models/UgcCreatorAccount');
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
-const UgcContentAssociation = require('../../../models/UgcContentAssociation');
 const UgcSynchronization = require('../../../models/UgcSynchronization');
 const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const UgcSyncPolicy = require('../../../models/UgcSyncPolicy');
@@ -15,6 +14,8 @@ const { UgcError } = require('../errors');
 const { COLLECTION_OPTIONS } = require('./coverage');
 const { publicPolicy, resolveCapabilities } = require('../policy/capabilities');
 const { isExpired } = require('../policy/retention');
+const { normalizeQuery } = require('../analytics');
+const { countCollected } = require('../analytics/load');
 
 const FILTERS = ['platform', 'creatorId', 'accountId', 'status', 'from', 'to'];
 const LOCK_PATH = path.join(__dirname, '../../../.ugc-validation/gemini-text-health-4b1.json');
@@ -82,11 +83,13 @@ async function loadRows(filters, now = new Date()) {
   const accounts = await UgcCreatorAccount.find(query).sort({ createdAt: 1 }).limit(100).lean();
   const ids = accounts.map((account) => account._id);
   const creatorIds = [...new Set(accounts.map((account) => String(account.creatorId)))];
-  const [creators, snapshots, synchronizations, associations, policies] = await Promise.all([
+  // Counted the way the Overview counts, over every stored post of each account.
+  const { query: countQuery } = normalizeQuery({ now: () => now, operational: true });
+  const [creators, snapshots, synchronizations, collectedByAccount, policies] = await Promise.all([
     creatorIds.length ? UgcCreator.find({ _id: { $in: creatorIds } }).select('displayName status').lean() : [],
     ids.length ? UgcAccountMetricSnapshot.find({ accountId: { $in: ids } }).sort({ observedAt: -1 }).limit(500).select('accountId observedAt contentCount followerCount subscriberCount').lean() : [],
     ids.length ? UgcSynchronization.find({ accountId: { $in: ids } }).sort({ createdAt: -1 }).limit(500).select('accountId status scope intent createdAt completedAt error').lean() : [],
-    ids.length ? UgcContentAssociation.find({ accountId: { $in: ids } }).select('accountId').limit(1000).lean() : [],
+    ids.length ? countCollected(accounts, countQuery) : new Map(),
     ids.length ? UgcSyncPolicy.find({ accountId: { $in: ids } }).lean() : [],
   ]);
   const creatorById = new Map(creators.map((creator) => [String(creator._id), creator]));
@@ -103,17 +106,12 @@ async function loadRows(filters, now = new Date()) {
     const key = String(row.accountId);
     if (!syncByAccount.has(key)) syncByAccount.set(key, row);
   }
-  const collectedByAccount = new Map();
-  for (const link of associations) {
-    const key = String(link.accountId);
-    collectedByAccount.set(key, (collectedByAccount.get(key) || 0) + 1);
-  }
   const policyByAccount = new Map(policies.map((policy) => [String(policy.accountId), policy]));
   return accounts.map((account) => {
     const key = String(account._id);
     const snapshot = snapshotByAccount.get(key) || null;
     const synchronization = syncByAccount.get(key) || null;
-    const collected = collectedByAccount.get(key) || 0;
+    const collected = collectedByAccount.get(key)?.tracked || 0;
     const observedAt = snapshot ? snapshot.observedAt : null;
     return {
       account,
