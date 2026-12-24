@@ -38,6 +38,7 @@ const {
 } = require('../controllers/oneOnOneCounselingController');
 const { listJeeSessionLeads } = require('../controllers/jeeSessionController');
 const { listMockTestLeads } = require('../controllers/mockTestController');
+const { listJeeMockTestLogins, getJeeMockTestLoginSummary } = require('../controllers/jeeMockTestLoginController');
 const { listJeeMainMockTestLeads, getJeeMainMockTestSummary } = require('../controllers/jeeMainMockTestController');
 const { activity: listJeeMockTestResultActivity } = require('../controllers/jeeMockTestResultController');
 const {
@@ -231,6 +232,8 @@ router.get('/nurturing', requireAdmin, getProgressCheckInSubmissions);
 router.get('/iitain-session-feedback', requireAdmin, getIitainSessionFeedbackSubmissions);
 router.get('/jee-sessions', requireAdmin, listJeeSessionLeads);
 router.get('/mock-test', requireAdmin, listMockTestLeads);
+router.get('/mock-test-login/summary', requireAdmin, getJeeMockTestLoginSummary);
+router.get('/mock-test-login', requireAdmin, listJeeMockTestLogins);
 router.get('/jee-main-mock-test/summary', requireAdmin, getJeeMainMockTestSummary);
 router.get('/jee-main-mock-test', requireAdmin, listJeeMainMockTestLeads);
 router.get('/jee-mock-test-results/activity', requireAdmin, listJeeMockTestResultActivity);
