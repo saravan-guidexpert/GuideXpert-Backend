@@ -6,6 +6,7 @@ const UgcCreator = require('../../models/UgcCreator');
 const UgcCreatorAccount = require('../../models/UgcCreatorAccount');
 const UgcContent = require('../../models/UgcContent');
 const UgcContentAssociation = require('../../models/UgcContentAssociation');
+const UgcContentThumbnail = require('../../models/UgcContentThumbnail');
 const UgcContentMetricSnapshot = require('../../models/UgcContentMetricSnapshot');
 const UgcAccountMetricSnapshot = require('../../models/UgcAccountMetricSnapshot');
 const UgcContentClassification = require('../../models/UgcContentClassification');
@@ -808,6 +809,7 @@ async function removeContent(job, contentId, deadline, now) {
           const removed = await Model.deleteMany(Model === UgcMediaHandoff ? mediaFilter : { contentId }, { session });
           increment[`removedCounts.${field}`] = removed.deletedCount;
         }
+        await UgcContentThumbnail.deleteOne({ _id: contentId }, { session });
         const redactedPostId = `deleted:${contentId}`;
         await UgcMediaRecovery.updateOne(
           { contentId }, { $set: { platformContentId: redactedPostId }, $unset: { datasetId: 1, urlsExpireAt: 1 } },

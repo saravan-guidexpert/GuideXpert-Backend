@@ -39,6 +39,7 @@ const ID = String(new mongoose.Types.ObjectId());
 // Every route mounted by routes/ugcAdminRoutes.js, including the analytics and operations routers.
 const ROUTES = [
   ['GET', '/status'],
+  ['GET', '/thumbnail/:contentId'],
   ['GET', '/compliance'],
   ['GET', '/compliance/retention-impact'],
   ['GET', '/deletion-requests'],
@@ -255,6 +256,11 @@ describe('UGC production safety', { concurrency: 1 }, () => {
     process.env.VERCEL_ENV = 'production';
     process.env.UGC_ENABLED = 'true';
     for (const [method, route] of ROUTES) {
+      // An <img> sends no token: this route answers only to its signed address, and is a plain 404 without one.
+      if (route.startsWith('/thumbnail/')) {
+        assert.equal((await call(method, route, null)).status, 404, `${method} ${route} unsigned`);
+        continue;
+      }
       assert.equal((await call(method, route, null)).status, 401, `${method} ${route} anonymous`);
       assert.equal((await call(method, route, tokenFor(outsider))).status, 403, `${method} ${route} outsider`);
     }
