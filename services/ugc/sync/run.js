@@ -139,6 +139,10 @@ async function drive(engine, execution, workerId, deadline) {
     if (Date.now() > deadline) {
       return failure('invocation_budget', 'The synchronization invocation budget ended while the provider was still running.');
     }
+    // A process that died while submitting leaves a job no poll will ever pick up.
+    if (current.status === 'submitting' && typeof engine.recoverInterrupted === 'function') {
+      await engine.recoverInterrupted({ accountId: current.accountId });
+    }
     await poller.runOnce(workerId);
     current = await engine.readExecution(current._id);
   }

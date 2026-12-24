@@ -10,6 +10,8 @@ const UgcDispatchStatus = require('../../../models/UgcDispatchStatus');
 const { ACTIVE_STATUSES } = require('../historical/constants');
 const { WINDOWS, activeWindow, nextWindowOpen } = require('../sync/cadence');
 const settings = require('./settings');
+const { readSyncHealth } = require('./syncHealth');
+const { ACTIVE_SYNC_STATUSES } = require('../../../models/UgcSynchronization');
 const { readDeletionBlockedContentIds } = require('../eligibility/deletionScope');
 const { readClassificationStatus } = require('../operations/classificationStatus');
 const { describeBinaries } = require('../media/binaries');
@@ -185,16 +187,30 @@ function providers(env) {
 async function readAutomationOverview(options = {}) {
   const env = options.env || process.env;
   const now = options.now || new Date();
-  const [state, audit, sync, queue, historical, classification] = await Promise.all([
+  const [state, audit, sync, queue, historical, classification, oldestActive] = await Promise.all([
     settings.readSettings(),
     settings.readAudit(20),
     syncSection(now),
     queueSection(now),
     historicalSection(),
     readClassificationStatus({ env, now, includeFinancials: false }),
+    UgcSynchronization.findOne({ platform: 'instagram', status: { $in: ACTIVE_SYNC_STATUSES } })
+      .sort({ createdAt: 1 }).select('startedAt createdAt').lean(),
   ]);
   const accounts = await accountsSection(sync.policies);
   delete sync.policies;
+  const environment = {
+    emergencyPause: env.UGC_EMERGENCY_PAUSE === 'true',
+    schedulerEnabled: env.UGC_SCHEDULER_ENABLED === 'true',
+    dispatcherEnabled: env.UGC_DISPATCHER_ENABLED === 'true',
+  };
+  sync.health = readSyncHealth({
+    now,
+    decision: settings.decide(state, 'sync', env),
+    environment,
+    accounts: accounts.rows.map((row) => row.automaticSync),
+    activeSince: oldestActive ? oldestActive.startedAt || oldestActive.createdAt : null,
+  });
   return {
     ok: true,
     asOf: now.toISOString(),
@@ -203,11 +219,7 @@ async function readAutomationOverview(options = {}) {
       sync: settings.decide(state, 'sync', env),
       classification: settings.decide(state, 'classification', env),
     },
-    environment: {
-      emergencyPause: env.UGC_EMERGENCY_PAUSE === 'true',
-      schedulerEnabled: env.UGC_SCHEDULER_ENABLED === 'true',
-      dispatcherEnabled: env.UGC_DISPATCHER_ENABLED === 'true',
-    },
+    environment,
     sync,
     accounts,
     classification: {

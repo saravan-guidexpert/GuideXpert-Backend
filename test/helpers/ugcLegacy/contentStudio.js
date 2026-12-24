@@ -264,7 +264,7 @@ async function readContentStudio(input, { terms = [] } = {}) {
     awaiting: { awaitingEligible: true, ...timestampMatch('firstCollected', activityRange) },
   };
   const sort = input.sort || 'publishedAt';
-  const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt', likes: '$likes', comments: '$comments', views: '$views' };
+  const sortPaths = { publishedAt: '$content.publishedAt', oldest: '$content.publishedAt', observed: '$snapshot.observedAt', likes: metric('snapshot.likeCount'), comments: metric('snapshot.commentCount'), views: metric('snapshot.viewCount') };
   if (!Object.hasOwn(sortPaths, sort) && !/^growth(Likes|Views|Comments|ViewsPercent)$/.test(sort)) {
     return { ok: false, code: 'invalid_query', message: 'The sort is unavailable.' };
   }

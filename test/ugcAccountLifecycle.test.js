@@ -352,6 +352,18 @@ describe('UGC account lifecycle workspace', { timeout: 240000, concurrency: 1 },
     assert.equal(dashboard.body.counts.permanentlyDeleted, 0);
   });
 
+  test('a YouTube channel collecting by its registration preference shows as on, in the list and the filter', async () => {
+    const ada = await makeCreator('Ada Lovelace', 'Analytical Engines');
+    const channel = await makeAccount(ada, 'youtube', 'UCada00000000000000000002');
+    // The stored policy is off, but no administrator chose that; the channel still collects.
+    await UgcSyncPolicy.create({ accountId: channel._id, creatorId: ada._id, platform: 'youtube', enabled: false });
+    const on = await request('/api/admin/ugc/account-lifecycle/accounts?status=active&sync=enabled', { token: tokenFor(admin) });
+    assert.equal(on.body.total, 1);
+    assert.equal(on.body.accounts[0].synchronizationStatus, 'enabled');
+    const off = await request('/api/admin/ugc/account-lifecycle/accounts?status=active&sync=disabled', { token: tokenFor(admin) });
+    assert.equal(off.body.total, 0);
+  });
+
   test('archive and restore pause and reinstate the saved synchronization preference without recollection', async () => {
     const owner = await makeCreator('Lifecycle Owner');
     const account = await makeAccount(owner, 'instagram', 'archive_restore');

@@ -68,7 +68,9 @@ async function claimAccount(lease, now, accountId) {
     'youtubeCollection.verificationRequested': { $ne: false },
     $and: [
       { $or: [{ 'youtubeCollection.blocked': { $ne: true } },
-        { 'youtubeCollection.code': { $in: LEGACY_BLOCKED }, 'youtubeCollection.failures': null }] },
+        { 'youtubeCollection.code': { $in: LEGACY_BLOCKED }, 'youtubeCollection.failures': null },
+        // A held slot is released by the execution engine, so it never needs an administrator.
+        { 'youtubeCollection.code': 'duplicate_operation' }] },
       { $or: [{ 'youtubeCollection.nextAt': null }, { 'youtubeCollection.nextAt': { $lte: now } }] },
       { $or: [{ 'youtubeCollection.leaseUntil': null }, { 'youtubeCollection.leaseUntil': { $lte: now } }] },
     ],
@@ -100,7 +102,7 @@ async function advanceYouTubeCollection({ engine, now = new Date(), accountId = 
   // Every failure takes a new execution key, so a rejected or stale result is never replayed forever.
   const fail = async (code, stage = 'provider') => {
     const failures = (state.failures || 0) + 1;
-    const blocked = NEEDS_ADMINISTRATOR.has(code) || (!QUOTA.has(code) && failures >= MAX_FAILURES);
+    const blocked = NEEDS_ADMINISTRATOR.has(code) || (!QUOTA.has(code) && code !== 'duplicate_operation' && failures >= MAX_FAILURES);
     const minutes = RETRY_MINUTES[Math.min(failures, RETRY_MINUTES.length) - 1];
     await checkpoint({
       code, status: 'blocked', failureStage: stage, failures, blocked, retry: (state.retry || 0) + 1,

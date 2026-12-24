@@ -274,7 +274,40 @@ async function loadDirectoryBundles(groups, query) {
   return result;
 }
 
+// How many posts each account really has, under the same inclusion rules as the report items but over every stored
+// post, not the newest sample. Reads only the fields those rules look at.
+async function countCollected(accounts, query) {
+  const counts = new Map(accounts.map((account) => [String(account._id), { tracked: 0, owned: 0, collaboratorAssociated: 0 }]));
+  const associations = await UgcContentAssociation.find(associationFilter(accounts, query))
+    .select('accountId contentId relationship').lean();
+  const ids = [...new Map(associations.map((row) => [String(row.contentId), row.contentId])).values()];
+  const [contentRows, latestRows] = await Promise.all([
+    mapInChunks(ids, (part) => UgcContent.find({ _id: { $in: part } })
+      .select('platform publishedAt lastObservedAt contentType contentTypeAvailability').lean()),
+    mapInChunks(ids, (part) => UgcContentMetricSnapshot.aggregate([
+      { $match: { contentId: { $in: part }, observedAt: { $lte: query.observedAt } } },
+      { $group: { _id: '$contentId', observedAt: { $max: '$observedAt' } } },
+    ])),
+  ]);
+  const { items } = assembleItems({
+    selected: associations,
+    accounts,
+    contentById: new Map(contentRows.map((row) => [String(row._id), row])),
+    history: new Map(),
+    latest: new Map(latestRows.map((row) => [String(row._id), row])),
+    query,
+  });
+  for (const item of items) {
+    const entry = counts.get(String(item.association.accountId));
+    entry.tracked += 1;
+    if (item.association.relationship === 'owned') entry.owned += 1;
+    else entry.collaboratorAssociated += 1;
+  }
+  return counts;
+}
+
 module.exports = {
+  countCollected,
   HISTORY_PER_CONTENT,
   RELATIONSHIPS,
   loadBundle,

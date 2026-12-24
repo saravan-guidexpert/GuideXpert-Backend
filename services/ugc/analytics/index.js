@@ -9,7 +9,7 @@ const UgcContentMetricSnapshot = require('../../../models/UgcContentMetricSnapsh
 const UgcAccountMetricSnapshot = require('../../../models/UgcAccountMetricSnapshot');
 const { CONTRACT_VERSION, MAX_PAGE_SIZE, MAX_SAMPLE, DEFAULT_TIMEZONE, engagement, viewEngagement } = require('./metrics');
 const { validTimeZone } = require('./time');
-const { HISTORY_PER_CONTENT, loadBundle, loadDirectoryBundles } = require('./load');
+const { HISTORY_PER_CONTENT, loadBundle, loadDirectoryBundles, countCollected } = require('./load');
 const { buildReport, buildDirectoryReport, contentCard, contentListing, engagementReport, publicLink } = require('./present');
 const { loadThumbnails } = require('../classification/reviewPreview');
 const { resolveCapabilities, publicPolicy } = require('../policy/capabilities');
@@ -295,7 +295,7 @@ async function readCreatorDirectoryReports(creators, input = {}) {
   const list = (creators || []).filter((creator) => creator && creator.status === 'active' && mongoose.Types.ObjectId.isValid(creator.id));
   if (!list.length) return result;
   const normalized = normalizeQuery({
-    now: input.now, timezone: input.timezone, observedAt: input.observedAt, platform: input.platform,
+    now: input.now, timezone: input.timezone, observedAt: input.observedAt, platform: input.platform, sampleLimit: input.sampleLimit,
     operational: input.operational === true, approval: input.approval,
   });
   if (!normalized.ok) return result;
@@ -333,15 +333,23 @@ async function readCreatorDirectoryReports(creators, input = {}) {
       }, bundle.items.filter((item) => String(item.association.accountId) === key), query);
       return query.operational ? restrictYouTubeReport(restrictYouTubeIdentity(built), query.capabilities) : built;
     });
+    // A creator with more posts than the sample holds gets true counts; averages stay sample figures.
+    const total = { tracked: unique.length,
+      owned: unique.filter((item) => item.association.relationship === 'owned').length,
+      collaboratorAssociated: unique.filter((item) => item.association.relationship !== 'owned').length };
+    if (bundle.truncated) {
+      const counts = await countCollected(group.accounts, query);
+      Object.assign(total, { tracked: 0, owned: 0, collaboratorAssociated: 0 });
+      for (const row of accounts) {
+        const exact = counts.get(String(row.accountOverview.account.id));
+        row.accountOverview.collected = { source: 'collected_content', ...exact };
+        for (const key of Object.keys(total)) total[key] += exact[key];
+      }
+    }
     result.set(String(group.creator._id), {
       accountCount: group.accounts.length,
       truncated: group.accountsTruncated || bundle.truncated,
-      collected: {
-        source: 'collected_sample',
-        tracked: unique.length,
-        owned: unique.filter((item) => item.association.relationship === 'owned').length,
-        collaboratorAssociated: unique.filter((item) => item.association.relationship !== 'owned').length,
-      },
+      collected: { source: bundle.truncated ? 'collected_content' : 'collected_sample', ...total },
       accounts,
     });
   }
